@@ -1,0 +1,81 @@
+{
+  "oneLiner": "Data from the server is a cached copy with a print date, so don't copy it into your own state: let one cache own it, and tell that cache when the original changes.",
+  "onTheJob": [
+    {
+      "title": "Saved, but the list still shows the old status",
+      "story": "A support agent marks a booking as confirmed. The toast says 'Saved', but the list still shows 'Pending' until they hit F5. They file a bug saying the save is broken. The save worked. Nobody told the screen its copy was out of date."
+    },
+    {
+      "title": "Two screens, two versions of the same order",
+      "story": "Someone fetched the order list and copied it into `useState` so they could edit it locally. Now the badge in the header says 3 open orders and the table says 4. A colleague's change arrived through the cache, but your copy never heard about it. You spend an afternoon adding `useEffect` to sync them, and it gets worse."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Think of a newsroom. The wire service is the truth. The newspaper on your desk is a copy, and it has a print date. It was right when it was printed. Everything below is that picture in code.\n\n**Two kinds of state.** *Client state* is what only the browser knows: is the modal open, what's typed in the search box. You own it. *Server state* is a copy of something that lives on the server: orders, todos, bookings. You don't own it. Anyone can change it while you're looking at your copy.\n\n| Time | Server (wire) | Screen (newspaper) |\n|---|---|---|\n| 09:00 | todo 7: open | todo 7: open (fetched 09:00) |\n| 09:05 | todo 7: done (a colleague ticked it) | todo 7: open |\n\nAt 09:05 the screen is out of date, and nothing in the browser knows it.\n\n**A cache with labels.** A *cache* is a stored copy, kept so you don't ask the server every time. Each copy sits under a label called a *query key*, which is just an array.\n\n| Query key | Cached value |\n|---|---|\n| `['lists', 'a', 'todos']` | 3 todos |\n| `['lists', 'b', 'todos']` | 5 todos |\n\nThe key must contain everything that changes the answer. If you label both lists `['todos']`, they share one slot, and list B shows list A's todos.\n\n**Fresh, stale, and gone.** Two timers decide what happens to a copy.\n\n- `staleTime`: how long a copy counts as *fresh* (no need to check). The default is 0, so it's stale immediately. Stale doesn't mean wrong. It means 'worth re-checking next time something asks'.\n- `gcTime` (garbage-collection time): how long a copy that no component is using stays in memory. The default is 5 minutes. After that it's thrown away.\n\nWith `staleTime: 30_000` (30 seconds):\n\n| Age of copy | A component mounts | What happens |\n|---|---|---|\n| 10 s | yes | shows the copy, no request |\n| 45 s | yes | shows the copy instantly, refetches in the background |\n| unused for over 5 min | yes | copy was discarded, so spinner, then fetch |\n\n**Invalidate.** To *invalidate* a key is to say 'this copy is out of date'. If a component is showing it, the cache refetches straight away. In newsroom terms: pull the paper and reprint.\n\n**Mutation.** A *mutation* is a write: create, update, delete. It changes the server's copy, not yours.\n\n| Step | Server | Cache |\n|---|---|---|\n| before | todo 7: open | todo 7: open |\n| after the PUT succeeds | todo 7: done | todo 7: open |\n\nThat second row is your 'saved but stale' bug. After a write you must either refetch, or write the new value into the cache yourself.\n\n**BFF.** A *backend for frontend* is a thin server that sits next to your Next.js app and serves only that app. The browser talks to it. It talks to your .NET API. More on why below."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The cache refetches by itself on triggers.** A stale copy is re-checked when a component mounts with that key, when the window regains focus, when the network reconnects, when you invalidate the key, or when a polling interval fires. Fresh copies skip all of these except invalidation. So `staleTime` is your main tuning knob. A reference list that changes monthly can have a long `staleTime`. A live order board needs a short one.\n\n**Put keys and options in one factory.** Don't scatter `useQuery({ queryKey: [...] })` across components. Write a `queryOptions` factory: a function that returns the key, the fetcher and the settings together, fully typed. Components, prefetching and cache updates all use the same definition, so the key can't drift.\n\nKey design is simple. Go from general to specific, and include every input: `['lists', listId, 'todos', { status }]`. Invalidating `['lists', listId]` then hits everything under that list, because matching works on prefixes. A missing parameter means two different questions share one answer.\n\n**Map in `select`, not in the cache.** The cache should hold what the API returned (the DTO, a data transfer object). The `select` option turns it into your feature type on the way out, for example `status: 'DONE'` into `done: true`. This keeps the cache faithful to the server. It also means `setQueryData` and rollbacks work on one known shape.\n\n**After a write, you have three choices.**\n\n- **Invalidate.** Mark the key stale and let it refetch. It's the simplest and always correct, because the server decides. The cost is one extra request and a short delay.\n- **`setQueryData`.** Write the new value into the cache directly. Use it when the mutation response already contains the full updated item. No extra request.\n- **Optimistic update.** Change the cache *before* the server answers, so the UI reacts instantly. In `onMutate`: cancel in-flight fetches for that key (otherwise an old response lands on top of your change), snapshot the previous value, write the guess. In `onError`: restore the snapshot. In `onSettled`: invalidate anyway, so the server's truth wins either way.\n\n**Push instead of poll.** Polling means asking 'anything new?' every 10 seconds. It wastes requests and is still late. Better: a realtime notifier (SignalR, a WebSocket, server-sent events) sends a tiny message such as `{ type: 'bookings.changed', id: 42 }`. The client's handler calls `invalidateQueries`. Send the *signal*, not the data. The refetch goes through the normal path, with normal auth, normal shape and normal caching, so you never keep two ways of building the same payload.\n\n**Why a BFF.** The browser never calls .NET directly. The Next.js server does, on its behalf.\n\n- **Tokens stay server-side.** The Auth0 access token lives in the server session, and the browser only holds an `httpOnly` cookie, which JavaScript can't read. An XSS bug can't steal what the page can't see.\n- **One origin.** The browser only talks to your own domain, so there's no CORS configuration and no API URLs baked into the bundle.\n- **A place to shape things.** The BFF can merge three downstream calls into one response, or hide internal service names.\n\nThe trade-off is one extra hop and one more thing to deploy and keep thin."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you need a server-state cache:**\n\n- `useEffect` + `fetch` + three `useState` calls (data, loading, error) in every component.\n- The same data fetched on two screens, and the two disagree.\n- Someone wrote `useEffect(() => setLocal(data), [data])`.\n- Users press F5 to 'see their change'.\n\n**What's often enough instead.** On a Next.js page that only reads data and has no live interaction, fetch in a Server Component and skip the client cache. If a mutation can simply re-render the route, a Server Action plus `revalidatePath` does the same job. TanStack Query earns its place when the client does a lot of interacting: filters, tabs, optimistic toggles, many components sharing the same data.\n\n**What seniors argue about:**\n\n- **Optimistic or not?** Great for low-risk, high-frequency actions (ticking a todo). Poor for payments or anything with side effects. A rollback after the user saw 'Paid' is worse than a spinner.\n- **Invalidate or `setQueryData`?** Invalidate by default. Hand-patching the cache means you must repeat server logic (sorting, totals, permissions) in the browser, and you'll get it subtly wrong.\n- **Long `staleTime`?** It saves requests but risks showing old data. With push-based invalidation you can afford a long one, because the server tells you when it matters.\n- **Is the BFF worth it?** For a first-party app with user tokens, yes. For a public API consumed by many clients, probably not."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A bookings dashboard has three views of the same data: a list of today's bookings, a badge saying '4 pending', and a detail drawer. All three read through factories under one key family: `['bookings', ...]`. The list is `['bookings', 'list', { date }]`, the badge is `['bookings', 'pending-count']`, and the drawer is `['bookings', 'detail', id]`.\n\nAn agent confirms a booking. The mutation is optimistic: the row flips to 'Confirmed' at once. If .NET rejects it (the slot was just taken), the rollback restores 'Pending' and a toast explains why. Either way, `onSettled` invalidates `['bookings']`. One call, and the list, the badge and the drawer all refetch. Nobody touches the badge's code.\n\nNow a second agent, on another machine, confirms a different booking. A Step Functions workflow finishes the downstream work and publishes an event. A small notifier service forwards it to connected browsers as `{ type: 'bookings.changed' }`. Each browser's handler calls `invalidateQueries({ queryKey: ['bookings'] })`. Only the views currently on screen refetch. There's no polling timer, and the data arrives within a second.\n\nEvery one of those fetches goes browser → Next.js route handler → .NET. The route handler reads the Auth0 session on the server, attaches the access token, and forwards the call. The browser sees only its own origin and a session cookie. Nothing in the JavaScript bundle holds a token."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Copying query data into `useState`.** `useState(data ?? [])` only reads its initial value once. On the first render `data` is `undefined`, so you get `[]` forever. Even when it works, you now have two copies and no way to keep them in sync. Read from the query. For editable forms, keep only the user's *edits* in state and merge them with the server data when rendering.\n- **Query keys missing a parameter.** `['todos']` for a query that depends on `listId` makes every list share one cache slot. You see the wrong list, flashing the right one after a refetch. Put every input that changes the answer into the key, and build keys in one factory.\n- **Forgetting `cancelQueries` in an optimistic update.** A fetch that started before your mutation can finish after it and overwrite your guess with the old value.\n- **Skipping the final invalidate.** Even when the optimistic guess was right, settle with `invalidateQueries`. The server may have changed other fields (an `updatedAt`, a computed total).\n- **Mapping in `queryFn` and then patching the cache.** Your `setQueryData` now has to build the mapped shape by hand. Keep raw DTOs in the cache and map in `select`.\n- **Pushing data over the realtime channel.** You end up with two code paths producing the same object, and they drift. Push a signal, then refetch.\n- **Putting the access token in `localStorage` 'because it's easier'.** That is exactly what the BFF exists to avoid."
+    }
+  ],
+  "code": [
+    {
+      "file": "TodoList.tsx",
+      "lang": "ts",
+      "caption": "before: the key ignores listId, the data is copied into useState, and the toggle only edits the copy",
+      "source": "function TodoList({ listId }: { listId: string }) {\n  const { data } = useQuery({\n    queryKey: ['todos'],\n    queryFn: () => api.getTodos(listId),\n  });\n  const [todos, setTodos] = useState(data ?? []);\n\n  async function toggle(id: string) {\n    await api.toggleTodo(id);\n    setTodos(t => t.map(x => x.id === id ? { ...x, done: !x.done } : x));\n  }\n\n  return <TodoRows todos={todos} onToggle={toggle} />;\n}",
+      "bad": [
+        3,
+        6,
+        10
+      ],
+      "good": []
+    },
+    {
+      "file": "todoQueries.ts",
+      "lang": "ts",
+      "caption": "after: one factory with a full key, a staleTime, and select mapping the DTO to the feature type",
+      "source": "import { queryOptions } from '@tanstack/react-query';\n\nexport const todoKeys = {\n  list: (listId: string) => ['lists', listId, 'todos'] as const,\n};\n\nexport const todoQueries = {\n  list: (listId: string) =>\n    queryOptions({\n      queryKey: todoKeys.list(listId),\n      queryFn: () => api.getTodos(listId),\n      staleTime: 30_000,\n      select: (dtos): Todo[] =>\n        dtos.map(d => ({ id: d.id, title: d.title, done: d.status === 'DONE' })),\n    }),\n};",
+      "bad": [],
+      "good": [
+        4,
+        10,
+        12,
+        13,
+        14
+      ]
+    },
+    {
+      "file": "useToggleTodo.ts",
+      "lang": "ts",
+      "caption": "after: optimistic update on the raw DTOs, rollback on error, invalidate when settled",
+      "source": "export function useToggleTodo(listId: string) {\n  const qc = useQueryClient();\n  const key = todoKeys.list(listId);\n  return useMutation({\n    mutationFn: (v: { id: string; status: TodoStatus }) => api.setTodoStatus(v.id, v.status),\n    onMutate: async (v) => {\n      await qc.cancelQueries({ queryKey: key });\n      const previous = qc.getQueryData<TodoDto[]>(key);\n      qc.setQueryData<TodoDto[]>(key, old =>\n        old?.map(t => (t.id === v.id ? { ...t, status: v.status } : t)));\n      return { previous };\n    },\n    onError: (_err, _v, ctx) => qc.setQueryData(key, ctx?.previous),\n    onSettled: () => qc.invalidateQueries({ queryKey: key }),\n  });\n}",
+      "bad": [],
+      "good": [
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15
+      ]
+    }
+  ],
+  "soundbite": "Saving changes the server's copy, not the cache's, so after the mutation I invalidate that list's query key and let TanStack Query refetch, or use setQueryData if the response already holds the full new item. And I never copy query data into useState, because that copy is exactly what goes stale."
+}

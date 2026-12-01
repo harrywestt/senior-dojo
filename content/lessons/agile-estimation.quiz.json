@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Deadline Oracle",
+    "taunt": "One date. Just give me one date. I'll hold you to it forever."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "Product wants \"Customers can reschedule a booking\" (any slot, fees inside 24h, staff approval for groups, email + SMS updates). Which first story do you put on the board?",
+      "options": [
+        "Reschedule API endpoint ticket, then a reschedule screen ticket, then a notification ticket",
+        "One 21-point story for the whole feature, so nothing ships half-done",
+        "Customer moves one booking to another free slot and sees a confirmation; fees, groups and SMS come later",
+        "A spike to design the full data model for every reschedule rule before writing any story"
+      ],
+      "answer": 2,
+      "explanation": "Option 3 is a vertical slice. It cuts through UI, API and database for the happy path only, so you can demo it, ship it and learn from it. Fees, group approval and SMS each become later stories (split by rules, paths and interfaces).",
+      "tempting": "Splitting into API, screen and notification tickets feels tidy, but none of those pieces delivers value alone. You learn nothing until all three are finished. That is a horizontal split, which is the classic backend-ticket/frontend-ticket trap."
+    },
+    {
+      "type": "spot",
+      "prompt": "Your Monte Carlo forecast prints a different p50 on every run, and sometimes p95 comes out smaller than p50. Click the line that causes it.",
+      "code": {
+        "file": "forecast.mjs",
+        "lang": "js",
+        "source": "const history = [3, 5, 0, 4, 6, 2, 5, 4, 3, 7, 1, 4];\nconst remaining = 40;\nconst runs = [];\nfor (let i = 0; i < 10_000; i++) {\n  let done = 0, weeks = 0;\n  while (done < remaining) {\n    done += history[Math.floor(Math.random() * history.length)];\n    weeks++;\n  }\n  runs.push(weeks);\n}\nconst pct = p => runs[Math.ceil(p * runs.length) - 1];\nconst result = { p50: pct(0.5), p85: pct(0.85), p95: pct(0.95) };\nconsole.log(result);"
+      },
+      "answerLine": 12,
+      "explanation": "A percentile only means something once the results are in order. Here `runs` is still in simulation order, so `pct` just picks whichever run happened to land at that index. That is noise. Use `runs.sort((a, b) => a - b)` before reading percentiles. The default `.sort()` compares as strings, so 10 would sort before 9. The sampling on line 7 is correct: drawing random real weeks with replacement is the whole technique."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A stakeholder is putting the date this script prints into a customer contract. Roughly how often should you expect the team to hit it?",
+      "code": {
+        "file": "naive-forecast.mjs",
+        "lang": "js",
+        "source": "const history = [3, 5, 0, 4, 6, 2, 5, 4, 3, 7, 1, 4];\nconst remaining = 40;\nconst avg = history.reduce((a, b) => a + b, 0) / history.length;\nconst weeks = Math.ceil(remaining / avg);\nconst due = new Date();\ndue.setDate(due.getDate() + weeks * 7);\nconsole.log(`Done by ${due.toDateString()}`);"
+      },
+      "options": [
+        "About 95% of the time, because it comes from 12 weeks of real data",
+        "Almost never, because averages always underestimate",
+        "Roughly half the time, because a date based on the average sits near the 50th percentile",
+        "Every time, provided nobody adds scope"
+      ],
+      "answer": 2,
+      "explanation": "Dividing by the average gives you the middle outcome, which is about a coin flip. For a contract you want something like the 85th or 95th percentile from a simulation. Tell the stakeholder \"85% likely by week 13\" rather than \"week 11\". The cone of uncertainty means that range is wide early on and narrows as work completes.",
+      "tempting": "\"It's real data\" sounds rigorous. But real data fed through an average still throws away the spread. Weeks with 0 or 1 items happen, and the average hides them."
+    },
+    {
+      "type": "multi",
+      "prompt": "Your lead proposes this capacity helper for sprint planning. Which are genuine problems with it? Select all that apply.",
+      "code": {
+        "file": "Capacity.cs",
+        "lang": "cs",
+        "source": "public sealed record SprintPlan(int TeamSize, int SprintDays);\n\npublic static class Capacity\n{\n    private const double HoursPerPoint = 4.0;\n\n    public static int PlannedPoints(SprintPlan plan, double focusFactor = 0.7)\n    {\n        var hours = plan.TeamSize * plan.SprintDays * 8 * focusFactor;\n        return (int)Math.Floor(hours / HoursPerPoint);\n    }\n}"
+      },
+      "options": [
+        "Points turn into disguised hours, so people start arguing estimates in hours and relative sizing is lost",
+        "A fixed rate assumes every 5-pointer takes equal time, but points also carry uncertainty and complexity",
+        "It plans from theoretical capacity instead of the team's measured throughput",
+        "Math.Floor should be Math.Round; that rounding is the main source of error",
+        "Once points equal hours, they get compared across teams and quietly inflate",
+        "Points should convert to days rather than hours for better accuracy"
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "explanation": "Points exist so you can size relatively (\"this is about twice that\") without pretending to know durations. A conversion rate destroys that, invites cross-team comparison and inflation, and ignores what the team actually delivers. The rounding method and the time unit are cosmetic. The real problem is converting points to time at all."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each oversized story to the SPIDR splitting pattern you'd reach for first.",
+      "pairs": [
+        {
+          "left": "Nobody knows if the payment provider supports partial refunds on captured charges",
+          "right": "Spike: timeboxed research before committing to a story"
+        },
+        {
+          "left": "Checkout must accept card, Apple Pay and pay-by-invoice",
+          "right": "Paths: ship one payment route first, add the others as separate stories"
+        },
+        {
+          "left": "Bookings can be created from the web form, a CSV bulk upload and the public API",
+          "right": "Interfaces: deliver one entry point end-to-end, then the rest"
+        },
+        {
+          "left": "Discounts: percentage, fixed amount, buy-one-get-one, and a max-stacking limit",
+          "right": "Rules: ship the simplest rule, then add the others one story at a time"
+        }
+      ],
+      "explanation": "SPIDR stands for Spikes, Paths, Interfaces, Data and Rules. Each pattern keeps every story vertical. You still go from UI to database. You just narrow what is covered: fewer unknowns, fewer routes, fewer entry points or fewer business rules. Start with the happy path, and let the riskiest unknown drive whether a spike goes first."
+    },
+    {
+      "type": "order",
+      "prompt": "A director asks \"when will the bookings revamp be done?\" Put these in the order you should do them.",
+      "items": [
+        "Agree what \"done\" means and where the scope line sits",
+        "Slice the remaining work into small vertical items and count them",
+        "Pull the last 10-12 weeks of the team's completed-item throughput",
+        "Run a Monte Carlo simulation of weeks-to-finish over thousands of trials",
+        "Give the answer as a range with confidence levels, e.g. 50% by week 9, 85% by week 12",
+        "Re-run the forecast each week as items finish, and narrow the range"
+      ],
+      "explanation": "You can't forecast a fuzzy target, so define done first. Counting right-sized items makes throughput a fair measure, because items are roughly similar in size. That is the core #NoEstimates idea. The simulation turns history into probabilities. Communicating a range keeps the stakeholder honest about uncertainty. Re-forecasting is how you travel down the cone of uncertainty instead of defending a stale date."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Part 1: Finish this Node script so it Monte-Carlo-forecasts how many weeks it will take to finish 40 items, using the 12 historical weekly throughputs. Run at least 10,000 trials and print the 50th, 85th and 95th percentiles, plus one sentence a stakeholder could read. Part 2: In a comment at the bottom, slice this feature into 4 or more vertical stories: \"Customers get email and SMS reminders before their booking, can choose their preferred channel, and can opt out.\" Name the splitting pattern for each story, and put the happy path first.",
+    "starter": "const history = [3, 5, 0, 4, 6, 2, 5, 4, 3, 7, 1, 4];\nconst remaining = 40;\nconst trials = 10_000;\n\nfunction simulateOnce() {\n  // TODO: return number of weeks to finish `remaining` items\n}\n\nfunction percentile(sorted, p) {\n  // TODO\n}\n\n// TODO: run trials, sort, print p50 / p85 / p95 and a stakeholder sentence\n\n/*\nVertical stories for \"booking reminders\":\n1.\n2.\n3.\n4.\n*/",
+    "rubric": [
+      "Samples a random historical week (with replacement) each simulated week, not the average (4)",
+      "Loops until 40 items are done, counting weeks, across at least 10,000 trials (4)",
+      "Sorts numerically and reads the 50th/85th/95th percentiles correctly (4)",
+      "Prints a plain stakeholder statement such as '85% likely within N weeks' (2)",
+      "Gives 4+ stories that each cut through UI, API and data and could ship on their own (no backend/frontend split) (4)",
+      "Labels each story's splitting pattern (paths, interfaces, rules, etc.) and puts the happy path first (2)"
+    ],
+    "max": 20
+  }
+}

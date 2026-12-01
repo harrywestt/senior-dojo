@@ -1,0 +1,130 @@
+{
+  "monster": {
+    "name": "The Moat Leech",
+    "taunt": "Your keep drinks from my moat now. Try testing one pricing rule without spinning me up."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A PR adds this to the domain project of the ordering service. The interviewer-style question from your reviewer: is it a problem, and what's the fix?",
+      "code": {
+        "file": "Ordering.Domain/Orders/Order.cs",
+        "lang": "cs",
+        "source": "using System.ComponentModel.DataAnnotations.Schema;\nusing Microsoft.EntityFrameworkCore;\n\nnamespace Ordering.Domain.Orders;\n\n[Table(\"orders\")]\n[Index(nameof(Reference), IsUnique = true)]\npublic sealed class Order\n{\n    public Guid Id { get; private set; }\n    [Column(TypeName = \"varchar(20)\")]\n    public string Reference { get; private set; } = \"\";\n    public decimal Total { get; private set; }\n}"
+      },
+      "options": [
+        "Leave it. Attributes are just metadata with no runtime cost, so the domain is still pure.",
+        "Turn Order into an interface in Domain and put the concrete EF class in Infrastructure.",
+        "Move the mapping into an IEntityTypeConfiguration<Order> in Infrastructure and drop EF from Domain.",
+        "Create a separate OrderEntity persistence model in Infrastructure and map both ways in every repository."
+      ],
+      "answer": 2,
+      "explanation": "The [Index] attribute lives in an EF Core package. So Domain now has a compile-time dependency on the database library. The arrow points outward, from the keep to the moat. Every project and test that references Domain now drags EF along. And storage decisions, such as a unique index or varchar(20), sit inside the business model. Changing the schema means editing the domain. The fix is cheap. Keep Order as a plain class with private setters. Put all the mapping in OrderConfiguration : IEntityTypeConfiguration<Order> in Infrastructure, using Fluent API (EF's code-based configuration, instead of attributes). Then remove the package reference. [Table] and [Column] come from the base class library, so they add no package. They are still persistence concerns, though, so they move too.",
+      "tempting": "'No runtime cost' is true, and it's beside the point. The dependency rule is about what each project needs in order to compile. Once Domain references EF, nothing stops the next PR from adding a DbContext call to a domain method. A separate persistence model (the last option) is valid. Save it for when the stored shape genuinely differs from the domain shape, because it doubles your mapping code."
+    },
+    {
+      "type": "spot",
+      "prompt": "This is Ordering.Application.csproj. Handlers have started opening their own database connections and running raw SQL. Their unit tests now need a live Postgres. Click the line that makes this possible.",
+      "code": {
+        "file": "Ordering.Application/Ordering.Application.csproj",
+        "lang": "xml",
+        "source": "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net10.0</TargetFramework>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n  <ItemGroup>\n    <ProjectReference Include=\"..\\Ordering.Domain\\Ordering.Domain.csproj\" />\n    <PackageReference Include=\"FluentValidation\" Version=\"12.0.0\" />\n    <PackageReference Include=\"Npgsql.EntityFrameworkCore.PostgreSQL\" Version=\"10.0.0\" />\n    <PackageReference Include=\"Microsoft.Extensions.Logging.Abstractions\" Version=\"10.0.0\" />\n  </ItemGroup>\n</Project>"
+      },
+      "answerLine": 9,
+      "explanation": "Application should only know about Domain and about the ports it declares itself. A port is an interface such as IOrderRepository that says 'I need orders saved' without saying how. The Npgsql provider is a concrete Postgres driver, and that belongs in Infrastructure. Once it's referenced here, any handler can new up a data source, and the use cases fuse to one specific database. Referencing Domain is correct, because that's the arrow pointing inward. FluentValidation and the logging abstractions don't touch any external system. Some teams deliberately let Application reference EF Core's abstractions so they can query through an IApplicationDbContext. That's a defensible pragmatic trade. A Postgres-specific provider is not."
+    },
+    {
+      "type": "multi",
+      "prompt": "This architecture test runs in CI. Predict which changes would make it fail. Select all that apply.",
+      "code": {
+        "file": "Ordering.ArchitectureTests/DomainTests.cs",
+        "lang": "cs",
+        "source": "[Fact]\npublic void Domain_has_no_outward_dependencies()\n{\n    var result = Types.InAssembly(typeof(Order).Assembly)\n        .ShouldNot()\n        .HaveDependencyOnAny(\n            \"Ordering.Application\",\n            \"Ordering.Infrastructure\",\n            \"Microsoft.EntityFrameworkCore\")\n        .GetResult();\n\n    Assert.True(result.IsSuccessful,\n        string.Join(\", \", result.FailingTypeNames ?? Array.Empty<string>()));\n}"
+      },
+      "options": [
+        "Order gains [Index(nameof(Reference))] from Microsoft.EntityFrameworkCore",
+        "Order gains [Required] from System.ComponentModel.DataAnnotations",
+        "Order exposes its lines as a DbSet<OrderLine> 'for convenience'",
+        "Infrastructure adds OrderConfiguration : IEntityTypeConfiguration<Order>",
+        "Domain.csproj gains an Npgsql EF Core PackageReference that no type uses yet",
+        "A domain helper calls EF.Functions.ILike to match customer names"
+      ],
+      "answers": [
+        0,
+        2,
+        5
+      ],
+      "explanation": "NetArchTest reads the compiled types and checks which namespaces they touch. The attribute, the DbSet and EF.Functions all live under Microsoft.EntityFrameworkCore, so those three fail. [Required] passes, because the test only forbids what you list. If you care about it, add the namespace. The configuration class passes too. Infrastructure depending on Domain is the correct direction. The trap is the unused package. The compiler drops references that no code uses, so the test sees nothing until someone actually uses the package. If you want to stop the reference itself, guard the csproj separately. Directory.Build.props rules or a test that reads the project's references both work."
+    },
+    {
+      "type": "order",
+      "prompt": "You're setting up a new ordering service solution that enforces the dependency rule. Put these in the order you'd do them.",
+      "items": [
+        "Create Ordering.Domain with no project or package references",
+        "Create Ordering.Application referencing Domain, and declare IOrderRepository and IPaymentGateway in it",
+        "Create Ordering.Infrastructure referencing Application, and implement the ports with EF Core and the payment SDK",
+        "Create Ordering.Api referencing Application and Infrastructure, and register the adapters in Program.cs",
+        "Add an architecture test project asserting Domain and Application never depend on Infrastructure or EF Core",
+        "Wire the architecture tests into the CI pipeline so a forbidden reference fails the build"
+      ],
+      "explanation": "Build from the inside out. Each project can only reference something that already exists, and you want the innermost project born with zero dependencies. Ports are declared before their adapters, because Infrastructure implements interfaces it finds in Application. That reference is what makes the dependency point inward even though the calls at runtime go outward. Api is the composition root, the one place that knows every concrete type and wires them together for dependency injection. That's why it alone references Infrastructure. The architecture tests come next, because they load the real assemblies. They only protect you once CI runs them on every PR."
+    },
+    {
+      "type": "match",
+      "prompt": "You're mapping the ordering service onto ports and adapters. Match each piece of code to its role.",
+      "pairs": [
+        {
+          "left": "A minimal API POST /orders endpoint that parses JSON and calls the place-order use case",
+          "right": "Driving adapter"
+        },
+        {
+          "left": "IPlaceOrder, the use-case entry point that both the endpoint and an SQS-triggered Lambda call",
+          "right": "Driving port"
+        },
+        {
+          "left": "IPaymentGateway with ChargeAsync(orderId, amount), declared in Application",
+          "right": "Driven port"
+        },
+        {
+          "left": "A payment-provider gateway class in Infrastructure that wraps the provider's HTTP client",
+          "right": "Driven adapter"
+        }
+      ],
+      "explanation": "Ask who starts the conversation. Driving (or primary) code calls into your application. The endpoint and the Lambda are two driving adapters plugged into the same driving port. That's why you can add an SQS entry point without touching a single business rule. Driven (or secondary) code is something your application calls out to. The application declares what it needs (IPaymentGateway), and Infrastructure supplies how (the provider class). Both ports live on the inside. Both kinds of adapter live on the outside."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "The team is adding 30 reference-data lookups (countries, currencies, tax codes) to the ordering service. Each one gets this three-file stack. What do you do?",
+      "code": {
+        "file": "Ordering.Application + Ordering.Infrastructure",
+        "lang": "cs",
+        "source": "// Ordering.Application\npublic sealed class GetCountryListHandler(ICountryRepository countries)\n{\n    public Task<IReadOnlyList<CountryDto>> Handle(CancellationToken ct) =>\n        countries.ListAsync(ct);\n}\n\n// Ordering.Infrastructure\npublic sealed class CountryRepository(OrderingDbContext db) : ICountryRepository\n{\n    public async Task<IReadOnlyList<CountryDto>> ListAsync(CancellationToken ct) =>\n        await db.Countries.AsNoTracking()\n            .Select(c => new CountryDto(c.Code, c.Name)).ToListAsync(ct);\n}"
+      },
+      "options": [
+        "Add a generic IRepository<T> so every lookup reuses one pass-through class.",
+        "Keep the stack for every read. Consistency matters more than file count.",
+        "Let thin read queries project straight from the DbContext; keep ports for the order rules.",
+        "Move CountryDto into Domain so every layer can share it without mapping."
+      ],
+      "answer": 2,
+      "explanation": "Look at what the handler does: nothing. It forwards one call. A layer that only passes things through is called an anaemic layer. It costs files, indirection and review time, and it protects no rule. Layers earn their keep where there's behaviour to isolate and test, such as pricing, stock checks and order state changes. A read-only lookup has none. A pragmatic split keeps the full port-and-adapter path for commands that change orders. Simple queries, kept in Infrastructure or an endpoint behind a thin query interface, project straight from the DbContext. You lose nothing you can test, and you get 60 files back.",
+      "tempting": "The generic repository feels like it removes the duplication, but it only centralises it. You keep the empty layer, and you get a lowest-common-denominator API that leaks IQueryable or grows dozens of special cases. Moving the DTO into Domain is worse, because it puts a screen-shaped type into the business core."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Draw a Mermaid flowchart of a Clean Architecture .NET solution for an ordering service. Show the Domain, Application, Infrastructure and Api projects, plus the external pieces: a Next.js client, Postgres, a payment provider and an SQS queue. Draw arrows for compile-time dependencies, meaning 'this project references that one'. Show where the ports (interfaces) are declared and where they're implemented. Then add one arrow that would be a violation, mark it clearly (for example dashed and labelled VIOLATION), and add a note naming the architecture test that would catch it and where it runs.",
+    "starter": "flowchart LR\n  subgraph External\n    Web[Next.js client]\n    PG[(Postgres)]\n    Pay[Payment provider]\n    Q[[SQS queue]]\n  end\n\n  Api[Ordering.Api]\n  App[Ordering.Application]\n  Dom[Ordering.Domain]\n  Infra[Ordering.Infrastructure]\n\n  %% compile-time dependencies: A --> B means A references B\n  Api --> App\n\n  %% TODO: remaining project references\n  %% TODO: ports in Application, adapters in Infrastructure\n  %% TODO: external systems attached to the right side\n  %% TODO: one violation arrow + note on the arch test",
+    "rubric": [
+      "All project references point inward: Api to Application, Infrastructure to Application, Application to Domain, and Domain references nothing (4)",
+      "Api to Infrastructure is shown and labelled as composition root / DI wiring only (2)",
+      "Ports such as IOrderRepository, IPaymentGateway and IEventPublisher are declared in Application, with implementing adapters shown in Infrastructure (4)",
+      "External systems connect only through adapters: Postgres, the payment provider and SQS publishing via Infrastructure; the Next.js client and SQS consumption via Api or Lambda (3)",
+      "One violating arrow, such as Domain to EF Core or Application to Infrastructure, is clearly marked as a violation (3)",
+      "Note names the catching test (a NetArchTest or ArchUnitNET rule: which assembly, which forbidden namespace) and says it runs in CI on every PR (4)"
+    ],
+    "max": 20
+  }
+}

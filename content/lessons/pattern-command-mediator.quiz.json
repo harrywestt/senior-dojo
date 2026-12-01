@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Crossed-Wire Controller",
+    "taunt": "Why radio the tower when every plane can shout at every other plane?"
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "The payment provider shows a charge for an order that doesn't exist in your database. Logs show TransactionBehaviour ran three times for a single HTTP request. What's the right fix?",
+      "code": {
+        "file": "Orders/PlaceOrderHandler.cs",
+        "lang": "cs",
+        "source": "public sealed class PlaceOrderHandler(AppDbContext db, IMediator mediator)\n    : IRequestHandler<PlaceOrderCommand, Guid>\n{\n    public async Task<Guid> Handle(PlaceOrderCommand cmd, CancellationToken ct)\n    {\n        var order = Order.Create(cmd.CustomerId, cmd.Lines);\n        db.Orders.Add(order);\n        await mediator.Send(new ReserveStockCommand(order.Id, cmd.Lines), ct);\n        await mediator.Send(new ChargeCardCommand(order.Id, order.Total), ct);\n        await db.SaveChangesAsync(ct);\n        return order.Id;\n    }\n}"
+      },
+      "options": [
+        "Wrap the three Send calls in a TransactionScope so they commit or roll back together",
+        "Call SaveChangesAsync before each Send so every step is persisted before the next one runs",
+        "Call stock and payment services directly, save the order, then charge via an outbox message after commit",
+        "Add a marker interface so TransactionBehaviour only runs for the outermost request"
+      ],
+      "answer": 2,
+      "explanation": "Each nested Send goes back through the whole pipeline, so validation, logging and transactions run again for every step. The card was charged mid-handler, then SaveChanges failed, and nothing could undo a charge at an external provider. A handler is one use case, the entry point. Shared steps belong in plain services it calls directly. Side effects that leave your database, like a card charge, should happen after the commit. An outbox does that: you save a 'charge this order' message in the same transaction as the order, and a worker sends it afterwards.",
+      "tempting": "A TransactionScope looks like it makes the steps atomic. It can't. The card charge is an HTTP call to a payment provider, and rolling back your database doesn't refund anyone. The marker-interface trick hides the repeated behaviour runs but still leaves handlers calling handlers."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're adding pipeline behaviours like the one below to a bookings API. Which concerns belong in a behaviour rather than inside individual handlers? Select all that apply.",
+      "code": {
+        "file": "Pipeline/LoggingBehaviour.cs",
+        "lang": "cs",
+        "source": "public sealed class LoggingBehaviour<TRequest, TResponse>(ILogger<TRequest> log)\n    : IPipelineBehavior<TRequest, TResponse> where TRequest : notnull\n{\n    public async Task<TResponse> Handle(TRequest request,\n        RequestHandlerDelegate<TResponse> next, CancellationToken ct)\n    {\n        var sw = Stopwatch.StartNew();\n        var response = await next();\n        log.LogInformation(\"{Request} took {Ms}ms\", typeof(TRequest).Name, sw.ElapsedMilliseconds);\n        return response;\n    }\n}"
+      },
+      "options": [
+        "Run the request's FluentValidation validators and return a 400 before the handler is reached",
+        "Reject a booking whose time slot overlaps an existing booking for the same room",
+        "Commit the EF Core unit of work for commands and skip it for queries",
+        "Send the customer a booking confirmation email",
+        "Check the caller's Auth0 permission against a permission declared on the request type",
+        "Log request name, duration and outcome with the correlation ID"
+      ],
+      "answers": [
+        0,
+        2,
+        4,
+        5
+      ],
+      "explanation": "A behaviour wraps every request the same way, so it suits concerns that are identical for every use case and don't need to know what the use case means: input validation, logging, transaction handling by request kind, and permission checks driven by metadata on the request. Overlapping slots is a business rule. It belongs in the domain model or the handler, where it can be read and tested. The confirmation email only applies to some use cases. It's a side effect that should run after commit, usually from an event or outbox, not from a generic wrapper that every request passes through."
+    },
+    {
+      "type": "spot",
+      "prompt": "Queries are now routed to a read-only Postgres replica. This handler started failing with 'cannot execute UPDATE in a read-only transaction'. Click the line that causes it.",
+      "code": {
+        "file": "Bookings/GetBookingHandler.cs",
+        "lang": "cs",
+        "source": "public sealed record GetBookingQuery(Guid Id) : IRequest<BookingDto?>;\n\npublic sealed class GetBookingHandler(ReadDbContext db)\n    : IRequestHandler<GetBookingQuery, BookingDto?>\n{\n    public async Task<BookingDto?> Handle(GetBookingQuery q, CancellationToken ct)\n    {\n        var dto = await db.Bookings.AsNoTracking().Where(b => b.Id == q.Id)\n            .Select(b => new BookingDto(b.Id, b.Status, b.StartsAt)).FirstOrDefaultAsync(ct);\n        if (dto is null) return null;\n        await db.Bookings.Where(b => b.Id == q.Id).ExecuteUpdateAsync(s => s.SetProperty(b => b.ViewCount, b => b.ViewCount + 1), ct);\n        return dto;\n    }\n}"
+      },
+      "answerLine": 11,
+      "explanation": "A query is supposed to answer a question and leave the system as it found it. That's the promise that lets you send queries to a replica, cache them, or retry them freely. Line 11 quietly writes a view counter, so this 'query' is really a command in disguise. (That's breaking command–query separation.) Move the counter to a separate fire-and-forget command or an analytics event, and keep the query read-only."
+    },
+    {
+      "type": "order",
+      "prompt": "A POST to /bookings/{id}/cancel arrives. Behaviours are registered in this order: Logging, Validation, Transaction. Put these in the order they happen.",
+      "items": [
+        "The endpoint binds the route and body to a CancelBookingCommand",
+        "mediator.Send dispatches the command into the pipeline",
+        "LoggingBehaviour records the start and the correlation ID",
+        "ValidationBehaviour runs the command's validators",
+        "TransactionBehaviour opens a database transaction",
+        "CancelBookingHandler loads the booking and calls booking.Cancel()",
+        "Changes are saved, the transaction commits and the response unwinds out through the behaviours"
+      ],
+      "explanation": "Behaviours nest like Russian dolls. The first one registered is the outermost, so it sees the request first and the response last. Validation sits outside the transaction on purpose: a bad request is rejected before you open a connection or take any locks. The handler runs at the centre, and on the way back out each behaviour finishes its own work. That's how logging gets to record the total duration."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the tool that fits it best.",
+      "pairs": [
+        {
+          "left": "Failed refunds must be retried later by a worker, with a record of who asked for each one",
+          "right": "A command object serialised onto an SQS queue"
+        },
+        {
+          "left": "Every use case must run its validators and log its outcome the same way, without each handler remembering to",
+          "right": "A pipeline behaviour"
+        },
+        {
+          "left": "The bookings dashboard is slow because it loads full aggregates through six joins just to show a table",
+          "right": "A separate read model: a projection query with AsNoTracking or a view"
+        },
+        {
+          "left": "Adding a feature means editing a controller, a service, a repository and a DTO in four different folders",
+          "right": "Vertical slice: request, handler, validator and endpoint in one feature folder"
+        }
+      ],
+      "explanation": "Turning an operation into an object means you can queue it, store it, log it and retry it, and that's what the refund needs. Concerns that apply to every request belong in the pipeline, so no handler can forget them. Reads that are slow because they go through the write model are what CQRS-lite fixes: commands keep the rich domain model, and queries project straight to the shape the screen needs. Vertical slices group code by feature instead of by technical layer, so one change lives in one place."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "New service: three developers, about ten endpoints, Minimal APIs. A colleague proposes adding MediatR from day one. What do you recommend?",
+      "options": [
+        "Adopt it: MediatR is the standard in .NET, so it's the low-risk default",
+        "Skip handlers entirely and keep all logic in the endpoint lambdas, since anything more is over-engineering",
+        "Adopt it, and inject IMediator into domain entities so they can dispatch their own commands",
+        "Inject one handler class per use case directly; add endpoint filters or decorators when cross-cutting needs appear"
+      ],
+      "answer": 3,
+      "explanation": "You get most of the value of MediatR from the shape it pushes you towards: one class per use case, with a clear entry point. You can have that without the library. A directly injected handler is one click away in the IDE. With Send you have to search for which class handles the request type, and that extra hop is indirection the team pays for every day. MediatR also moved to a commercial licence from v13, so it's now a procurement decision as well. Revisit it if the cross-cutting pipeline grows large enough to justify it.",
+      "tempting": "'It's the standard' is the rushed choice. It brings in indirection and a licence question to solve problems this service doesn't have yet. The entity option is worse: it turns the mediator into a service locator, meaning anything can fetch anything from anywhere and dependencies stop being visible in constructors."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "You're reviewing the request types for a room-booking API. (1) For each of the 8 operations, say whether it's a command or a query, and pick a handler shape: A = sync command handler returning an id or Result; B = command queued to SQS for a background handler; C = query handler projecting with AsNoTracking; D = query against a cached or precomputed read model. Give a one-line reason each. (2) Three handlers are shown below. Two of them break command–query separation. Name those two, explain the concrete production risk of each, and propose a fix. Say why the third is acceptable.",
+    "starter": "OPERATIONS\n1. CreateBooking(roomId, start, end)\n2. GetAvailableSlots(roomId, date)\n3. CancelBooking(bookingId, reason)\n4. GetMyUpcomingBookings(userId)\n5. RescheduleBooking(bookingId, newStart)\n6. ExportMonthlyInvoicesCsv(month)\n7. IssueRefund(bookingId, amount)\n8. GetBookingByReference(reference)\n\n| # | Command/Query | Shape (A-D) | Reason |\n|---|---------------|-------------|--------|\n| 1 |               |             |        |\n| 2 |               |             |        |\n| 3 |               |             |        |\n| 4 |               |             |        |\n| 5 |               |             |        |\n| 6 |               |             |        |\n| 7 |               |             |        |\n| 8 |               |             |        |\n\nHANDLER X\npublic async Task<CartDto> Handle(GetCartQuery q, CancellationToken ct)\n{\n    var cart = await db.Carts.FirstOrDefaultAsync(c => c.UserId == q.UserId, ct);\n    if (cart is null) { cart = new Cart(q.UserId); db.Carts.Add(cart); await db.SaveChangesAsync(ct); }\n    return cart.ToDto();\n}\n\nHANDLER Y\npublic async Task<Guid> Handle(CreateBookingCommand cmd, CancellationToken ct)\n{\n    var booking = Booking.Create(cmd.RoomId, cmd.Start, cmd.End);\n    db.Bookings.Add(booking);\n    await db.SaveChangesAsync(ct);\n    return booking.Id;\n}\n\nHANDLER Z\npublic async Task<string> Handle(GetNextInvoiceNumberQuery q, CancellationToken ct)\n{\n    var seq = await db.InvoiceSequences.SingleAsync(ct);\n    seq.Current++;\n    await db.SaveChangesAsync(ct);\n    return $\"INV-{seq.Current:D6}\";\n}\n\nVIOLATIONS:\n\nACCEPTABLE ONE AND WHY:\n",
+    "rubric": [
+      "All 8 operations correctly classified as command or query; 6 export is a query, 7 refund is a command (4)",
+      "Sensible handler shapes: refund queued (B) because it calls an external provider and needs retries; availability and the user's bookings as read-optimised queries (C/D) (4)",
+      "Handler X identified: a GET that creates rows, which breaks on read replicas and caching and races to create duplicate carts under concurrent requests; fix with an explicit CreateCart command or a create-on-first-write approach (4)",
+      "Handler Z identified: a 'query' that burns a sequence number, so retries, prefetching or caching skip or duplicate invoice numbers; fix by making it a command or assigning the number inside IssueInvoice (4)",
+      "Handler Y correctly judged acceptable: returning the new id from a command is pragmatic CQS, because it reports on the write rather than reading the world (2)",
+      "Reasons are concrete production consequences, not definitions (2)"
+    ],
+    "max": 20
+  }
+}

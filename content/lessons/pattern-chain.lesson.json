@@ -1,0 +1,95 @@
+{
+  "oneLiner": "A chain is a line of small steps where each one either deals with the request or hands it to the next, so the order of the steps is part of the logic.",
+  "onTheJob": [
+    {
+      "title": "Tenant check after the bouncer",
+      "story": "A bookings API passes every test. Then one customer's integration gets 403s on every call, because their client never sends the `X-Tenant` header. Tenant resolution is registered after `UseAuthorization`, so the policy compares the user's tenant to `null` and says no. Nothing stops the request early with a clear 'tenant required' message."
+    },
+    {
+      "title": "The approval flow that keeps growing",
+      "story": "Purchase orders need sign-off: team lead first, finance above £5,000, and now legal for new suppliers. Each rule has been another `if` in one 200-line method, and nobody dares reorder them. If each sign-off is a handler that approves, rejects or escalates, the legal step becomes one new class instead of surgery."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What a handler is.** A handler is a function that looks at a request and does something with it. It checks it, changes it, or answers it. Nothing more.\n\n**What a chain is.** Think of airport security. Desk 1 checks your passport. Desk 2 scans your bag. Desk 3 does the body scan. At each desk the officer does one of two things: waves you on to the next desk, or stops you there. The officer at desk 1 knows nothing about how desk 3 works. (That's the **Chain of Responsibility** pattern: a line of handlers where each one either handles the request or passes it to the next.)\n\n| Passenger | Passport | Bag scan | Body scan | Result |\n|---|---|---|---|---|\n| Asha | pass | pass | pass | boards |\n| Ben | no passport, stop | not reached | not reached | turned away at desk 1 |\n| Cleo | pass | knife found, stop | not reached | stopped at desk 2 |\n\n**Short-circuiting.** Ben never reaches the bag scan, because desk 1 didn't pass him on. Ending a chain before its last step is called **short-circuiting**. It's the point of the design: cheap checks first, expensive work only for requests that survived.\n\n**Middleware.** In a web app the passengers are HTTP requests and the desks are **middleware**: small handlers that sit in front of your real code. Each one sees the request on the way in and the response on the way out.\n\n**`next` is just a function.** To pass the request on, a handler calls the next handler as a function. In ASP.NET Core that function has the type `RequestDelegate`. (A **delegate** is a typed function you can keep in a variable and call later. This one takes the request context and returns a `Task`.) If a handler doesn't call `next`, the chain stops. That is all short-circuiting is.\n\nHere is a request with a missing tenant going through logging → tenant → auth → handler. (A **tenant** is one customer company in a B2B app. Their data must never mix with another customer's.)\n\n| Step | Who | What happens |\n|---|---|---|\n| 1 | Logging | writes 'in', calls `next` |\n| 2 | Tenant | header missing, sets status 400, does **not** call `next` |\n| 3 | Auth, handler | never run |\n| 4 | Logging | control comes back here, writes 'out 400' |\n\n**Two words you'll need.** **Authentication** means working out who you are. **Authorisation** means deciding what you're allowed to do. A **401** means 'we don't know who you are'. A **403** means 'we know who you are, and the answer is no'.\n\n**Order is logic.** Authorisation asks, 'may this user see tenant X's bookings?'\n\n- Wrong order: authorisation, then tenant resolution. The tenant is still `null` when the question is asked, so everyone gets a 403.\n- Right order: tenant resolution, then authorisation. The tenant is known, so the question has an answer.\n\nSame desks, different order, different system."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Each `Use` wraps the next one.** Look at the first code block. Each middleware is stored as a function that takes `next` and returns a new function. When the pipeline is built, we loop from the last middleware to the first, wrapping each around the one after it. The result is one function. Call it and desk 1 runs. Desk 1 decides whether to call desk 2, and so on down the line.\n\n**`Use` versus `Run`.** `Use` adds a middleware that receives `next`. `Run` adds the terminal one: the last desk, with no `next` because it's the end of the line. In real ASP.NET Core you write `app.Use(async (context, next) => { ...; await next(context); ... })`. That `next` is the `RequestDelegate`. Your endpoint is the terminal.\n\n**Code after `await next` runs on the way back out.** Logging uses this: write 'in', call `next`, write 'out' with the status. Stopping the chain doesn't skip the way out. In the second code block the logger still reports 400, because it sits outside the tenant step.\n\n**The order in a real ASP.NET Core app.** A sensible default, and why:\n\n1. **Exception handler** (`UseExceptionHandler`). First, because it wraps everything after it. A crash anywhere below becomes a clean 500 response instead of a dropped connection.\n2. **HSTS and HTTPS redirection** (`UseHsts`, `UseHttpsRedirection`). HSTS is a response header telling browsers to use only HTTPS for your domain from now on. Redirection bounces plain HTTP.\n3. **Routing** (`UseRouting`). Works out which endpoint will run, so later steps can read its metadata, such as `[Authorize]`.\n4. **CORS** (`UseCors`). This is the browser's rule for which other websites' scripts may call your API. Before sending the real request, the browser sends an `OPTIONS` 'pre-flight' to ask permission, and that request carries no credentials. If authentication ran first, it would reject the pre-flight and the browser would show a confusing CORS error.\n5. **Authentication** (`UseAuthentication`). Reads the token and sets `HttpContext.User`.\n6. **Your tenant step.** After authentication if the tenant comes from a claim in the token. Before it if the tenant comes from the host or a header that authentication needs. Either way, always before authorisation.\n7. **Authorisation** (`UseAuthorization`). Checks the user against the endpoint's policy. It needs routing's endpoint, authentication's user and your tenant.\n8. **Endpoints** (`MapControllers`). The terminal.\n\n**The Next.js version.** Next.js middleware runs before a request reaches any page or route. It can redirect, rewrite, set headers, or return a response itself. That makes it one desk in front of your app. The last code block is a tenant desk. (Newer Next.js versions call this file `proxy.ts` and the function `proxy`. The idea is the same.)\n\n**The BFF as a chain of chains.** A BFF (backend for frontend) is a thin server owned by the frontend team. It calls APIs on the browser's behalf, so tokens stay server-side. A request goes browser → Next.js middleware (session, tenant) → BFF route handler (attach the Auth0 access token, forward) → .NET pipeline (exception handler, authN, tenant, authZ) → endpoint. Any hop can stop the request. Put the cheapest rejection at the earliest hop."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say 'chain'.**\n\n- The same `if (...) return` checks repeated at the top of many methods.\n- A step that must run before another, and the order lives in someone's head.\n- A request that passes several independent checks, and any one of them can say no.\n- Steps that different people add or remove without touching each other's code.\n\n**Same shape, other places.**\n\n- **Validation chain.** Each rule looks at the input and either returns an error or passes. A booking request: dates valid → room exists → room free → payment method present. Decide whether to stop at the first failure or collect them all. A form wants all of them. An API guarding expensive work wants the first.\n- **Approval chain.** An expense claim: team lead up to £500, finance up to £5,000, director above that. Each handler approves, rejects or escalates to the next. Adding a 'legal' step means adding a handler, not rewriting the others.\n\n**The simpler alternative.** Three steps, fixed order, one place? A plain method with three early returns is clearer than a pipeline. A list of validators you loop over is a chain without the ceremony. Reach for a real pipeline when there are many steps, they're shared across endpoints, or different people own them.\n\n**What seniors argue about.**\n\n- **Hidden order.** The system is only correct if the steps run in a sequence nothing enforces. A test that sends a bad request and asserts the status code catches an accidental reorder.\n- **Middleware versus endpoint filter.** Middleware sees every request, including static files and 404s. If a rule only applies to some endpoints, an authorisation policy or an endpoint filter sits closer to the code it protects.\n- **Shared state.** Middleware that talks to other middleware through `HttpContext.Items` is coupling you can't see in any method signature."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking platform serves hotels. Each hotel is a tenant. The web app sends `X-Tenant` on every call, and the .NET API has an authorisation policy: 'the user must belong to the tenant in the request'.\n\nAn engineer adds `TenantMiddleware` to read the header and store the tenant on the request. They append it right before `MapControllers`, which is after `UseAuthorization`. Everything passes in testing, because the test client always sends the header. And the policy handler quietly falls back to the user's own tenant when none is set.\n\nThen a partner integration goes live. Their client doesn't send the header. The policy runs first, sees no tenant, and returns 403 on every call. The partner's logs say 'forbidden', and the team spends a day checking roles and Auth0 scopes. Nothing is wrong with the permissions. The tenant step simply isn't where it needs to be.\n\nThe fix is two changes:\n\n1. Move tenant resolution between `UseAuthentication` and `UseAuthorization`.\n2. Make it short-circuit: no tenant, return 400 with 'X-Tenant header required', and never call `next`.\n\nThe partner now sees a clear 400 on the first call. The 403 stays reserved for 'known user, wrong tenant'.\n\nThe team also adds one integration test using `WebApplicationFactory`. It sends a request with no header and asserts a 400. If someone reorders the pipeline later, that test fails before a customer does."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **`UseAuthorization` before `UseAuthentication`.** Anything that runs between them sees an anonymous user, and what happens next depends on your auth schemes. Don't rely on it. Authentication first, authorisation second, with routing before both.\n- **Middleware that swallows exceptions.** A `try/catch` that logs and returns without rethrowing hides the failure from the exception handler. The client gets an empty 200 and nobody gets paged. Catch only what you can handle. Otherwise let it bubble up to the exception handler, which sits first for exactly this reason.\n- **Forgetting to stop.** Setting `Status = 400` and then still calling `next` means the endpoint runs anyway. Set the status, then `return`.\n- **Calling `next` twice, or writing to the response and then calling `next`.** Once the response has started, later steps can't change the status or headers.\n- **Putting the exception handler anywhere but first.** It only catches what's inside it. Anything registered before it is unprotected.\n- **Letting a missing value drift downstream.** A null tenant that survives to the policy gives a misleading 403. Validate at the desk that owns the value, and fail there with a message that names the problem.\n- **Hidden ordering rules.** If step B needs step A, write it in a comment next to the registration and cover it with a test."
+    }
+  ],
+  "code": [
+    {
+      "file": "Pipeline.cs",
+      "lang": "cs",
+      "caption": "the pipeline itself: Use wraps each step around the next, Run ends the line and builds the chain",
+      "source": "public sealed class Ctx\n{\n    public Dictionary<string, string> Headers { get; init; } = new();\n    public string? Tenant { get; set; }\n    public int Status { get; set; } = 200;\n}\npublic delegate Task Step(Ctx ctx);\npublic sealed class Pipeline\n{\n    private readonly List<Func<Step, Step>> _parts = new();\n    public Pipeline Use(Func<Ctx, Step, Task> mw)\n    { _parts.Add(next => ctx => mw(ctx, next)); return this; }\n    public Step Run(Step terminal)\n    {\n        for (var i = _parts.Count - 1; i >= 0; i--) terminal = _parts[i](terminal);\n        return terminal;\n    }\n}",
+      "bad": [],
+      "good": [
+        12,
+        15
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "usage: logging, tenant, auth. With no headers the tenant step short-circuits, auth and the handler never run, and logging still sees the 400",
+      "source": "var app = new Pipeline()\n    .Use(async (ctx, next) => {\n        Console.WriteLine(\"log: in\");\n        await next(ctx);\n        Console.WriteLine($\"log: out {ctx.Status}\"); })\n    .Use(async (ctx, next) => {\n        if (!ctx.Headers.TryGetValue(\"X-Tenant\", out var t)) { ctx.Status = 400; return; }\n        ctx.Tenant = t; await next(ctx); })\n    .Use(async (ctx, next) => {\n        if (!ctx.Headers.ContainsKey(\"Authorization\")) { ctx.Status = 401; return; }\n        await next(ctx); })\n    .Run(_ => { Console.WriteLine(\"handler\"); return Task.CompletedTask; });\nawait app(new Ctx()); // prints: log: in, log: out 400",
+      "bad": [],
+      "good": [
+        7,
+        10
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "before: authorisation runs first, and the tenant step arrives too late for the policy",
+      "source": "var app = builder.Build();\n\napp.UseExceptionHandler(\"/error\");\napp.UseHsts();\napp.UseHttpsRedirection();\napp.UseRouting();\napp.UseCors();\napp.UseAuthorization();\napp.UseAuthentication();\napp.UseMiddleware<TenantMiddleware>();\napp.MapControllers();\napp.Run();",
+      "bad": [
+        8,
+        9,
+        10
+      ],
+      "good": []
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after: authN, then tenant (400 if missing), then authZ",
+      "source": "var app = builder.Build();\n\napp.UseExceptionHandler(\"/error\");\napp.UseHsts();\napp.UseHttpsRedirection();\napp.UseRouting();\napp.UseCors();\napp.UseAuthentication();\napp.UseMiddleware<TenantMiddleware>(); // 400 here if the header is missing\napp.UseAuthorization();\napp.MapControllers();\napp.Run();",
+      "bad": [],
+      "good": [
+        8,
+        9,
+        10
+      ]
+    },
+    {
+      "file": "middleware.ts",
+      "lang": "ts",
+      "caption": "Next.js: the same chain with one desk. Newer versions name this file proxy.ts and the function proxy",
+      "source": "import { NextResponse, type NextRequest } from \"next/server\";\n\nexport function middleware(req: NextRequest) {\n  const tenant = req.headers.get(\"x-tenant\") ?? req.nextUrl.hostname.split(\".\")[0];\n  if (!tenant) return new NextResponse(\"Tenant required\", { status: 400 });\n\n  const headers = new Headers(req.headers);\n  headers.set(\"x-tenant\", tenant);\n  return NextResponse.next({ request: { headers } });\n}\n\nexport const config = { matcher: [\"/api/:path*\"] };",
+      "bad": [],
+      "good": [
+        5,
+        9
+      ]
+    }
+  ],
+  "soundbite": "Failing only when the tenant header is missing tells me the tenant step either runs after authorisation or doesn't stop the request, so the policy reads a null tenant and says no. I'd check the pipeline order first: tenant resolution belongs after authentication and before `UseAuthorization`, and it should short-circuit with a 400 instead of letting a missing value drift downstream."
+}

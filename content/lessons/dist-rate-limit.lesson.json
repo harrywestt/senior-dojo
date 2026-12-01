@@ -1,0 +1,106 @@
+{
+  "oneLiner": "Give every caller a fair budget that all your instances share, and say no early and clearly, because a slow yes to everyone is worse than a fast no to one.",
+  "onTheJob": [
+    {
+      "title": "One customer's integration floods your API",
+      "story": "A tenant's nightly sync script has a retry bug and starts sending 500 requests a second. Your database connections run out, and every other tenant sees timeouts on the order screen. Support has three angry tickets, and the only 'fix' on the table is to restart the service."
+    },
+    {
+      "title": "Staying within a third party's rate limits",
+      "story": "Your notification service posts to Slack and creates Jira tickets for hundreds of workspaces. After a big booking import, Slack starts answering 429 and your workers retry instantly, which makes it worse. Messages are now an hour late, and the retry storm is also burning your queue budget."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What a rate limit is.** Picture a bouncer at a club door with a clicker. His rule: this group may bring in 3 people per 10 seconds. Each arrival gets a click. Past the limit, the answer is 'not now'. For an API it's the same: count requests per **key** (the thing you count by: tenant ID, user ID or IP address) and refuse the ones over the limit. That's a **rate limit**. The only real question is how the bouncer counts. Here are five ways, all with the same rule: 3 requests per 10 seconds.\n\n**Fixed window.** Cut time into 10-second boxes (0–10, 10–20, ...). Keep one counter per box and start from zero when a new box begins. It's cheap: one number per key.\n\n| time (s) | box | count in box | result |\n|---|---|---|---|\n| 8.0 | 0–10 | 1 | allow |\n| 9.0 | 0–10 | 2 | allow |\n| 9.5 | 0–10 | 3 | allow |\n| 10.1 | 10–20 | 1 | allow |\n| 10.2 | 10–20 | 2 | allow |\n| 10.3 | 10–20 | 3 | allow |\n\nSix requests in 2.3 seconds, against a limit of 3 per 10. Right at a box boundary, a caller can get double the limit through. That's the **boundary burst**.\n\n**Sliding log.** Store the timestamp of every allowed request. For each new request, drop timestamps older than 10 seconds and count what's left. It's exact, but it costs memory: one entry per request.\n\n| time (s) | timestamps in the last 10 s | result |\n|---|---|---|\n| 1 | none | allow |\n| 2 | 1 | allow |\n| 3 | 1, 2 | allow |\n| 4 | 1, 2, 3 | reject |\n| 12.5 | 3 | allow |\n\n**Sliding window counter.** Keep only two counters: the previous box and the current box. Estimate the last 10 seconds by counting the previous box in proportion to how much of it still overlaps. Say the limit is 5, the previous box had 4 requests, the current box has 2, and we're 3 seconds (30%) into the current box. Estimate = 4 × 0.7 + 2 = 4.8. That's under 5, so allow. You get nearly the accuracy of the log for two numbers per key. It assumes requests were spread evenly in the previous box.\n\n**Token bucket.** A bucket holds up to 3 tokens. Each request takes one. Tokens drip back at 1 per 2 seconds. Empty bucket means reject.\n\n| time (s) | request | tokens before | result |\n|---|---|---|---|\n| 0 | #1 | 3 | allow |\n| 0 | #2 | 2 | allow |\n| 0 | #3 | 1 | allow |\n| 0 | #4 | 0 | reject |\n| 2 | #5 | 1 | allow |\n\nA quiet caller can burst up to the bucket size, then settles to the drip rate.\n\n**Leaky bucket.** The picture is reversed: requests drop into a bucket (a queue) that leaks at a fixed rate, say 1 per second, and the bucket holds 3. Five arrive together. The first three wait and leave at 1, 2 and 3 seconds. The other two find it full and are rejected. The output is perfectly smooth, which suits a downstream system that hates bursts. The price is that requests wait.\n\n**What 'no' looks like.** The standard answer is HTTP **429 Too Many Requests** plus a `Retry-After` header saying how many seconds to wait. Without it, clients guess and hammer you. Most APIs also send `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` (older ones use `X-RateLimit-*`), so well-behaved clients can slow down before they hit the wall.\n\n**Three words people mix up.** **Rate limiting** refuses what's over the cap. **Throttling** slows callers down instead of refusing them, by delaying or queueing. **Backpressure** is when a busy part of the system pushes back on whatever feeds it, so the pressure travels upstream instead of work piling up in memory. A bounded queue is the classic example."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Pick the key first.** In B2B SaaS the tenant is the usual key, because a tenant's integration is what floods you. A per-user key inside the tenant stops one script from eating the whole tenant's budget. IP is the fallback for routes with no identity yet, like login. But offices and mobile networks share one IP, so IP-only limits punish innocent people. Behind a load balancer, the IP you see is the balancer's, so read the forwarded header and trust only the hops you control. A common stack is a tenant limit plus a looser per-IP limit.\n\n**Pick the algorithm for the job.**\n\n- **Token bucket** is the default for APIs. It allows short bursts, and its state is tiny: a token count and a timestamp.\n- **Sliding window counter** is good when you want a clean 'N per minute' in your docs.\n- **Fixed window** is fine when approximate is acceptable, such as a coarse WAF rule.\n- **Sliding log** suits small, exact cases like login attempts.\n- **Leaky bucket** suits protecting a downstream that needs a smooth flow.\n\n**Share the count across instances.** If each instance counts in its own memory, 4 instances with a limit of 100 really allow 400, and the number changes whenever autoscaling kicks in. So the counters live in one place, usually Redis.\n\nThe naive version is `INCR key`, then `EXPIRE key 60` if the result was 1. That's two commands. If the process dies between them, the key never expires and the tenant is locked out for good. The fix is to make the whole decision atomic, meaning it runs as one uninterruptible step. A Redis **Lua script** does that: it reads, refills, decrements and writes with nothing able to sneak in between. Use Redis's own clock (`TIME`) so app servers with drifting clocks don't disagree.\n\nThe costs are one network round trip per request and a new dependency. Decide up front what happens when Redis is down: **fail open** (allow everything) or **fail closed** (reject everything). For most APIs, fail open with an alert is the right call.\n\n**ASP.NET Core.** The built-in middleware (`AddRateLimiter` plus `UseRateLimiter`) ships fixed window, sliding window, token bucket and concurrency limiters. A **partitioned** policy returns a key per request, and each key gets its own limiter. It's in-process, so it's a good per-instance guard but not a global per-tenant quota. Put `UseRateLimiter` after authentication, or the tenant claim isn't there yet. Set the rejection status to 429 and add `Retry-After` in `OnRejected`.\n\n**At the edge.** AWS WAF rate-based rules count requests per IP (or per header or other key) over a window and block anything above a threshold. That's blunt and cheap, and it happens before traffic touches your code. API Gateway throttles with a token bucket (a steady rate plus a burst size) per stage or method, and with usage plans, per API key. Use the edge for crude floods and plan-level quotas. Use the app for per-tenant fairness that needs business knowledge.\n\n**Backpressure.** A limiter protects you from callers. Backpressure protects you from yourself. Every queue in the system gets a **bound** (a maximum size). When it's full, you have two honest options: make the producer wait, or **shed load**, which means rejecting new work early with a 503 so the work already accepted still finishes in time. An unbounded queue just moves the failure to later, as an out-of-memory crash or a backlog an hour deep.\n\n**Respecting third-party limits.** The limiter now points outward. Slack and Jira Cloud both answer 429 with a `Retry-After`, so the rules are:\n\n- Honour that header exactly, and add a little random jitter so your workers don't all wake at once.\n- Keep your own outbound limiter per workspace or token, shared across instances, so you rarely hit the 429 at all.\n- Put the calls behind a queue (SQS) with limited consumer concurrency, so a burst of events turns into a steady trickle."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say 'build a limiter':**\n\n- One tenant's traffic shows up in other tenants' latency graphs.\n- You expose a public or partner API with customer-written scripts and no usage plan.\n- Your logs show clients retrying failed calls in a tight loop.\n- You call a third party that documents a limit, or has already sent you a 429.\n- A login or password-reset endpoint has no cap on attempts.\n\n**The simpler alternative that is often enough.** Start at the edge. A WAF rate-based rule plus an API Gateway usage plan takes an afternoon of Terraform and stops the worst floods. For a single noisy endpoint, a **concurrency limit** (at most N requests in flight per tenant) is often simpler than a rate. It protects the database directly, and it needs no clock. Build the Redis limiter when you need real per-tenant fairness or plan-based quotas.\n\n**What seniors argue about:**\n\n- **Fail open or closed** when the limiter's store is down. Open keeps revenue flowing but drops protection. Closed protects the backend but makes the limiter the weakest link.\n- **Rate or concurrency.** Requests per second says little about cost when one export call is worth a thousand lookups. Some teams weight each request by cost.\n- **Hard cut-off or soft.** Reject at once, or queue briefly and then reject? A short queue smooths blips, but it hides overload and adds latency.\n- **Per-tenant or fair share.** A fixed cap wastes capacity at 3am. A shared pool with per-tenant ceilings uses it better but is harder to explain to customers."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "An ordering platform has one tenant, a restaurant group, whose integration re-syncs its whole menu on every failed call. At 500 requests a second, it holds most of the database connection pool, and every other tenant's checkout slows down.\n\nThe fix is layered. At the edge, a WAF rule caps any single IP at a high ceiling, which catches the dumbest floods before they reach the service. In the API, a per-tenant token bucket lives in Redis, shared by all four ECS tasks. A standard tenant gets a bucket of 100 with a refill of 20 a second. Larger plans get bigger numbers from config, not code.\n\nOver the limit, the API returns 429 with `Retry-After` and the `RateLimit-*` headers. The error body links to the docs. The tenant's script is rewritten to read those headers, and its volume drops within a day.\n\nThe heavy endpoints, like bulk menu import, don't run inline. They write a job into a bounded queue. If the queue is full, the endpoint answers 503 with `Retry-After` instead of accepting work it can't finish. The importers read from the queue with a fixed concurrency, so they can never use more than their share of the database.\n\nOn the outbound side, order notifications go to Slack through SQS. A small consumer pool, with a per-workspace limiter in Redis, keeps calls under Slack's limit. When Slack does answer 429, the worker waits for `Retry-After` plus jitter and puts the message back on the queue.\n\nTwo alerts finish the job. One fires on the 429 rate per tenant, which shows who is hitting limits and whether the limit is too tight. The other fires on queue depth, which is the early warning that backpressure is about to start shedding."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Fixed-window bursts at boundaries.** A caller can send the full limit at the end of one box and again at the start of the next, so up to double the limit passes in a moment. Use a token bucket or sliding window counter if the backend can't take that.\n- **In-memory limiter behind a load balancer.** The effective limit becomes N times your instance count, and it shifts as you scale. Per-instance limits are a safety net, not a quota. Per-tenant quotas need shared state.\n- **`INCR` then `EXPIRE` as two commands.** A crash between them leaves a key that never expires. Do it in a Lua script or set the TTL atomically.\n- **429 with no `Retry-After`.** Clients guess, and they guess 'immediately'. Always say how long to wait.\n- **Retries without jitter.** If every client sleeps exactly the same time, they all return together. Add random jitter, both in your clients and in your calls to third parties.\n- **IP as the only key.** Offices and mobile carriers share IPs, and behind a proxy you may be limiting your own load balancer. Trust only forwarded headers set by hops you control.\n- **Limiter before authentication.** The tenant claim isn't there yet, so everyone falls into the 'anon' bucket.\n- **Unbounded queues.** They look like resilience, but they're just a delayed crash. Bound every queue and decide what happens when it's full.\n- **No plan for the limiter's own outage.** Decide fail open or fail closed in advance, and put a short timeout on the Redis call so it can't become your slowest dependency.\n- **Keys that never expire.** Per-IP or per-user keys can pile up in Redis. Set a TTL slightly longer than the time to refill."
+    }
+  ],
+  "code": [
+    {
+      "file": "RateLimitMiddleware.cs",
+      "lang": "cs",
+      "caption": "before: in-memory fixed window, wrong behind a load balancer, no Retry-After",
+      "source": "var counts = new ConcurrentDictionary<string, int>();\n\napp.Use(async (ctx, next) =>\n{\n    var tenant = ctx.User.FindFirst(\"tenant_id\")?.Value ?? \"anon\";\n    var window = DateTime.UtcNow.ToString(\"yyyyMMddHHmm\");\n    var key = $\"{tenant}:{window}\";\n    var n = counts.AddOrUpdate(key, 1, (_, c) => c + 1);\n    if (n > 100) { ctx.Response.StatusCode = 429; return; }\n    await next();\n});",
+      "bad": [
+        1,
+        6,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after: built-in token bucket per tenant, 429 with Retry-After",
+      "source": "builder.Services.AddRateLimiter(o =>\n{\n    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;\n    o.OnRejected = (ctx, _) =>\n    {\n        if (ctx.Lease.TryGetMetadata(MetadataName.RetryAfter, out var wait))\n            ctx.HttpContext.Response.Headers.RetryAfter = ((int)wait.TotalSeconds).ToString();\n        return ValueTask.CompletedTask;\n    };\n    o.AddPolicy(\"per-tenant\", http => RateLimitPartition.GetTokenBucketLimiter(\n        http.User.FindFirst(\"tenant_id\")?.Value ?? http.Connection.RemoteIpAddress?.ToString() ?? \"anon\",\n        _ => new TokenBucketRateLimiterOptions\n        {\n            TokenLimit = 100, TokensPerPeriod = 20,\n            ReplenishmentPeriod = TimeSpan.FromSeconds(1), QueueLimit = 0\n        }));\n});",
+      "bad": [],
+      "good": [
+        3,
+        6,
+        7,
+        10,
+        11,
+        14,
+        15
+      ]
+    },
+    {
+      "file": "tenantLimiter.ts",
+      "lang": "ts",
+      "caption": "after: one atomic Redis Lua script shared by every instance (token bucket)",
+      "source": "const script = `\nlocal t = redis.call('TIME')\nlocal now = t[1] * 1000 + math.floor(t[2] / 1000)\nlocal s = redis.call('HMGET', KEYS[1], 'tokens', 'ts')\nlocal tokens = tonumber(s[1]) or tonumber(ARGV[1])\nlocal ts = tonumber(s[2]) or now\ntokens = math.min(tonumber(ARGV[1]), tokens + (now - ts) * tonumber(ARGV[2]) / 1000)\nlocal ok = tokens >= 1\nif ok then tokens = tokens - 1 end\nredis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now)\nredis.call('PEXPIRE', KEYS[1], 60000)\nreturn { ok and 1 or 0, math.ceil((1 - tokens) * 1000 / tonumber(ARGV[2])) }\n`;\n\n// capacity 100, refill 20 tokens per second\nconst [allowed, retryMs] = await redis.eval(script, 1, `rl:${tenantId}`, 100, 20) as [number, number];",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        7,
+        10,
+        11
+      ]
+    },
+    {
+      "file": "ImportEndpoints.cs",
+      "lang": "cs",
+      "caption": "after: bounded queue, shed load with 503 instead of growing forever",
+      "source": "var queue = Channel.CreateBounded<ImportJob>(new BoundedChannelOptions(500)\n{\n    FullMode = BoundedChannelFullMode.Wait\n});\n\napp.MapPost(\"/imports\", (ImportJob job, HttpContext http) =>\n{\n    if (queue.Writer.TryWrite(job))\n        return Results.Accepted();\n\n    http.Response.Headers.RetryAfter = \"30\";\n    return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);\n});",
+      "bad": [],
+      "good": [
+        1,
+        8,
+        10,
+        11
+      ]
+    },
+    {
+      "file": "slackClient.ts",
+      "lang": "ts",
+      "caption": "after: honour a third party's Retry-After, with jitter and a retry cap",
+      "source": "async function callSlack(url: string, body: unknown, attempt = 0): Promise<Response> {\n  const res = await fetch(url, { method: \"POST\", body: JSON.stringify(body) });\n  if (res.status !== 429 || attempt >= 5) return res;\n\n  const waitSec = Number(res.headers.get(\"Retry-After\") ?? 1);\n  const jitterMs = Math.random() * 500;\n  await new Promise((r) => setTimeout(r, waitSec * 1000 + jitterMs));\n  return callSlack(url, body, attempt + 1);\n}",
+      "bad": [],
+      "good": [
+        3,
+        5,
+        6,
+        7
+      ]
+    }
+  ],
+  "soundbite": "I'd put a per-tenant token bucket in Redis, shared by every instance, so the noisy tenant gets 429s with a Retry-After once it passes its share and everyone else is untouched. Behind that I'd bound the queues on heavy endpoints and shed load when they fill, then talk to the customer about batching and honouring the headers."
+}

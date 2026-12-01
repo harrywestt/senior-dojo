@@ -1,0 +1,131 @@
+{
+  "monster": {
+    "name": "The Blindfold Phantom",
+    "taunt": "Your logs are a scream in a crowded room, your metrics count every user by name, and your traces stop at the first queue. Find me, detective."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Two weeks after this ships, the CloudWatch metrics bill triples and the orders dashboard takes 40 seconds to load. Click the line that causes it.",
+      "code": {
+        "file": "Orders/OrderMetrics.cs",
+        "lang": "cs",
+        "source": "public sealed class OrderMetrics(IMeterFactory factory)\n{\n    private readonly Counter<long> _placed = factory\n        .Create(\"Shop.Orders\")\n        .CreateCounter<long>(\"orders.placed\");\n\n    public void Record(Order order)\n    {\n        _placed.Add(1,\n            new KeyValuePair<string, object?>(\"tenant.tier\", order.Tenant.Tier),\n            new KeyValuePair<string, object?>(\"payment.method\", order.PaymentMethod),\n            new KeyValuePair<string, object?>(\"customer.id\", order.CustomerId));\n    }\n}"
+      },
+      "answerLine": 12,
+      "explanation": "A metrics backend stores one separate time series for every distinct combination of label values. Tenant tier has maybe 3 values and payment method maybe 5, so that's about 15 series. Add customer ID and you get a new series for every customer who ever orders. That could be hundreds of thousands, each billed and each scanned when the dashboard loads. (This is called high cardinality: a label with too many possible values.) Keep metric labels to small, bounded sets. If you need to know what one customer did, look in logs and traces, where per-request detail is cheap."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A single database timeout produces three identical ERROR entries: one from the repository, one from this service and one from the controller. Each layer uses this same pattern. What do you ask for?",
+      "code": {
+        "file": "Billing/InvoiceService.cs",
+        "lang": "cs",
+        "source": "public async Task<Invoice> GetInvoiceAsync(Guid id, CancellationToken ct)\n{\n    try\n    {\n        return await _repo.GetAsync(id, ct);\n    }\n    catch (Exception ex)\n    {\n        _logger.LogError(ex, \"Failed to get invoice {InvoiceId}\", id);\n        throw;\n    }\n}"
+      },
+      "options": [
+        "Replace `throw;` with `throw new InvoiceException(\"...\", ex)` so each layer adds its own context",
+        "Downgrade the inner layers to LogWarning so only the controller logs at Error",
+        "Delete the try/catch here and in the repo; let the global exception handler log it once, with the trace ID",
+        "Keep the catch, but set a flag in ex.Data so outer layers skip logging an exception already seen"
+      ],
+      "answer": 2,
+      "explanation": "This catch block doesn't recover from anything. It logs and throws the same exception again. So every layer it passes through writes another copy, and your error count triples. One global handler, the ASP.NET Core exception handler middleware, can log the exception once, with the full stack trace and the trace ID. The stack trace already shows every layer it went through. Only catch an exception where you actually do something with it: retry, fall back, or turn it into a specific result. (The name for the bad version is log-and-rethrow.)",
+      "tempting": "Wrapping feels like you're adding context. But every layer still logs, so you still get three entries. You also get three nested exception types to dig through. If the invoice ID matters, put it in a log scope or on the current span. Don't add another catch."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're reviewing this payment capture method before it goes live. Which changes would you request? Select all that apply.",
+      "code": {
+        "file": "Payments/CaptureHandler.cs",
+        "lang": "cs",
+        "source": "public async Task CaptureAsync(Payment payment, string accessToken, CancellationToken ct)\n{\n    var sw = Stopwatch.StartNew();\n    _logger.LogInformation($\"Capturing payment {payment.Id} for {payment.CustomerEmail}\");\n    _logger.LogDebug(\"Calling gateway with token {Token}\", accessToken);\n\n    await _gateway.CaptureAsync(payment.Id, accessToken, ct);\n\n    _logger.LogInformation(\"Captured payment {PaymentId} in {ElapsedMs} ms\",\n        payment.Id, sw.ElapsedMilliseconds);\n}"
+      },
+      "options": [
+        "Line 4: the interpolated string loses PaymentId as a queryable field and makes every message text unique",
+        "Line 4: the customer's email is personal data and shouldn't be written to logs",
+        "Line 5: never log the access token. Debug level isn't a safeguard once someone turns Debug on in prod",
+        "Line 9: switch to $\"...\" as well so both messages read the same way in CloudWatch",
+        "Line 9: use LogError so the elapsed time is picked up by the error-rate alarm",
+        "If you want p99 alerts on capture time, record it in a histogram metric too; logs are poor for percentiles"
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        5
+      ],
+      "explanation": "Look at line 9. You write a template with named holes, like {PaymentId}, and pass the values separately. The logger then stores PaymentId as its own field, so you can filter on it. Line 4 bakes the values into the text, so all you can do is a text search. (This is a message template.) Emails and tokens must never reach logs. Logs get copied, exported and kept for months, and Debug gets switched on during incidents. Timings belong in a histogram as well. A histogram sorts each value into a range, so the metrics backend can work out p99 cheaply. Getting p99 from millions of log lines is slow and expensive. Logging a success at Error level just pollutes your error rate."
+    },
+    {
+      "type": "order",
+      "prompt": "A customer says checkout is \"slow sometimes\". Put these investigation steps in the order you should do them.",
+      "items": [
+        "Check the checkout latency histogram: compare p50 with p99 and note when the spikes happen",
+        "Split the request rate, error rate and duration by route and tenant tier to narrow down where the slowness is",
+        "Pull sample traces from the slow tail for that route and time window",
+        "Read the trace waterfall to find the span that takes up most of the time",
+        "Copy that trace ID into Logs Insights to read what the slow service logged during the request",
+        "Ship a fix and watch p99 on the dashboard to confirm it dropped"
+      ],
+      "explanation": "Go from wide to narrow. Metrics first: they tell you whether there's a problem, how big it is, and when it happens. \"Sometimes\" usually means a high p99 alongside a normal p50. Splitting by labels tells you which route is affected. Traces then show where the time goes inside one slow request. Logs, found via the trace ID, tell you why. Finally you go back to the metric to prove the fix worked. Starting in the logs is the classic mistake: you're searching millions of lines without knowing what you're looking for."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each question you're asked during an incident to the signal you'd reach for first.",
+      "pairs": [
+        {
+          "left": "Are the document workers maxed out? CPU, memory and SQS backlog all look high",
+          "right": "USE method on the resources: utilisation, saturation, errors"
+        },
+        {
+          "left": "Is the bookings API healthy from the callers' point of view?",
+          "right": "RED method on the service: rate, errors, duration"
+        },
+        {
+          "left": "Which downstream call made this one booking request take 9 seconds?",
+          "right": "A distributed trace for that request"
+        },
+        {
+          "left": "What exactly did the worker do with document 4812, step by step?",
+          "right": "Structured logs filtered on DocumentId"
+        }
+      ],
+      "explanation": "USE looks at a resource from the inside: how busy it is, how much work is queued up waiting, and whether it's failing. RED looks at a service from the outside, as its callers experience it. A trace shows one request's journey across services, with a timing bar for each step. Structured logs record the details of each event, and you can filter them on an ID such as DocumentId. If you reach for the wrong one, you waste time. Metrics can't tell you about one particular document. Logs can't easily tell you the p99 across the whole fleet."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "In X-Ray, the upload API's trace ends at the SQS send. The worker's spans appear as separate, unrelated traces, so you can't follow one document end to end. The producer looks like this. What fixes it?",
+      "code": {
+        "file": "Documents/UploadHandler.cs",
+        "lang": "cs",
+        "source": "using var activity = ActivitySource.StartActivity(\"document.upload\");\nactivity?.SetTag(\"document.id\", doc.Id);\n\nawait _sqs.SendMessageAsync(new SendMessageRequest\n{\n    QueueUrl = _queueUrl,\n    MessageBody = JsonSerializer.Serialize(\n        new DocumentUploaded(doc.Id, tenantId))\n}, ct);"
+      },
+      "options": [
+        "Raise the X-Ray sampling rate to 100% so the worker's half of the trace isn't dropped",
+        "Write the current traceparent into the message attributes and read it in the worker to parent its span",
+        "Log DocumentId in both services and join on it in Logs Insights instead of using traces",
+        "Install OpenTelemetry's AWS SDK instrumentation in the worker so it picks the trace up automatically"
+      ],
+      "answer": 1,
+      "explanation": "Over HTTP, the trace context travels in a header called traceparent. It carries the trace ID and the ID of the parent span, and OpenTelemetry adds it for you. A queue message has no headers. Unless the sender puts that context into the message attributes, the worker has nothing to link to, so it starts a brand-new trace. (Passing the trace context from one service to the next is called context propagation.) The fix is to inject the context into MessageAttributes when you send, and extract it in the worker when you receive. Then start the worker's span as a child of that context, or link it.",
+      "tempting": "Sampling decides whether a trace is kept or dropped. It can't join two traces together. At 100% you'd simply pay to store twice as many broken traces. The worker's trace has a different trace ID, and no sampling setting changes that."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Design the observability for an async document-processing pipeline: upload API → SQS → ECS worker → AI extraction call → notification. Fill in each section. Use concrete metric names and labels, span names, alarm thresholds and dashboard panels. Say what you deliberately won't record, and why.",
+    "starter": "## Correlation\n- How one document is followed end to end:\n\n## Logs (event, level, fields)\n- \n\n## Metrics (name, type, labels)\n- \n\n## Spans (name, parent, key attributes)\n- \n\n## Alarms (condition, threshold, who gets paged)\n- \n\n## Dashboards (panels, top to bottom)\n- \n\n## Deliberately not recorded\n- ",
+    "rubric": [
+      "One trace runs from upload to notify: traceparent is written into the SQS message attributes and read in the worker; logs carry the TraceId (4)",
+      "Structured log events at sensible levels, with DocumentId, TenantId and TraceId as fields; no document content, PII or tokens (3)",
+      "Metrics are named with their type: queue age (gauge), processing and AI latency (histograms), outcomes and failures by reason (counters) (4)",
+      "Every label has a small, fixed set of values (e.g. tenant tier, outcome, model), never document or user IDs; per-tenant detail comes from logs and traces (2)",
+      "Spans for each step, including the AI call with model, attempt number and token counts, plus the notify call (3)",
+      "Alarms reflect what users feel and have thresholds: oldest message age, DLQ depth > 0, failure rate, p95 end-to-end time; a RED/USE dashboard (4)"
+    ],
+    "max": 20
+  }
+}

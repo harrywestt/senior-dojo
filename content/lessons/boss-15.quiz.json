@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Whiteout Yeti",
+    "taunt": "Give me a summit date now, little climber. I'll bury you in snow when you miss it."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "Day two of the spreadsheet importer. On a call, the head of sales says: 'Just give me a date I can tell the customer.' You haven't run any spikes yet (a spike is a short, timeboxed experiment to answer one question). Nobody knows how messy customers' sheets are. What do you say?",
+      "options": [
+        "Give the date your gut says, plus a 50% buffer, so you don't look evasive.",
+        "Give a range now, name what drives it, and set a date to narrow it after a timeboxed spike.",
+        "Decline to estimate until the full spec and sample files are signed off.",
+        "Count the stories, multiply by average days per story, and commit to that date."
+      ],
+      "answer": 1,
+      "explanation": "Stakeholders trust honest uncertainty more than false precision. A range, plus the things that move it (messy sheets, column mapping), plus a fixed point when you'll know more, gives sales something usable today. It also shows the uncertainty is being actively reduced.",
+      "tempting": "Gut plus a buffer feels helpful, but it's still a single date built on nothing. Once it's said aloud, it becomes a commitment. The buffer is arbitrary, and you'll lose trust when the spike shows merged cells and twelve date formats."
+    },
+    {
+      "type": "spot",
+      "prompt": "Your Monte Carlo forecast for the 30 remaining importer stories gives p50 and p85 as the same number, 7 weeks, on every run. The stakeholder now thinks 7 weeks is certain. (p85 means 85% of simulated runs finished by then.) Click the line that causes it.",
+      "code": {
+        "file": "Forecast.cs",
+        "lang": "cs",
+        "source": "var results = new int[10_000];\nvar weekly = history.Average();\nfor (var r = 0; r < results.Length; r++)\n{\n    double done = 0; var weeks = 0;\n    while (done < remaining)\n    {\n        done += weekly;\n        weeks++;\n    }\n    results[r] = weeks;\n}\nArray.Sort(results);\nvar p85 = results[(int)(results.Length * 0.85)];"
+      },
+      "answerLine": 2,
+      "explanation": "Monte Carlo works by replaying your real, uneven history at random: one week you finished 1 story, another week 6. Line 2 squashes the history into one average, so all 10,000 runs are identical and the spread disappears. Instead, sample a real past week inside the loop: done += history[Random.Shared.Next(history.Length)]. Then the percentiles separate and the range becomes honest."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "code": {
+        "file": "RiskImportJob.cs",
+        "lang": "cs",
+        "source": "await using var tx = await db.Database.BeginTransactionAsync(ct);\nforeach (var batch in rows.Chunk(500))\n{\n    db.Risks.AddRange(batch.Select(Map));\n    await db.SaveChangesAsync(ct);\n    db.ChangeTracker.Clear();\n    await Task.Delay(throttle, ct); // go easy on the DB\n}\nawait tx.CommitAsync(ct);"
+      },
+      "prompt": "A 400k-row import takes 40 minutes. While it runs, queries on the unrelated, busy notifications table slow down. Dead rows there keep climbing. Autovacuum runs, but removes almost nothing. Why?",
+      "options": [
+        "ChangeTracker.Clear() evicts rows that other requests were reading, so they miss the cache.",
+        "Autovacuum is throttled; raise autovacuum_vacuum_cost_limit so it can keep up.",
+        "The open transaction pins old row versions DB-wide; vacuum can't remove anything it might still see.",
+        "Inserting risks takes foreign-key locks on notifications, which blocks autovacuum."
+      ],
+      "answer": 2,
+      "explanation": "Postgres keeps old row versions so that a transaction which is still running can see them. Vacuum only removes versions that no running transaction could need. A 40-minute transaction holds that cut-off back for the whole database, not just the risks table. The fix is to commit per batch. For all-or-nothing behaviour, write to a staging table, then switch over with an import status. (This is MVCC, multi-version concurrency control, and the cut-off is the xmin horizon.)",
+      "tempting": "Tuning autovacuum is the reflex, but autovacuum is already running. It isn't slow. It isn't allowed to delete those rows. Making it run harder just burns I/O while the dead rows stay."
+    },
+    {
+      "type": "order",
+      "prompt": "The brief 'Customers want to import their existing risk registers from spreadsheets' lands on Monday. Put your planning moves in the order you should make them.",
+      "items": [
+        "Write down the outcome and who it's for: which customers, and what a successful import means to them",
+        "Lay out the user's journey as a backbone: upload, map columns, preview, fix errors, confirm",
+        "Pick the thinnest slice that touches every backbone step end to end",
+        "Timebox spikes on the riskiest unknowns inside that slice",
+        "Run a Monte Carlo forecast on historical throughput for the remaining stories",
+        "Share the forecast as a range, with its assumptions and a date to re-forecast"
+      ],
+      "explanation": "The outcome tells you what 'done' means. The backbone shows the whole journey, so the first slice can cross every step (the walking skeleton) rather than perfecting one layer. Spikes then target the slice's real risks, and their answers feed the story list. Only once that list exists does a forecast mean anything. Sharing it with its assumptions and a re-forecast date is what earns trust."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation on the importer to the move that fixes it.",
+      "pairs": [
+        {
+          "left": "Four developers, nine cards in progress, nothing has reached done in a week",
+          "right": "Set a WIP limit and swarm on finishing before starting"
+        },
+        {
+          "left": "The story 'Build the spreadsheet parser' gives users nothing they can see on its own",
+          "right": "Re-slice vertically: a thin upload-to-saved-risk path for one simple sheet"
+        },
+        {
+          "left": "Nobody knows if customer sheets use merged cells or several header rows",
+          "right": "Timeboxed spike on real sample files, with a written answer"
+        },
+        {
+          "left": "Mid-sprint, the half-built mapping screen must reach main without customers seeing it",
+          "right": "Merge to trunk behind a per-tenant feature flag"
+        }
+      ],
+      "explanation": "Too much work in progress slows everything down, because finishing beats starting. Horizontal stories like 'the parser' hide risk until the end. Vertical slices expose it early. An unknown is cheaper to answer with a short experiment than to estimate around. A long-lived branch hides integration pain, while a flag lets unfinished work merge safely."
+    },
+    {
+      "type": "multi",
+      "prompt": "A teammate wrote these acceptance criteria for the first importer stories. Which problems should you raise in review? Select all that apply.",
+      "code": {
+        "file": "import-register.feature",
+        "lang": "gherkin",
+        "source": "Feature: Import risk register\n  Scenario: Upload spreadsheet\n    Given I am logged in\n    When I upload a file\n    Then the import works correctly\n    And it is fast\n\n  Scenario: Duplicate risks\n    Given my register already contains risk \"R-12\"\n    When I import a sheet that also contains \"R-12\"\n    Then the existing risk is updated, not duplicated"
+      },
+      "options": [
+        "'Then the import works correctly' can't fail a test: it doesn't say what you'd observe",
+        "'And it is fast' needs a number, e.g. 5,000 rows previewed within 10 seconds",
+        "'When I upload a file' doesn't say what kind of file, so the scenario can't be set up",
+        "The duplicate scenario is too specific; acceptance criteria shouldn't use example IDs like R-12",
+        "Every scenario should spell out the Auth0 role and token claims in its Given step"
+      ],
+      "answers": [
+        0,
+        1,
+        2
+      ],
+      "explanation": "Acceptance criteria are only useful if a tester can make them pass or fail. 'Works correctly' and 'fast' can't fail. A file with no stated shape can't be set up as a test. The R-12 scenario is the good one: concrete examples are exactly what make Given/When/Then testable. Auth details belong in a security story or in shared background, not in every scenario."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Brief: \"Customers want to import their existing risk registers from spreadsheets.\" In the editor, produce:\n1. A story map (Mermaid or a table): the backbone of user steps, with stories under each step and release lines.\n2. At least 8 vertically sliced stories, each with Given/When/Then acceptance criteria.\n3. A walking-skeleton first release: the thinnest end-to-end path, and why it's first.\n4. Risks and timeboxed spikes: each with the question it answers and its timebox.\n5. A Monte Carlo-style forecast: history used, story count, p50/p85 dates, and stated assumptions (e.g. story splitting rate, team size).\nThen handle two stakeholder curveballs. For each, say what you'd tell them and what changes in the plan:\n(a) Your largest customer says their register has 40,000 rows with merged cells and must be live in 3 weeks.\n(b) Compliance asks for an audit trail of every risk created or changed by an import.",
+    "starter": "## Story map\n```mermaid\nflowchart LR\n  A[Upload sheet] --> B[Map columns] --> C[Preview & fix errors] --> D[Confirm import] --> E[Review results]\n```\n| Release | Upload sheet | Map columns | Preview & fix errors | Confirm import | Review results |\n|---|---|---|---|---|---|\n| Walking skeleton | | | | | |\n| Release 2 | | | | | |\n| Later | | | | | |\n\n## Stories (8+)\n### S1:\nGiven \nWhen \nThen \n\n## Walking skeleton\n\n## Risks and spikes\n| Risk | Spike question | Timebox |\n|---|---|---|\n\n## Forecast\n- Throughput history (stories/week):\n- Remaining stories:\n- p50:\n- p85:\n- Assumptions:\n\n## Curveball (a): 40k rows, merged cells, 3 weeks\n\n## Curveball (b): audit trail\n",
+    "rubric": [
+      "Story map has a clear user-journey backbone, with stories placed under steps and release lines drawn (6)",
+      "At least 8 stories, each a vertical slice that delivers something a user can see; no 'build the parser' layers (8)",
+      "Acceptance criteria are testable Given/When/Then with concrete examples, including error and duplicate cases (6)",
+      "Walking skeleton crosses every backbone step for one simple sheet, and the reasoning is given (5)",
+      "Risks are named honestly (messy formats, size, mapping, duplicates); spikes have a question and a timebox (5)",
+      "Forecast samples real throughput history, gives a range (p50/p85), and states its assumptions and a re-forecast point (6)",
+      "Curveballs: trades scope or date explicitly (no silent crunch); audit trail is placed as a story with its impact on the forecast (4)"
+    ],
+    "max": 40
+  }
+}

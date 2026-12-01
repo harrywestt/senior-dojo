@@ -1,0 +1,119 @@
+{
+  "oneLiner": "Never change a live schema in one step: add the new thing, move the data and the code across over several deploys, and only then remove the old thing, so every version of the code that's running always has a schema that works.",
+  "onTheJob": [
+    {
+      "title": "Renaming a column on a busy table",
+      "story": "Someone decides `owner_id` is a bad name and runs a one-line `RENAME COLUMN` as part of the release. The rename itself takes milliseconds, but the old ECS tasks are still draining and every query they run now fails with 'column owner_id does not exist'. Your error rate spikes for the five minutes the rollout takes, and a rollback can't help because the column has already moved."
+    },
+    {
+      "title": "A migration locked a table during business hours",
+      "story": "A migration adds an index to a table with 30 million rows using a plain `CREATE INDEX`. For four minutes every INSERT and UPDATE on that table waits, requests time out, and the support channel lights up. The SQL was correct and the review was fine. Nobody asked what lock it takes or for how long."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Everything in this lesson rests on five ideas. If any feels fuzzy, this is the place to fix it.\n\n**Two versions of your code run at once.** During a rolling deploy, new instances start while old ones drain. For a few minutes both versions talk to the same database.\n\n| Time | Instances running |\n|---|---|\n| 10:00 | v1, v1, v1, v1 |\n| 10:02 | v1, v1, v1, v2 |\n| 10:05 | v1, v2, v2, v2 |\n| 10:07 | v2, v2, v2, v2 |\n\nSo a schema change has to work for the code before it and the code after it. That property is called being **backward compatible**. A change that only works for v2 breaks v1 for the whole of that 10:02 to 10:05 window. A rollback to v1 hits the same problem later.\n\n**DDL and DML.** DDL (data definition language) means statements that change the *structure*: `ALTER TABLE`, `CREATE INDEX`, `DROP COLUMN`. DML (data manipulation language) means statements that change *rows*: `INSERT`, `UPDATE`, `DELETE`. Migrations are mostly DDL, and DDL is where the dangerous locks come from.\n\n**Locks.** A lock is a 'do not touch' sign Postgres puts on a table while a statement runs. There are different strengths. The strongest is `ACCESS EXCLUSIVE`: while it's held, nothing else can touch the table, not even a `SELECT`. Most forms of `ALTER TABLE` take it.\n\nThe nasty part is the queue. A waiting lock request blocks everything behind it:\n\n| Time | Session | What it does | State |\n|---|---|---|---|\n| 0s | A | long report `SELECT` starts (runs 30s) | running |\n| 1s | B | `ALTER TABLE controls ...` needs `ACCESS EXCLUSIVE` | waiting for A |\n| 2s | C | ordinary `SELECT` from the API | stuck behind B |\n| 3s | D | ordinary `INSERT` from the API | stuck behind B |\n\nB hasn't changed anything yet, but it already froze the table for everyone. This is a **lock queue pile-up**. The fix is `lock_timeout`: a setting that tells the statement to give up and error out if it can't get its lock within, say, 3 seconds. A failed migration you can retry is far better than a frozen table.\n\n**Metadata-only versus rewrite.** Some DDL only edits Postgres's internal catalogue (the table of tables and columns), so it's instant. Other DDL has to read or rewrite every row while holding a lock.\n\n| Statement | Work on the rows | Lock held for |\n|---|---|---|\n| `ADD COLUMN note text` | none | milliseconds |\n| `ADD COLUMN status text NOT NULL DEFAULT 'open'` (Postgres 11+) | none; the default is stored in the catalogue | milliseconds |\n| `ADD COLUMN token uuid DEFAULT gen_random_uuid()` | rewrites the table (the default is *volatile*, meaning different per row) | minutes |\n| `ALTER COLUMN x SET NOT NULL` on existing data | scans every row to check | as long as the scan |\n| `CREATE INDEX` | reads every row, blocks writes | as long as the build |\n\n**Backfill.** A backfill copies or computes data for existing rows, for example filling a new column from an old one.\n\n| id | owner_id | accountable_person_id |\n|---|---|---|\n| 1 | p1 | NULL |\n| 2 | p2 | NULL |\n\nAfter the backfill, `accountable_person_id` is `p1` and `p2`. On a big table, never do it as one giant `UPDATE`: it holds row locks for the whole run, bloats the table with dead row versions, and makes replicas lag. Do it in small batches instead.\n\n**Expand, migrate, contract.** This is the pattern that ties it together. **Expand**: add the new structure without removing anything. **Migrate**: write to both, backfill, move reads over. **Contract**: remove the old structure once nothing uses it. Each phase ships as its own deploy, so every step is backward compatible."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Why a rename is dangerous.** In Postgres, `RENAME COLUMN` is metadata-only and instant, so the lock isn't the problem. Compatibility is. The moment it commits, every running v1 instance is querying a column that no longer exists. A rename is really 'add a new column, move everything over, drop the old one'. Here's the plan for `controls.owner_id` to `controls.accountable_person_id`.\n\n**Deploy 1: expand.** Add the nullable `accountable_person_id`. If `owner_id` is `NOT NULL`, drop that constraint now, because later code will stop writing it. Build any index with `CREATE INDEX CONCURRENTLY`. Code doesn't change. *Rollback:* drop the new column. Nothing uses it yet.\n\n**Deploy 2: dual write.** The app writes both columns on every insert and update, and reads the new one falling back to the old. *Rollback:* redeploy v1. The new column just goes stale, and the backfill can rerun.\n\n**Backfill (no deploy).** Copy `owner_id` into `accountable_person_id` in batches, only where the new column is still `NULL`. Then verify: `SELECT count(*) WHERE accountable_person_id IS DISTINCT FROM owner_id` must be zero.\n\n**Deploy 3: switch reads.** The app reads only the new column but still writes both. *Rollback:* redeploy deploy 2. The old column is still current.\n\n**Deploy 4: stop writing the old column.** From here the old column goes stale, so rollback means a reverse backfill. Wait a release or two before moving on.\n\n**Deploy 5: contract.** Once no running code references `owner_id`, drop it. This is the point of no return, so take a snapshot first. *Rollback:* restore or re-add and backfill. Treat this step as one-way.\n\n**Adding NOT NULL without a long lock.** `SET NOT NULL` on a big table scans every row under `ACCESS EXCLUSIVE`. The safe sequence is:\n\n- `ADD CONSTRAINT ... CHECK (col IS NOT NULL) NOT VALID`. This is instant and enforces the rule for new writes only.\n- `VALIDATE CONSTRAINT`. This scans the table but only takes a light lock, so reads and writes continue.\n- `SET NOT NULL`. Since Postgres 12 it sees the validated check and skips the scan.\n- Drop the now-redundant check.\n\nA brand-new column with a constant default is the easy case. `ADD COLUMN ... NOT NULL DEFAULT 'open'` is instant on Postgres 11+.\n\n**Locks and timeouts.** Put `lock_timeout` on every DDL step. Inside a migration transaction use `SET LOCAL lock_timeout = '3s'`, which lasts until the transaction ends. `CREATE INDEX CONCURRENTLY` builds the index without blocking writes. It does this by scanning the table more than once. The trade-offs: it's slower, it can't run inside a transaction, and if it fails it leaves an `INVALID` index behind that you must drop and retry.\n\n**Batched backfills.** Pick a batch size (a few thousand rows), update only rows that still need it, commit after each batch, and pause briefly between batches so replicas and autovacuum keep up. Make it restartable: the `WHERE new IS NULL` filter means a crashed run just resumes.\n\n**EF Core in CI/CD.** `dotnet ef migrations add` is a starting point, not the final word. Read the generated code, and for live tables hand-write the steps above. To apply migrations, build an artefact once and run it as its own pipeline step:\n\n- **Idempotent script**: `dotnet ef migrations script --idempotent` emits SQL that checks `__EFMigrationsHistory` and applies only what's missing. It's reviewable, and safe to run twice.\n- **Migration bundle**: `dotnet ef migrations bundle` produces a single executable that applies migrations. The runner needs no SDK, and it runs fine as a one-off ECS task.\n\nRun it **once, before the rollout**. Don't call `Database.MigrateAsync()` at startup with multiple instances. Several instances race on boot. The app's database role needs DDL rights it shouldn't have. A slow migration fails health checks. The new schema also lands while old instances are still serving. A failed migration then crash-loops the whole service. Recent EF Core versions take a lock to stop two instances applying migrations simultaneously, which fixes the race but none of the other problems.\n\nExpand migrations go out *before* the code that needs them. Contract migrations go out *after* the code that stopped needing the old column is fully rolled out. That means they ship in different releases."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say 'do the full dance':**\n\n- The table is big or hot: millions of rows, or written to constantly.\n- You run several instances with rolling deploys, so two versions always overlap.\n- There's no maintenance window. Customers in different timezones means there's never a quiet hour.\n- You need to be able to roll back a deploy without a data fix.\n\n**The simpler thing that's often enough:**\n\n- **Small or cold table, internal tool, or an agreed maintenance window.** One plain migration with a `lock_timeout` is fine. Five deploys for a 2,000-row lookup table is theatre.\n- **Don't rename the column at all.** If the real pain is the C# name, map it: `builder.Property(c => c.AccountablePersonId).HasColumnName(\"owner_id\")`. The database keeps its ugly name, the code gets the good one, and nothing can break. Many teams stop here, and it's a legitimate call.\n\n**What seniors argue about:**\n\n- Is a rename worth five steps? Some teams have a standing rule: names in the database are forever, and we fix them in code.\n- Dual-write in application code or in a database trigger? A trigger can't be forgotten by a code path, but it hides logic in the database. App code is visible but easy to miss in one place.\n- Hand-rolled expand/contract versus tools that automate it with views and versioned schemas (pgroll is one). Tools reduce typing, but they add a moving part you now depend on.\n- How long to wait before contracting. One release is tidy. A month is safer. Disk is cheap, outages aren't."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A compliance product has a `controls` table with 40 million rows, written to all day by customers across three continents. The column `owner_id` actually means 'the person accountable for this control', and the mismatch keeps confusing new engineers. The team agrees to rename it to `accountable_person_id`. Nobody wants downtime.\n\nOn Monday, deploy 1 ships an EF Core migration. It sets `lock_timeout` to three seconds, adds the nullable column, and drops `NOT NULL` from `owner_id`. A second migration in its own file builds the index with `CREATE INDEX CONCURRENTLY`. The foreign key to `people` is added as `NOT VALID` and validated afterwards, so it doesn't lock both tables for a long scan. The first attempt fails on the lock timeout because a reporting query is running. The pipeline retries, and it goes through.\n\nOn Tuesday, deploy 2 teaches the app to write both columns and read the new one first. Then an engineer starts the backfill script: 5,000 rows per batch, 200 ms pause, `WHERE accountable_person_id IS NULL`. It takes about two hours and replica lag never passes a second. A check query confirms zero mismatches.\n\nOn Wednesday, deploy 3 reads only the new column. A bug shows up in an export, so they roll back to deploy 2 within minutes with no data fix needed. They fix it and redeploy. Deploy 4 stops writing `owner_id` the following week.\n\nAfter another release with no complaints, they take an RDS snapshot and ship deploy 5: `lock_timeout` of three seconds, then `DROP COLUMN owner_id`. The old code is long gone, so nothing notices. The whole rename took nine days and zero seconds of downtime. Every step could be undone until the final drop."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Dropping a column the old code still reads.** During a rolling deploy, or a rollback, old instances still select it. EF Core lists columns explicitly, so the first query fails with 'column does not exist'. Only contract after the last reader is gone.\n- **Plain `CREATE INDEX` on a busy table.** It blocks every `INSERT`, `UPDATE` and `DELETE` until it finishes. Use `CREATE INDEX CONCURRENTLY`, outside a transaction, and put it in its own EF migration with `suppressTransaction: true`.\n- **No `lock_timeout`.** One long-running query ahead of your `ALTER` makes the whole table queue behind you.\n- **Leaving `owner_id` as `NOT NULL`.** Once new code stops writing it, every insert fails. Relax the constraint during expand.\n- **A failed concurrent index.** It leaves an `INVALID` index that still slows writes. Check for it, drop it and retry.\n- **One giant backfill `UPDATE`.** Long transactions, table bloat, replica lag. Batch it.\n- **A backfill that overwrites newer data.** Always filter on `new IS NULL`, so rows already written by the dual-write code are left alone.\n- **Volatile defaults.** `DEFAULT gen_random_uuid()` on an existing column rewrites the whole table. Add the column nullable, then backfill.\n- **`SET NOT NULL` or adding a foreign key directly.** Both scan under a heavy lock. Use `NOT VALID`, then `VALIDATE`.\n- **Contracting too soon.** Once the column is dropped, rollback means restoring data. Wait a release and snapshot first.\n- **`MigrateAsync()` on startup with many instances.** Races, over-privileged app role, failed health checks, crash loops. Run migrations once from the pipeline."
+    }
+  ],
+  "code": [
+    {
+      "file": "20261123_RenameOwner.sql",
+      "lang": "sql",
+      "caption": "before: one deploy, three dangerous things",
+      "source": "-- 'simple' rename, shipped in a single release\nBEGIN;\nALTER TABLE controls RENAME COLUMN owner_id TO accountable_person_id;\nCREATE INDEX ix_controls_accountable ON controls (accountable_person_id);\nALTER TABLE controls ALTER COLUMN accountable_person_id SET NOT NULL;\nCOMMIT;",
+      "bad": [
+        3,
+        4,
+        5
+      ],
+      "good": []
+    },
+    {
+      "file": "20261123_ExpandAccountablePerson.sql",
+      "lang": "sql",
+      "caption": "after: deploy 1 (expand), additive only, with a lock timeout",
+      "source": "-- Deploy 1: nothing reads the new column yet\nBEGIN;\nSET LOCAL lock_timeout = '3s';\nALTER TABLE controls ADD COLUMN accountable_person_id uuid;\nALTER TABLE controls ALTER COLUMN owner_id DROP NOT NULL;\nCOMMIT;",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        5
+      ]
+    },
+    {
+      "file": "Control.cs",
+      "lang": "cs",
+      "caption": "after: deploy 2, the app writes both columns",
+      "source": "public class Control\n{\n    public Guid Id { get; set; }\n\n    [Obsolete(\"Deploy 4 stops writing this; deploy 5 drops it.\")]\n    public Guid? OwnerId { get; set; }\n    public Guid? AccountablePersonId { get; set; }\n\n    // Deploy 2: dual write. Deploy 3: read the new column only.\n    public void AssignAccountable(Guid personId)\n    {\n        AccountablePersonId = personId;\n        OwnerId = personId;\n    }\n}",
+      "bad": [],
+      "good": [
+        12,
+        13
+      ]
+    },
+    {
+      "file": "backfill.sql",
+      "lang": "sql",
+      "caption": "after: batched, restartable backfill (run in a loop until 0 rows)",
+      "source": "-- Each run is its own transaction. Sleep ~200ms between runs.\nUPDATE controls c\nSET accountable_person_id = c.owner_id\nWHERE c.id IN (\n  SELECT id FROM controls\n  WHERE accountable_person_id IS NULL AND owner_id IS NOT NULL\n  ORDER BY id\n  LIMIT 5000\n  FOR UPDATE SKIP LOCKED\n);",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        7,
+        8
+      ]
+    },
+    {
+      "file": "20261124_IndexAccountablePerson.cs",
+      "lang": "cs",
+      "caption": "after: concurrent index in its own EF Core migration, outside a transaction",
+      "source": "public partial class IndexAccountablePerson : Migration\n{\n    protected override void Up(MigrationBuilder migrationBuilder) =>\n        migrationBuilder.Sql(\n            \"CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_controls_accountable ON controls (accountable_person_id);\",\n            suppressTransaction: true);\n\n    protected override void Down(MigrationBuilder migrationBuilder) =>\n        migrationBuilder.Sql(\n            \"DROP INDEX CONCURRENTLY IF EXISTS ix_controls_accountable;\",\n            suppressTransaction: true);\n}",
+      "bad": [],
+      "good": [
+        5,
+        6
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "before: every instance migrates on boot",
+      "source": "var app = builder.Build();\n\n// every instance races to change the schema on startup\nusing (var scope = app.Services.CreateScope())\n{\n    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();\n    await db.Database.MigrateAsync();\n}\n\napp.Run();",
+      "bad": [
+        3,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "migrate.sh",
+      "lang": "bash",
+      "caption": "after: build once, migrate once in the pipeline, before the rollout",
+      "source": "# CI: build the bundle once\ndotnet ef migrations bundle --self-contained -r linux-x64 -o artifacts/migrate --force\n\n# pipeline step (one-off task), using a migration-only DB role\n./artifacts/migrate --connection \"$MIGRATION_CONNECTION\"\n\n# alternative: reviewable SQL that skips what's already applied\ndotnet ef migrations script --idempotent -o artifacts/migrate.sql\npsql \"$MIGRATION_CONNECTION\" -v ON_ERROR_STOP=1 -f artifacts/migrate.sql",
+      "bad": [],
+      "good": [
+        2,
+        5
+      ]
+    }
+  ],
+  "soundbite": "I'd never rename in one step, because old and new code overlap during a deploy. I'd expand by adding the new column, dual-write and backfill in batches, switch reads, stop writing the old one, and only then drop it, each as its own deploy with a rollback, using lock_timeout and concurrent indexes so no step holds a heavy lock."
+}

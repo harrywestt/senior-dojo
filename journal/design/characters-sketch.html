@@ -1,0 +1,163 @@
+<style>
+  .cs { background:#0a0a12; padding: 24px; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; color:#e9ebf3; display:flex; flex-direction:column; gap: 22px; }
+  .cs h2 { margin: 0 0 4px; font: 800 13px "Segoe UI"; letter-spacing: 3px; text-transform: uppercase; color:#9fb6d9; }
+  .cs .sub { color:#9aa3bd; font-size: 13px; margin-bottom: 12px; }
+  .panel { background: rgba(15,17,30,.9); border: 1px solid rgba(255,255,255,.1); border-radius: 12px; padding: 18px 20px; }
+  .row { display:flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; }
+  .card { background: rgba(255,255,255,.035); border-radius: 10px; padding: 12px 12px 10px; text-align:center; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+  .card canvas { image-rendering: pixelated; display:block; margin: 0 auto 8px; }
+  .card b { display:block; font-size: 13px; } .card span { font-size: 11px; color:#9aa3bd; }
+  .card.sel { box-shadow: inset 0 0 0 2px #ff9a5a; }
+  .lv { display:inline-block; font: 800 10px "Segoe UI"; letter-spacing: 1.5px; padding: 2px 6px; border-radius: 99px; background: rgba(255,154,90,.15); color:#ffcf9e; margin-bottom: 6px; }
+  .arena { position: relative; height: 230px; border-radius: 10px; overflow:hidden; background: linear-gradient(#1a1530, #0e0c1a 70%, #17122a); }
+  .arena canvas { image-rendering: pixelated; width: 100%; height: 100%; display:block; }
+  .btn { border:0; border-radius: 8px; padding: 7px 12px; font: 600 13px "Segoe UI"; cursor:pointer; color:#2a0f08; background: linear-gradient(180deg,#ffc89a,#ff9a5a 55%,#f07f45); }
+  .btn.ghost { color:#e9ebf3; background: rgba(255,255,255,.06); box-shadow: inset 0 0 0 1px rgba(255,255,255,.18); }
+  table.tiers { border-collapse: collapse; width: 100%; font-size: 13px; } .tiers td { padding: 5px 8px; border-bottom: 1px solid rgba(255,255,255,.08); } .tiers td:first-child { color:#ffcf9e; white-space: nowrap; }
+</style>
+<div class="cs">
+  <div class="panel"><h2>Bosses · they escalate with the worlds</h2><div class="sub">Five of eighteen shown, one from each tier. Front-facing so they square up to the ninja in the fighting-game view.</div><div class="row" id="bosses"></div></div>
+  <div class="panel"><h2>Weapons · unlocked by level</h2><div class="sub">Pick one, then press Attack to see its move in the arena. The equipped weapon is used on every correct answer.</div>
+    <div class="row" id="weapons"></div>
+    <div class="arena" style="margin-top:14px"><canvas id="arena" width="384" height="96"></canvas></div>
+    <div class="row" style="margin-top:10px"><button class="btn" id="attack">Attack ▶</button><span class="sub" id="wdesc" style="margin:0"></span></div>
+  </div>
+  <div class="panel"><h2>Robes · won, not bought</h2><div class="sub">Earned from bosses, streaks and certifications. Swap any time on the gear screen.</div><div class="row" id="robes"></div></div>
+  <div class="panel"><h2>Proposed boss roster</h2><table class="tiers" id="roster"></table></div>
+</div>
+<script>
+(function () {
+  const hex = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  const mirror = half => half.map(r => r + [...r].reverse().join(''));
+  function paint(canvas, rows, pal, scale) {
+    const w = Math.max(...rows.map(r => r.length)), h = rows.length;
+    canvas.width = w; canvas.height = h; canvas.style.width = w * scale + 'px'; canvas.style.height = h * scale + 'px';
+    const c = canvas.getContext('2d');
+    rows.forEach((r, y) => [...r].forEach((ch, x) => { if (pal[ch]) { c.fillStyle = pal[ch]; c.fillRect(x, y, 1, 1); } }));
+  }
+  const card = (host, rows, pal, scale, title, sub, extra = '') => { const d = document.createElement('div'); d.className = 'card'; d.innerHTML = `${extra}<canvas></canvas><b>${title}</b><span>${sub}</span>`; host.appendChild(d); paint(d.querySelector('canvas'), rows, pal, scale); return d; };
+
+  // ---------------- bosses ----------------
+  const FROG = mirror([
+    '..........c.c.', '..........cccc', '...ooo....cJcc', '..oeeeo..ooooo', '.oeekkeooggggg', '.oeekkeoGGgggg', '..oeeeoGgggggg', '.oggggggggwggg',
+    'oggGgggggggggg', 'oggggggggggggg', 'ogdmmmmmmmmmmm', 'ogdmmmtttttttt', 'oggdmmmmmmmmmm', '.ogddddddddddd', '.oggggyyyyyyyy', 'oggwgyyYyyyyyy',
+    'ogggyyyyyyYyyy', 'oGgggyyyyyyyyy', 'oggggggyyyyyyy', 'ogGgggggoooooo', 'ogggggggo.....', '.oxoxoxoo.....']);
+  const FROGP = { o: '#0d140c', g: '#5d9a4a', G: '#8cc56a', d: '#3d6b34', w: '#44753a', y: '#d8d08a', Y: '#b4aa62', e: '#f3f0da', k: '#120e0a', m: '#4a1420', t: '#d9516a', c: '#e0b24a', J: '#c2463f', x: '#e6dccb' };
+
+  const KRAKEN = mirror([
+    '..........ooooo', '........oopPPPp', '.......opPPpppp', '......opPpppppp', '......oPpppppdp', '......oppeekkpp', '......oppeeekpp', '......opppppppp',
+    '.......oppppppp', '........oddpppp', '.oo.....opppppp', 'opPo...oppdpppd', 'opso..oppdopdop', 'opPo.oppdo.opdo', '.opooppdo..opo.', '..oppspdo...ops', '...opppo....opo', '....ooo......o.']);
+  const KRAKENP = { o: '#12060e', p: '#8e3b6a', P: '#b85a8c', d: '#5e2246', e: '#ffd86b', k: '#1a0a12', s: '#e6b0c8' };
+
+  const DRAGON = mirror([
+    'o...............h...', 'oo..............hh..', 'oWo............ohoo.', 'oWWo..........obbbbb', 'owWWo........obBbbbb', 'owwWWo......obBBbbbb', 'owwwWWo....obbekbbbb',
+    'owwwwWWo..obbbeebbbb', 'owwwwwWWoobdbbbbbbbb', 'owwwwwwWWbbddbbbbbbb', 'owwwwwwwobbbdkbtkbtk', 'oowwwwwwobbbbkkkkkkk', '.oowwwwwobbbbbdbbbbb', '...oowwwobBbbbbdddbb',
+    '.....oowobBbiiiiiiii', '.......oobBbiiiiiiii', '........obbbbiiiiiii', '........obbobbbbbbbb', '.......obbo.obbbbbbb', '.......oto..obbbbbbo', '............oooooooo']);
+  const ICE = { o: '#0b1424', b: '#6fa8d6', B: '#b9e2ff', d: '#3e6a96', w: '#2c4e74', W: '#4f7fae', h: '#e6ebf3', e: '#8fe3df', k: '#0b1424', t: '#e6ebf3', i: '#dff4ff' };
+  const VOID = { o: '#07060d', b: '#3a2a5c', B: '#6a4a9c', d: '#241a3a', w: '#1a1030', W: '#4a2a6e', h: '#ffcf9e', e: '#ff9a5a', k: '#07060d', t: '#ffe1c4', i: '#ff9a5a' };
+  const DEMON = [
+    '...oHo..................oHo...', '...ohHo................oHho...', '....ohHo..............oHho....', '....ohhHo............oHhho....', '.....ohhHoooooooooooooHhho....',
+    '......oocccbbbbbbbbbccoo......', '.....occcbbbbbbbbbbbbbbbbo....', '....occbbbbbbbbbbbbbbbbbbao...', '....ocbbeeEebbbbbbbbeEeebbao..', '....obbbbeeebbbbbbbbbeeebbao..',
+    '....obbbbbbbbbbaabbbbbbbbaao..', '....oabbbbmtmtmtmtmtmtbbbaao..', '.....oabbbmmmmmmmmmmmmbbaao...', '......oabbbtmtmtmtmtmbbaao....', '...ooooaabbbbbbbbbbbbbaaoooo..',
+    '..obbcoaaabbbbgbbbbbaaaocbbo..', '.obbbbcoaaabbgggbbbaaaocbbbbo.', '.obbbaoo.oaabbgbbbaao.ooabbbo.', 'oxobao....oaabbbbaao....oabox.', 'xoxoo.....oaaaaaaaao.....ooxox',
+    '.x.x......oabbo.obbao.....x.x.', '..........oaaao..oaaao........', '..........ooooo..ooooo........'];
+  const DEMONP = { o: '#07060d', a: '#211c33', b: '#332b4d', c: '#5b5080', h: '#d8cfb6', H: '#8a8169', e: '#e09a3a', E: '#fff0c8', t: '#e4ddc9', m: '#120a18', g: '#4f9f99', x: '#cfc8b4' };
+  const B = document.getElementById('bosses');
+  card(B, FROG, FROGP, 6, 'The Bog King', 'Tier 1 · World 1 boss');
+  card(B, KRAKEN, KRAKENP, 6, 'The Backlog Kraken', 'Tier 2 · World 8 boss');
+  card(B, DEMON, DEMONP, 5, 'The Shadow Demon', 'Tier 3 · approved · World 10 boss');
+  card(B, DRAGON, ICE, 5, 'The Frost Wyrm', 'Tier 4 · World 12 boss');
+  card(B, DRAGON, VOID, 5, 'The Void Dragon', 'Tier 5 · World 18 final boss');
+
+  // ---------------- ninja + gear ----------------
+  const NINJA = ['..................oKo', '.......ooooooo...oKko', '......onnnnnnnoooKko.', '.....onNNnnnnnnokko..', '.....oNNnnnnnnnnko...', '.....orrrrrrrrrrro...', '....oRrrrrrrrrrrrRrr.',
+    '.....onneennnneeno.Rrr', '.....onnnnnnnnnnno..Rr', '......onnnmmnnnno.....', '....oorrrrrrrrrroo....', '...onNrrRRRRRRrrnNo...', '..onNNnnnnnnnnnnnNNo..', '..oNNnnnnnwwnnnnnmNo..',
+    '.osNnnnnnnnnnnnnnmmso.', '.oso.onnngggggnnno.oso', '..o..onnnnnnnnnnmo..o.', '.....onnnnmonnnnmo....', '.....onnnmo.onnnmo....', '....onnnmo...onnnmo...', '....ommmmo...ommmmo...', '....oooooo...oooooo...'];
+  const robe = (n, N, m, r, R) => ({ o: '#07060d', n, N, m, r, R, e: '#8fe3df', s: '#d9a983', k: '#d6dceb', K: '#8b94ab', g: '#c79f4a', w: '#5a4a3a' });
+  const ROBES = [
+    ['Midnight', 'starting robe', robe('#2a2f45', '#454d6e', '#1a1d2c', '#b23a45', '#74222c')],
+    ['Crimson', 'beat 3 bosses', robe('#6e1f2a', '#9a2e3a', '#4a131c', '#e8b84a', '#a87d22')],
+    ['Ivory', '7-day streak', robe('#cfd3e0', '#f1f3f9', '#9fa4b8', '#3a6fd8', '#24468c')],
+    ['Jade', '5 flawless stages', robe('#2f6a52', '#4f9a7a', '#1d4636', '#e8e2c8', '#a8a28a')],
+    ['Gold Sensei', 'Senior Certified', robe('#a87d22', '#e0b24a', '#6e5014', '#2a2f45', '#14182a')],
+    ['Void', 'Staff Certified', robe('#241a3a', '#4a2a6e', '#120c1e', '#ff9a5a', '#b4552a')],
+  ];
+  const R = document.getElementById('robes');
+  ROBES.forEach(([name, how, pal]) => card(R, NINJA, pal, 4, name, how));
+
+  // weapons
+  const ICONS = {
+    fists: [['..ooo.', '.osssso', 'osssso', 'osssso', '.oooo.'], { o: '#07060d', s: '#d9a983' }],
+    nunchaku: [['oo......', 'ow......', 'ow......', '.c......', '..c.....', '...c.oo.', '....cwo.', '.....wo.', '.....oo.'], { o: '#2a1a10', w: '#8a6a3e', c: '#b4b9cc' }],
+    shuriken: [['...o...', '..oso..', 'oo.s.oo', 'osskSso', 'oo.s.oo', '..oso..', '...o...'], { o: '#2e3142', s: '#c9cee0', S: '#ffffff', k: '#07060d' }],
+    katana: [['.........k', '........kK', '.......kK.', '......kK..', '.....kK...', '....kK....', '..ggK.....', '..gg......', '.ww.......', 'ww........'], { k: '#e6ebf3', K: '#9aa3b8', g: '#c79f4a', w: '#5a4a3a' }],
+    kunai: [['...k...', '..kKk..', '..kKk..', '..kKk..', '..kKk..', '...g...', '...w...', '..ooo..'], { k: '#e6ebf3', K: '#9aa3b8', g: '#c79f4a', w: '#74222c', o: '#2a1a10' }],
+    fireball: [['..yy...', '.yYYy..', 'yYwwYyo', 'yYwwYyo', '.yYYyoo', '..yyoo.', '....o..'], { y: '#ff9a5a', Y: '#ffcf6a', w: '#fff3c4', o: '#d9513f' }],
+    lightning: [['...ww', '..wW.', '.wW..', 'wWWww', '..wW.', '.wW..', 'wW...'], { w: '#b9e2ff', W: '#ffffff' }],
+    spirit: [['..bbb..', '.bBBBb.', 'bBeBeBb', 'bBBBBBb', '.bBtBb.', '..bbb..', '.b.b.b.'], { b: '#4fb8b0', B: '#9ff0e8', e: '#07060d', t: '#ffffff' }],
+  };
+  const WEAPONS = [
+    ['fists', 'Fists', 1, 'Lv 1 · Junior Dev', 'A flurry of jabs. Honest work.'],
+    ['nunchaku', 'Nunchaku', 2, 'Lv 2 · Mid I', 'A spinning combo strike.'],
+    ['shuriken', 'Shuriken', 3, 'Lv 3 · Mid II', 'Three throwing stars, fanned.'],
+    ['katana', 'Katana', 4, 'Lv 4 · Mid III', 'A dash and a moonlit slash.'],
+    ['kunai', 'Kunai & smoke', 5, 'Lv 5 · Senior I', 'Vanish in smoke, strike from behind.'],
+    ['fireball', 'Fireball', 6, 'Lv 6 · Senior II', 'Hadō-style fire, with a trail.'],
+    ['lightning', 'Lightning', 7, 'Lv 7 · Senior III', 'Calls a bolt down on the boss.'],
+    ['spirit', 'Dragon spirit', 8, 'Lv 8 · Staff', 'Summons a spirit dragon that charges through.'],
+  ];
+  let equipped = 'katana';
+  const WH = document.getElementById('weapons');
+  WEAPONS.forEach(([id, name, lv, lvl, desc]) => {
+    const d = card(WH, ...ICONS[id], 5, name, '', `<div class="lv">${lvl}</div>`);
+    d.style.cursor = 'pointer'; d.dataset.id = id; if (id === equipped) d.classList.add('sel');
+    d.onclick = () => { equipped = id; [...WH.children].forEach(x => x.classList.toggle('sel', x === d)); document.getElementById('wdesc').textContent = desc; play(); };
+  });
+  document.getElementById('wdesc').textContent = WEAPONS.find(w => w[0] === equipped)[4];
+
+  // ---------------- arena attack demo (pixel canvas 384x96) ----------------
+  const cv = document.getElementById('arena'), ctx = cv.getContext('2d');
+  const sprite = (rows, pal, ox, oy, s = 1, flip = false) => rows.forEach((r, y) => [...r].forEach((ch, x) => { if (!pal[ch]) return; ctx.fillStyle = pal[ch]; const X = flip ? (r.length - 1 - x) : x; ctx.fillRect(Math.round(ox + X * s), Math.round(oy + y * s), s, s); }));
+  const floor = () => { ctx.fillStyle = '#0e0c1a'; ctx.fillRect(0, 0, 384, 96); for (let y = 70; y < 96; y++) for (let x = 0; x < 384; x++) if ((x + y) % 4 === 0 && (y - 70) % 6 === 0) { ctx.fillStyle = '#2a2350'; ctx.fillRect(x, y, 1, 1); } ctx.fillStyle = '#1d1838'; ctx.fillRect(0, 70, 384, 1); };
+  const ninjaPal = ROBES[0][2];
+  const noKatana = { ...ninjaPal }; delete noKatana.k; delete noKatana.K;
+  let anim = null;
+  function scene(t, fx) {
+    floor();
+    const shake = fx?.hit ? (t % 2 ? 2 : -2) : 0;
+    sprite(FROG, FROGP, 270 + shake, 70 - FROG.length * 2, 2);
+    const np = equipped === 'katana' ? ninjaPal : noKatana;
+    const nx = fx?.nx ?? 60;
+    if (!fx?.hide) sprite(NINJA, np, nx, 70 - NINJA.length * 2, 2);
+    fx?.draw && fx.draw(t);
+  }
+  const star = (x, y, c = '#ffe98a') => { ctx.fillStyle = c; ctx.fillRect(x, y, 1, 1); ctx.fillRect(x - 2, y, 1, 1); ctx.fillRect(x + 2, y, 1, 1); ctx.fillRect(x, y - 2, 1, 1); ctx.fillRect(x, y + 2, 1, 1); };
+  const MOVES = {
+    fists: t => ({ nx: t < 10 ? 60 + t * 18 : t < 22 ? 240 : 240 - (t - 22) * 18, hit: t >= 10 && t < 22, draw: t => { if (t >= 10 && t < 22 && t % 2) star(272 + (t * 7) % 16, 40 + (t * 5) % 14); } }),
+    nunchaku: t => ({ nx: t < 8 ? 60 + t * 22 : t < 20 ? 236 : 236 - (t - 20) * 22, hit: t >= 8 && t < 20, draw: t => { if (t >= 8 && t < 20) { const a = t * .9; for (let k = 0; k < 10; k++) { ctx.fillStyle = k < 2 ? '#8a6a3e' : '#b4b9cc'; ctx.fillRect(Math.round(262 + Math.cos(a) * k * 1.6), Math.round(40 + Math.sin(a) * k * 1.6), 2, 2); } } } }),
+    shuriken: t => ({ hit: t > 16 && t < 24, draw: t => { [-6, 0, 6].forEach((dy, i) => { const p = Math.min(1, (t - i * 2) / 16); if (p <= 0 || t > 24) return; const x = 104 + p * 170, y = 40 + dy * (1 - p) * 2; sprite(ICONS.shuriken[0], ICONS.shuriken[1], x + (t % 2), y, 1, t % 2); }); } }),
+    katana: t => ({ nx: t < 8 ? 60 + t * 24 : t < 18 ? 252 : 252 - (t - 18) * 24, hit: t >= 9 && t < 18, draw: t => { if (t >= 9 && t < 16) { ctx.fillStyle = `rgba(255,255,255,${1 - (t - 9) / 8})`; for (let a = -1.2; a < 1.2; a += .05) ctx.fillRect(Math.round(290 + Math.cos(a) * 26), Math.round(40 + Math.sin(a) * 26), 2, 2); } } }),
+    kunai: t => ({ hide: t > 4 && t < 14, nx: t >= 14 ? 300 - Math.min(0, 0) : 60, hit: t >= 14 && t < 22, draw: t => { if (t <= 8) { for (let k = 0; k < 30; k++) { ctx.fillStyle = `rgba(200,205,220,${.6 - t / 14})`; ctx.fillRect(70 + Math.sin(k * 7) * (6 + t * 3), 40 + Math.cos(k * 5) * (6 + t * 2), 3, 3); } } if (t >= 14 && t < 22) sprite(ICONS.kunai[0], ICONS.kunai[1], 285, 34, 2); } }),
+    fireball: t => ({ hit: t > 18 && t < 26, draw: t => { if (t > 26) return; const p = Math.min(1, t / 18), x = 104 + p * 168, y = 40; for (let k = 1; k < 8; k++) { ctx.fillStyle = `rgba(255,${120 + k * 12},80,${.5 - k * .06})`; ctx.fillRect(x - k * 6, y + 3 + Math.sin(t + k) * 2, 6, 5); } sprite(ICONS.fireball[0], ICONS.fireball[1], x, y - 2, 2); if (t > 18) for (let k = 0; k < 14; k++) { ctx.fillStyle = k % 2 ? '#ff9a5a' : '#ffcf6a'; ctx.fillRect(285 + Math.cos(k) * (t - 16) * 3, 42 + Math.sin(k) * (t - 16) * 3, 2, 2); } } }),
+    lightning: t => ({ hit: t > 8 && t < 20, draw: t => { if (t > 6 && t < 20 && t % 3 !== 0) { let x = 290; ctx.fillStyle = '#ffffff'; for (let y = 0; y < 60; y++) { x += Math.round(Math.sin(y * 1.7 + t) * 1.6); ctx.fillRect(x, y, 2, 1); ctx.fillStyle = 'rgba(185,226,255,.6)'; ctx.fillRect(x - 2, y, 1, 1); ctx.fillRect(x + 3, y, 1, 1); ctx.fillStyle = '#ffffff'; } ctx.fillStyle = 'rgba(185,226,255,.12)'; ctx.fillRect(0, 0, 384, 96); } } }),
+    spirit: t => ({ hit: t > 16 && t < 28, draw: t => { if (t > 28) return; const p = Math.min(1.2, t / 16), x = 90 + p * 190; for (let k = 1; k < 10; k++) { ctx.fillStyle = `rgba(79,184,176,${.45 - k * .04})`; ctx.fillRect(x - k * 7, 36 + Math.sin(t / 2 + k) * 4, 7, 6); } sprite(ICONS.spirit[0], ICONS.spirit[1], x, 28, 3); } }),
+  };
+  function play() {
+    if (anim) clearInterval(anim);
+    let t = 0;
+    anim = setInterval(() => { const fx = MOVES[equipped](t); scene(t, fx); if (++t > 34) { clearInterval(anim); anim = null; scene(0, {}); } }, 50);
+  }
+  document.getElementById('attack').onclick = play;
+  scene(0, {});
+
+  // roster
+  const roster = [
+    ['Tier 1 · worlds 1-3', 'The Bog King (giant crowned frog) · Mire Slime · Index Beetle'],
+    ['Tier 2 · worlds 4-6', 'Pattern Golem · Gargoyle Architect · Black Knight of the Token Heist'],
+    ['Tier 3 · worlds 7-9', 'Storm Harpy · Backlog Kraken · Sand Wyrm'],
+    ['Tier 4 · worlds 10-12', 'Forge Ogre · Shadow Demon (approved) · Frost Wyrm (Phase 1 final)'],
+    ['Tier 5 · worlds 13-18', 'Magma Drake · Prompt Lich · River Serpent · Agent Hydra · Tower Archdemon · Void Dragon (final)'],
+  ];
+  document.getElementById('roster').innerHTML = roster.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join('') + '<tr><td>Regular stages</td><td>Each world has its own smaller minion in the boss\'s style (frogspawn in the swamp, imps in the late worlds), so lesson battles feel part of the world too.</td></tr>';
+})();
+</script>

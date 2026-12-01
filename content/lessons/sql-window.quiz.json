@@ -1,0 +1,128 @@
+{
+  "monster": {
+    "name": "The Phantom Pole-Sitter",
+    "taunt": "Forget your frame and I'm the fastest lap on every row of the grid."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A race-timing table stores one row per sector, with three sectors per lap. You add a 'race time so far' column. For lap 1 the sectors are 30000, 31000 and 29000 ms. What does race_ms show on those first three rows?",
+      "code": {
+        "file": "reports/race_time_so_far.sql",
+        "lang": "sql",
+        "source": "SELECT\n  s.driver_id,\n  s.lap_no,\n  s.sector_no,\n  s.sector_ms,\n  SUM(s.sector_ms) OVER (\n    PARTITION BY s.driver_id\n    ORDER BY s.lap_no\n  ) AS race_ms\nFROM sector_times s\nWHERE s.race_id = 42\nORDER BY s.driver_id, s.lap_no, s.sector_no;"
+      },
+      "options": [
+        "30000, 61000, 90000",
+        "0, 30000, 61000",
+        "An error, because ORDER BY lap_no isn't unique within the partition",
+        "90000, 90000, 90000"
+      ],
+      "answer": 3,
+      "explanation": "If you give ORDER BY but no frame, the default frame is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW. RANGE treats every row with the same ORDER BY value as one block. Those rows are called peers. All three sectors share lap_no = 1, so each row sums the whole lap. You can fix it by ordering by (lap_no, sector_no), or by switching to ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, which counts physical rows.",
+      "tempting": "30000, 61000, 90000 is what you meant, and it's what ROWS would give you. The default is RANGE, though, and RANGE adds all of the current row's peers in one go."
+    },
+    {
+      "type": "spot",
+      "prompt": "The results page shows a 'gap to fastest' column for each driver. QA reports that it's 0 for every driver in every race. Click the line that causes it.",
+      "code": {
+        "file": "reports/race_results.sql",
+        "lang": "sql",
+        "source": "SELECT\n  r.race_id,\n  r.driver_id,\n  r.lap_ms,\n  r.lap_ms - LAST_VALUE(r.lap_ms) OVER (\n    PARTITION BY r.race_id\n    ORDER BY r.lap_ms DESC\n  ) AS gap_to_fastest_ms,\n  RANK() OVER (PARTITION BY r.race_id ORDER BY r.lap_ms) AS position\nFROM race_results r\nWHERE r.race_id = @raceId\nORDER BY position;"
+      },
+      "answerLine": 5,
+      "explanation": "LAST_VALUE with ORDER BY and no frame uses the default frame, which ends at the current row (plus its peers). So the 'last' value in the frame is the current row's own lap_ms, and the gap is always 0. You could add ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING. The simpler fix is MIN(r.lap_ms) OVER (PARTITION BY r.race_id). It needs no ORDER BY and no frame, so there's nothing to get wrong."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "The customers list page (10,000 customers, paged 50 at a time, Postgres) must show each customer's most recent order. The orders table has 4 million rows. What do you ship?",
+      "options": [
+        "One query per customer on the page, run from the C# loop, ordered by placed_at DESC LIMIT 1",
+        "GROUP BY customer_id with MAX(placed_at), then join back to orders on (customer_id, placed_at)",
+        "LATERAL subquery (ORDER BY placed_at DESC, id DESC LIMIT 1) per page customer, index (customer_id, placed_at DESC)",
+        "CTE with ROW_NUMBER() over all orders partitioned by customer_id, then filter rn = 1 and join the page"
+      ],
+      "answer": 2,
+      "explanation": "The page only needs 50 latest orders. A LATERAL join runs a small LIMIT 1 lookup for each of those 50 customers. With a (customer_id, placed_at DESC) index, each lookup is a single index seek. The id DESC tie-breaker means two orders with the same timestamp can't return different rows on different runs. The whole page is one round trip and the work stays tiny.",
+      "tempting": "ROW_NUMBER is the textbook pattern for latest-per-group, and it's correct. Here, though, Postgres usually numbers all 4 million orders before the rn = 1 filter and the join to the page can trim anything. That's fine for a nightly report. It's wasteful for a page that needs 50 rows."
+    },
+    {
+      "type": "multi",
+      "prompt": "A colleague opens a PR for the 'top 3 most active users per tenant' report. Which review comments are valid? Select all that apply.",
+      "code": {
+        "file": "reports/top_users_per_tenant.sql",
+        "lang": "sql",
+        "source": "WITH counts AS (\n  SELECT tenant_id, user_id, COUNT(*) AS actions\n  FROM audit_log\n  GROUP BY tenant_id, user_id\n)\nSELECT\n  tenant_id,\n  user_id,\n  actions,\n  ROW_NUMBER() OVER (PARTITION BY tenant_id ORDER BY actions DESC) AS rn\nFROM counts\nWHERE rn <= 3;"
+      },
+      "options": [
+        "PARTITION BY tenant_id should be GROUP BY tenant_id, or the counts come out per row",
+        "This fails: WHERE runs before window functions, so rn doesn't exist yet. Wrap it in another CTE and filter there",
+        "Counting in a CTE and then windowing double-counts each user's actions",
+        "Users tied on actions can swap places between runs; add user_id as a tie-breaker in the ORDER BY",
+        "COUNT(*) should be COUNT(DISTINCT action), or repeated actions inflate the ranking",
+        "If two users tie for 3rd, ROW_NUMBER silently drops one; confirm that's what the report's readers want"
+      ],
+      "answers": [
+        1,
+        3,
+        5
+      ],
+      "explanation": "WHERE filters rows before any window function is computed, so rn has to be filtered one level out, for example in a ranked CTE with WHERE rn <= 3 outside it. ROW_NUMBER with a non-unique ORDER BY gives tied rows an arbitrary order, so the report can change between runs with no data change. Adding user_id makes it repeatable. Ties at the cut-off are a product decision. ROW_NUMBER gives exactly 3. RANK or DENSE_RANK would include everyone tied for 3rd. The GROUP BY in the CTE is correct: the window sees one row per user, which is what you want."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each feature request to the window function you'd reach for.",
+      "pairs": [
+        {
+          "left": "SLA report: minutes between a ticket's consecutive status changes",
+          "right": "LAG(changed_at) OVER (PARTITION BY ticket_id ORDER BY changed_at)"
+        },
+        {
+          "left": "Bookings screen: free time before the next booking in the same room",
+          "right": "LEAD(starts_at) OVER (PARTITION BY room_id ORDER BY starts_at)"
+        },
+        {
+          "left": "Homepage: exactly 3 featured products per category, never 4",
+          "right": "ROW_NUMBER() with a deterministic tie-breaker in ORDER BY"
+        },
+        {
+          "left": "Medal table: tied scores share a place, and the next place isn't skipped",
+          "right": "DENSE_RANK()"
+        }
+      ],
+      "explanation": "LAG looks back at the previous row in the partition. That's what you need for the delta since the last event. LEAD looks forward to the next row, which gives you the gap until the next booking. ROW_NUMBER never repeats a number, so filtering rn <= 3 caps the result at exactly 3. That only holds if ties are broken deterministically. DENSE_RANK gives tied rows the same number and doesn't skip any: 1, 1, 2. RANK would give 1, 1, 3."
+    },
+    {
+      "type": "order",
+      "prompt": "A junior asks why `WHERE rn <= 3` fails when rn is a ROW_NUMBER() in the same SELECT. Put these steps in the logical order the database evaluates the query.",
+      "items": [
+        "FROM and JOINs build the row set",
+        "WHERE filters individual rows",
+        "GROUP BY collapses rows into groups",
+        "HAVING filters the groups",
+        "Window functions are computed over the surviving rows",
+        "ORDER BY sorts the output",
+        "LIMIT / OFFSET trims the output"
+      ],
+      "explanation": "Window functions are computed after WHERE, GROUP BY and HAVING have done their work. Unlike GROUP BY, they don't collapse rows; each row stays and gains a value. Because WHERE has already run by then, it can't see rn. To filter on a window result, compute it in a CTE or subquery and filter in the outer query. Only ORDER BY and LIMIT come after window functions."
+    }
+  ],
+  "special": {
+    "kind": "sql",
+    "prompt": "Three reports against the sandbox. Use the Tables button to check exact column names first; the starter assumes tenant_id, user_id and created_at.\n1) Top 3 users per tenant by number of audit_log actions. Show tenant, user, action count and rank. Ties must resolve the same way every run.\n2) Daily audit volume across all tenants, with a 7-day rolling average of that volume.\n3) For each risk, the number of days since the previous risk was raised in the same tenant. Leave it NULL for a tenant's first risk.\nSQLite tips: date(created_at) gives the day, and julianday(a) - julianday(b) gives the difference in days.",
+    "starter": "-- 1) Top 3 users per tenant by audit actions\nWITH counts AS (\n  SELECT tenant_id, user_id, COUNT(*) AS actions\n  FROM audit_log\n  GROUP BY tenant_id, user_id\n),\nranked AS (\n  SELECT\n    tenant_id,\n    user_id,\n    actions\n    -- , ROW_NUMBER() OVER (...) AS rn\n  FROM counts\n)\nSELECT * FROM ranked;\n\n-- 2) Daily audit volume with a 7-day rolling average\n-- WITH daily AS (SELECT date(created_at) AS day, COUNT(*) AS n FROM audit_log GROUP BY 1)\n-- SELECT day, n, AVG(n) OVER (...) AS avg_7d FROM daily ORDER BY day;\n\n-- 3) Days since the previous risk in the same tenant\n-- SELECT id, tenant_id, created_at,\n--        julianday(created_at) - julianday(LAG(...) OVER (...)) AS days_since_prev\n-- FROM risks;",
+    "rubric": [
+      "Query 1 counts per user in a CTE, then ranks with ROW_NUMBER partitioned by tenant (3)",
+      "Query 1 filters rn <= 3 in an outer query, not in the same SELECT as the window (3)",
+      "Query 1 adds a deterministic tie-breaker such as user_id to the window ORDER BY (2)",
+      "Query 2 aggregates to one row per day before applying the window (2)",
+      "Query 2 uses an explicit frame, e.g. ROWS BETWEEN 6 PRECEDING AND CURRENT ROW, ordered by day (3)",
+      "Query 2 handles or clearly notes missing days, since ROWS counts rows, not days (calendar CTE or RANGE on julianday) (2)",
+      "Query 3 uses LAG partitioned by tenant and ordered by raised date, returning days as a number (3)",
+      "Query 3 leaves each tenant's first risk as NULL rather than 0 or an error (2)"
+    ],
+    "max": 20
+  }
+}

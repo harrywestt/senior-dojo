@@ -1,0 +1,131 @@
+{
+  "monster": {
+    "name": "The Flickering Signalwraith",
+    "taunt": "Red, green and flashing all at once. Your booleans said I could be."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Support reports that an order that had already been dispatched was cancelled and refunded. The same customer got two refunds by double-clicking. Four other services also set Order.Status. What do you change first?",
+      "code": {
+        "file": "OrdersController.cs",
+        "lang": "cs",
+        "source": "[HttpPost(\"orders/{id:guid}/cancel\")]\npublic async Task<IActionResult> Cancel(Guid id, CancellationToken ct)\n{\n    var order = await db.Orders.FindAsync([id], ct);\n    if (order is null) return NotFound();\n\n    order.Status = OrderStatus.Cancelled;\n    await db.SaveChangesAsync(ct);\n\n    await payments.RefundAsync(order.PaymentId, ct);\n    return NoContent();\n}"
+      },
+      "options": [
+        "Add `if (order.Status == OrderStatus.Dispatched) return Conflict();` above the assignment in this action",
+        "Replace the enum with a class per status (full State pattern) and register each one in DI",
+        "Add an order.Cancel() method that checks the allowed source states, and make the Status setter private",
+        "Wrap the action in a serialisable transaction so two cancels can't run at the same time"
+      ],
+      "answer": 2,
+      "explanation": "The real bug is that anyone can write Status. Move the rule into the entity: Cancel() allows only Placed or Paid. Make the setter private so the compiler stops the other four services from bypassing it. Cancel() also rejects the second click, because the order is already Cancelled, so the double refund goes too. A full State pattern is more machinery than one guard method needs.",
+      "tempting": "The controller check fixes this one endpoint. The other four writers can still set any status. The rule needs to live in one place that callers can't route around."
+    },
+    {
+      "type": "spot",
+      "prompt": "Dispense commands arrive on an SQS queue. SQS delivers at least once, so the same message can turn up twice. Twice this week a single paid vend released two cans. Click the line that causes it.",
+      "code": {
+        "file": "DispenseHandler.cs",
+        "lang": "cs",
+        "source": "public async Task<bool> DispenseAsync(Guid vendId, CancellationToken ct)\n{\n    var vend = await db.Vends.AsNoTracking()\n        .SingleAsync(v => v.Id == vendId, ct);\n    if (vend.Status != VendStatus.Paid)\n        return false;\n\n    var rows = await db.Vends\n        .Where(v => v.Id == vendId)\n        .ExecuteUpdateAsync(s => s.SetProperty(v => v.Status, VendStatus.Dispensed), ct);\n\n    if (rows == 1) await motor.ReleaseAsync(vend.Slot, ct);\n    return rows == 1;\n}"
+      },
+      "answerLine": 9,
+      "explanation": "Both copies of the message read the row while it is still Paid. Both pass the check on line 5. Each update then matches by id alone, so both report one row changed and both release a can. The check and the write are separate steps, and another worker can slip in between them. Fix it by putting the source state in the update itself: `.Where(v => v.Id == vendId && v.Status == VendStatus.Paid)`. Now only one update can match. The loser gets 0 rows and does nothing. (That's a conditional update, or compare-and-set: the database does the check and the write as one atomic step.)"
+    },
+    {
+      "type": "multi",
+      "prompt": "Reviewing a traffic-light controller. The real phases are red, red+amber, green, amber and flashing amber. The current type uses four booleans. A colleague wants to replace it with the union below. Which of these values can the boolean type hold even though no real light is ever in that state? Select all that apply.",
+      "code": {
+        "file": "light.ts",
+        "lang": "ts",
+        "source": "// current\ntype LightFlags = {\n  isRed: boolean;\n  isAmber: boolean;\n  isGreen: boolean;\n  isFlashing: boolean;\n};\n\n// proposed\ntype Light =\n  | { phase: \"red\" } | { phase: \"redAmber\" } | { phase: \"green\" }\n  | { phase: \"amber\" } | { phase: \"flashingAmber\" };"
+      },
+      "options": [
+        "{ isRed: true, isAmber: false, isGreen: true, isFlashing: false }",
+        "{ isRed: true, isAmber: true, isGreen: false, isFlashing: false }",
+        "{ isRed: false, isAmber: false, isGreen: true, isFlashing: true }",
+        "{ isRed: false, isAmber: true, isGreen: false, isFlashing: true }",
+        "{ isRed: true, isAmber: false, isGreen: false, isFlashing: true }",
+        "{ isRed: false, isAmber: true, isGreen: false, isFlashing: false }"
+      ],
+      "answers": [
+        0,
+        2,
+        4
+      ],
+      "explanation": "Four booleans give 16 combinations, but only five are real phases. Red and green together, flashing green and flashing red all type-check, and every function has to remember to reject them. The union lists the five real phases and nothing else, so the compiler rejects the impossible ones for you. (That's making illegal states unrepresentable. A discriminated union is a union where a shared field, here `phase`, tells you which variant you have.) Red+amber, flashing amber and plain amber are real phases."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each lifecycle to the simplest approach that will hold up.",
+      "pairs": [
+        {
+          "left": "Refund request: Requested → Approved or Rejected. Two transitions, unlikely to change",
+          "right": "Enum plus a single guard method on the entity"
+        },
+        {
+          "left": "Booking lifecycle with eight states and fifteen allowed moves. Product want to review the rules as a list",
+          "right": "Transition table: (state, event) → next state, plus guard"
+        },
+        {
+          "left": "Vending machine where coin, button and refund each behave very differently in every state, and the per-state logic keeps growing",
+          "right": "State pattern: one class per state handling each event"
+        },
+        {
+          "left": "Supplier onboarding that waits days for human sign-off, retries a credit check and expires after two weeks",
+          "right": "AWS Step Functions with a callback task for the approval"
+        }
+      ],
+      "explanation": "Pick the smallest tool that keeps the rules in one place. Two transitions need one method, not a framework. When there are many states but each move is a simple yes or no, a table keeps every rule visible in one place. The State pattern earns its cost when behaviour, not just permission, differs per state: a class per state stops one giant switch spreading across every method. Long waits, retries and timeouts are what Step Functions is for. It is a hosted state machine, so AWS keeps the state and timers while your code sleeps. A callback task pauses the run until the approver sends back a token."
+    },
+    {
+      "type": "order",
+      "prompt": "An 'approve' event arrives for an expense claim. Put the steps your transition handler should run in order.",
+      "items": [
+        "Load the claim with its current state and row version",
+        "Look up the 'approve' event in the transition table for the current state",
+        "Evaluate the guard against the claim's data, e.g. approver isn't the submitter",
+        "Set the new state and write the notification as an outbox row",
+        "Commit both in one transaction, failing if the row version has changed",
+        "Publish the outbox message to the queue after the commit"
+      ],
+      "explanation": "First check that the move is allowed at all, then check the data rule that guards it. Only change anything once both pass. The state change and the side-effect go in the same transaction, so you never approve a claim without a notification, or notify for a claim that rolled back. The row version check means that if a second approver got there first, this commit fails instead of overwriting them. (That's optimistic concurrency.) Publishing after commit, from the outbox, means a crash can delay the email but never send one for a change that didn't happen."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A colleague adds `| { status: \"investigating\"; owner: string }` to the Incident union and changes nothing else. What happens?",
+      "code": {
+        "file": "incident.ts",
+        "lang": "ts",
+        "source": "type Incident =\n  | { status: \"reported\"; reportedAt: Date }\n  | { status: \"triaged\"; severity: 1 | 2 | 3 }\n  | { status: \"resolved\"; resolvedAt: Date; rootCause: string };\n\nfunction label(i: Incident): string {\n  switch (i.status) {\n    case \"reported\": return \"New\";\n    case \"triaged\": return `Sev ${i.severity}`;\n    case \"resolved\": return `Fixed: ${i.rootCause}`;\n    default: {\n      const unreachable: never = i;\n      return unreachable;\n    }\n  }\n}"
+      },
+      "options": [
+        "It compiles. Investigating incidents render as \"undefined\" at runtime",
+        "Compile error on `const unreachable: never = i`, because the new variant can reach the default branch",
+        "Compile error on the union, because the new variant has no severity field",
+        "It compiles. The default branch throws when an investigating incident arrives"
+      ],
+      "answer": 1,
+      "explanation": "Inside default, TypeScript narrows i to whatever the cases didn't handle. Before the change that is nothing, so i has type never and the assignment is fine. After the change, i is the investigating variant, which can't be assigned to never, so the build fails exactly where the missing case is. (That's an exhaustiveness check.) Every switch over the lifecycle now flags itself when someone adds a state.",
+      "tempting": "Nothing in the default branch throws. The assignment only does work at compile time. The point is that the build breaks before any runtime surprise can happen."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Draw a Mermaid stateDiagram-v2 for an incident lifecycle: reported → triaged → investigating → resolved → closed. Add a 'not an incident' exit and a reopen path. Label every arrow with the event that causes it. Below the diagram, as a %% comment block, write the transition guard: either a C# method `bool CanTransition(IncidentStatus from, IncidentEvent evt, Incident data)` or a TypeScript discriminated union plus a `transition(incident, event)` function. It must reject illegal moves and enforce at least one data rule.",
+    "starter": "stateDiagram-v2\n    [*] --> Reported\n    Reported --> Triaged: triage\n    %% add the remaining states, events, 'not an incident' and reopen\n\n%% Guard (C# or TS) below as comments:\n%% ",
+    "rubric": [
+      "All five main states in sequence with start and end markers (4)",
+      "'Not an incident' is a terminal path reachable only from early states such as Reported or Triaged (3)",
+      "Reopen goes from Resolved (and optionally Closed within a time window) back to Investigating, not to Reported (3)",
+      "Every arrow is labelled with an event name (2)",
+      "Guard lives in one method or union function and rejects any (state, event) pair not explicitly allowed (4)",
+      "At least one data guard beyond the source state, e.g. resolve requires a root cause, or triage requires a severity (2)",
+      "Notes how concurrent transitions are handled, e.g. a version check or a conditional update on the current status (2)"
+    ],
+    "max": 20
+  }
+}

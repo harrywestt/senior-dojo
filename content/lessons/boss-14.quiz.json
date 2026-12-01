@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Skeleton-Key Automaton",
+    "taunt": "Your prompt says 'only tenant 42'. I just say tenant 7, and your tool believes me."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "A support agent pasted another customer's ID into the chat with 'show me their open orders', and the bot answered with that customer's orders. The SQL ran read-only and passed through a transaction-scoped tenant setting. Click the line that causes the leak.",
+      "code": {
+        "file": "Agent/Tools/RunSqlTool.cs",
+        "lang": "cs",
+        "source": "public async Task<string> RunSqlAsync(JsonElement args, CancellationToken ct)\n{\n    var sql = args.GetProperty(\"sql\").GetString()!;\n    var tenantId = args.GetProperty(\"tenantId\").GetGuid();\n    await using var conn = await _dataSource.OpenConnectionAsync(ct);\n    await using var tx = await conn.BeginTransactionAsync(ct);\n    await using (var ro = new NpgsqlCommand(\"SET TRANSACTION READ ONLY\", conn, tx))\n        await ro.ExecuteNonQueryAsync(ct);\n    var setTenant = new NpgsqlCommand(\"SELECT set_config('app.tenant_id', @t, true)\", conn, tx);\n    setTenant.Parameters.AddWithValue(\"t\", tenantId.ToString());\n    await setTenant.ExecuteNonQueryAsync(ct);\n    await using var cmd = new NpgsqlCommand(sql, conn, tx);\n    return await FormatRowsAsync(cmd, ct);\n}"
+      },
+      "answerLine": 4,
+      "explanation": "Everything after line 4 is well built: a read-only transaction and a parameterised, transaction-scoped tenant setting. But the tenant comes from the model's tool arguments, and the model writes whatever the conversation steers it towards. Anything the model fills in is user input in disguise. The tenant must come from the authenticated session on the server (the Auth0 token's org claim), and the tool schema shouldn't have a tenantId field at all. The rule is: identity and authority never come from the model."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Tenant B uploaded their staff handbook, but the bot keeps replying 'I couldn't find anything about that'. Tenant A, the biggest customer, gets great answers. What's the fix?",
+      "code": {
+        "file": "Agent/Retrieval/HandbookSearch.cs",
+        "lang": "cs",
+        "source": "public async Task<List<Chunk>> SearchAsync(Guid tenantId, string question, CancellationToken ct)\n{\n    var embedding = await _embedder.EmbedAsync(question, ct);\n    var chunks = await _db.Chunks\n        .OrderBy(c => c.Embedding.CosineDistance(embedding))\n        .Take(5)\n        .ToListAsync(ct);\n    return chunks.Where(c => c.TenantId == tenantId).ToList();\n}"
+      },
+      "options": [
+        "Raise Take(5) to Take(50) so Tenant B's chunks have room to appear",
+        "Swap to a larger embedding model so Tenant B's chunks score higher",
+        "Move the TenantId filter into the query, before OrderBy and Take",
+        "Add a re-ranking step after retrieval to promote the most relevant chunks"
+      ],
+      "answer": 2,
+      "explanation": "The query finds the five closest chunks across every tenant, then throws away the ones that aren't Tenant B's. Tenant A has thousands of chunks, so they fill all five slots and Tenant B ends up with nothing. Filter first, then rank. Put the Where inside the query, so the database only ranks Tenant B's chunks. (This is the pre-filter vs post-filter problem in vector search.) Back it up with row-level security on the chunks table, so a forgotten filter fails closed.",
+      "tempting": "Take(50) seems to fix it in testing, but a small tenant among large ones can still get zero results. It also pulls ten times the rows across tenant lines on every question."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're writing the 'what stops it reading another tenant?' section of the design review for the SQL agent. Which of these actually enforce isolation, even if the model is fully jailbroken? Select all that apply.",
+      "options": [
+        "A system prompt line: 'Only ever query data for the current tenant.'",
+        "Tenant ID read from the authenticated session and set per transaction with set_config(..., true)",
+        "A Postgres row-level security policy on every tenant table, using current_setting('app.tenant_id')",
+        "A regex that rejects any generated SQL containing the text 'tenant_id'",
+        "The agent connects as a read-only role that is not the table owner and lacks BYPASSRLS",
+        "A statement_timeout of 5 seconds and a 200-row cap on results"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "Ask of each layer: does it still hold when the model does the worst thing possible? The session-sourced tenant, the RLS policy and the restricted role all hold, because the database enforces them and the model can't touch any of them. Note that table owners and roles with BYPASSRLS skip the policy, which is why the role matters. The system prompt is only a request, and an injected document can override it. The regex is trivial to dodge with aliases or a view, and it also blocks legitimate queries. Timeouts and row caps are good cost and blast-radius limits, but they say nothing about whose rows come back."
+    },
+    {
+      "type": "order",
+      "prompt": "Put the steps of one agent turn in the order your server should perform them.",
+      "items": [
+        "Send the system prompt, conversation and run_sql tool schema to the model",
+        "Receive a reply whose stop reason is a tool call",
+        "Check the tool name is known and the arguments match the schema",
+        "Run the SQL in a read-only transaction with the session's tenant set",
+        "Append the result to the conversation, keyed by the tool call's ID",
+        "Call the model again and return its text once it stops asking for tools, or give up at the step cap"
+      ],
+      "explanation": "The model never runs anything. It only asks. Your server decides whether the request is valid, runs it with the server's own authority, and hands back the result. Validation comes before execution, so bad arguments become an error message back to the model, not an exception. The result has to be linked to the exact tool call ID, or the model can't tell which answer belongs to which request. The step cap belongs to the loop, not to the model's good behaviour. (This is the tool-use loop: request, call, validate, execute, observe, repeat.)"
+    },
+    {
+      "type": "match",
+      "prompt": "The bot is heading to production. Match each situation to the right home for the fix.",
+      "pairs": [
+        {
+          "left": "You want to try a reworded system prompt against realistic questions without customers seeing it",
+          "right": "Staging, running a saved eval set of recorded questions before promotion"
+        },
+        {
+          "left": "A reviewer finds the model API key in the Next.js client bundle",
+          "right": "Key in Secrets Manager, model called only from the backend"
+        },
+        {
+          "left": "The chat controller builds NpgsqlCommands inline next to the prompt text",
+          "right": "A Tools module behind one interface that the Agent module depends on"
+        },
+        {
+          "left": "The PO says the bot must be 'done' this sprint, but nobody agrees what good looks like",
+          "right": "Acceptance criteria with an eval pass threshold in the Definition of Done"
+        }
+      ],
+      "explanation": "Prompt changes are code changes with fuzzy output. Promote them the same way you promote code, through an environment and a repeatable check. Anything in a client bundle is public, so the key lives server-side. Pulling the tool behind a module boundary is what lets you test the tenant guard on its own and stub the model. For an LLM feature, 'done' needs a number: 'answers 18 of 20 recorded questions correctly with zero cross-tenant rows' is something a sprint review can check."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "Overnight, one question made the model keep retrying broken SQL, and the bill shows 300 model calls for a single chat. What's the right change?",
+      "code": {
+        "file": "agent/loop.ts",
+        "lang": "ts",
+        "source": "const messages: MessageParam[] = [{ role: 'user', content: question }];\nwhile (true) {\n  const res = await client.messages.create({ model, system, tools, messages, max_tokens: 1024 });\n  messages.push({ role: 'assistant', content: res.content });\n  if (res.stop_reason !== 'tool_use') return textOf(res);\n  const results = await Promise.all(toolUses(res).map(runTool));\n  messages.push({ role: 'user', content: results });\n}"
+      },
+      "options": [
+        "Wrap the model call in retries with exponential backoff",
+        "Switch to a larger model that writes valid SQL more often",
+        "Raise max_tokens so the model can reason its way out of the error",
+        "Bound the loop to a few steps and return a clear 'couldn't answer that' when the cap is hit"
+      ],
+      "answer": 3,
+      "explanation": "`while (true)` hands control of your spending to the model. Every failed query adds another round trip, and the conversation grows each time, so each call costs more than the last. Cap the steps (say 6). When the cap is hit, log it and return an honest fallback answer. Pair that with a per-conversation token budget and alerting, so a runaway shows up on a dashboard rather than on the invoice. The fix is a few lines of code. You don't need a better model.",
+      "tempting": "Backoff is for temporary failures like rate limits and timeouts. Here the SQL is just wrong, so every retry fails the same way. Backoff makes the runaway slower. It doesn't make it cheaper."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Finish this tiny agent. It answers questions about the dojo SQL sandbox using one tool, run_sql, for a fixed tenant. There's no API key, so the model is a stub that returns scripted tool calls. The loop, schema, validation, tenant guard and formatting must still be real. 1) Define the tool schema: sql only, no tenant field. 2) Validate each call: unknown tool, missing or non-string sql, more than one statement, or over 2,000 characters. Return those as tool errors, not exceptions. 3) runSql: open a read-only transaction, set app.tenant_id from TENANT_ID with a parameterised set_config(..., true), set a statement timeout, cap the result at 50 rows and format it as a compact text table. 4) Write the loop: tool results keyed by tool_use_id, stop at end_turn or MAX_STEPS. 5) In comments at the bottom, defend it: what stops this reading another tenant? Name each layer, include the RLS policy and role you'd create, and say why the system prompt isn't one of them.",
+    "starter": "// exercises/boss-14/agent.mjs: one tool, stubbed model, real loop\nimport pg from 'pg';\n\nconst TENANT_ID = process.env.DOJO_TENANT_ID; // set by the server from the session, never by the model\nconst MAX_STEPS = 6;\nconst pool = new pg.Pool({ connectionString: process.env.DOJO_AGENT_DB_URL }); // read-only, non-owner role\n\n// Stub model: scripted replies so the loop runs without an API key.\nconst script = [\n  { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't1', name: 'run_sql',\n      input: { sql: 'select status, count(*) from orders group by status' } }] },\n  { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't2', name: 'run_sql',\n      input: { sql: 'select * from orders; delete from orders' } }] },\n  { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Most of your orders are shipped.' }] },\n];\nconst model = { create: async ({ messages }) => script.shift() };\n\n// TODO 1: tool definition: name, description, JSON schema (sql: string, required)\nexport const tools = [];\n\n// TODO 2: return null if valid, otherwise an error string for the model\nfunction validate(call) {}\n\n// TODO 3: BEGIN READ ONLY, set_config('app.tenant_id', $1, true), statement_timeout,\n//         run, cap 50 rows, format as a text table, always ROLLBACK and release\nasync function runSql(sql) {}\n\n// TODO 4: loop: call model, run each tool_use, push tool_result blocks keyed by id,\n//         return text on end_turn, fallback message at MAX_STEPS\nexport async function ask(question) {}\n\nconsole.log(await ask('How many orders are in each status?'));\n\n/* TODO 5: DEFENCE: what stops this reading another tenant?\n   - ...\n*/",
+    "rubric": [
+      "Tool schema has a clear description and a required sql string. No tenant field, and no extra arguments the model could abuse (6)",
+      "Validation rejects unknown tools, bad or missing sql, multiple statements and oversize input. Errors go back as tool_result with is_error rather than throwing (6)",
+      "runSql uses a READ ONLY transaction, sets the tenant via parameterised set_config(..., true) from the server value, applies statement_timeout, and always rolls back and releases the client (8)",
+      "Loop maps each result to its tool_use_id, handles several tool calls in one reply, stops at end_turn, and returns an honest fallback at MAX_STEPS (6)",
+      "Output is a compact table with a 50-row cap and a visible 'truncated' note. Errors are summarised, never stack traces (6)",
+      "Defence names the layers: session-sourced tenant, RLS policy using current_setting('app.tenant_id'), and a non-owner read-only role without BYPASSRLS. It explains that the prompt is a request, not a control (8)"
+    ],
+    "max": 40
+  }
+}

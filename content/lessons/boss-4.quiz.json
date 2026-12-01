@@ -1,0 +1,130 @@
+{
+  "monster": {
+    "name": "The Many-Doored Mimic",
+    "taunt": "Every door looks like a Factory to a tired engineer. Name me wrong and the door stays shut."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "You're reviewing a PR in a codebase you've never seen. The author says it 'just adds caching'. What should you name it, and what should you flag?",
+      "code": {
+        "file": "Orders/CachedOrderRepository.cs",
+        "lang": "cs",
+        "source": "public sealed class CachedOrderRepository(IOrderRepository inner, IMemoryCache cache)\n    : IOrderRepository\n{\n    public async Task<Order?> GetAsync(Guid id, CancellationToken ct) =>\n        await cache.GetOrCreateAsync($\"order:{id}\", _ => inner.GetAsync(id, ct));\n\n    public Task SaveAsync(Order order, CancellationToken ct) =>\n        inner.SaveAsync(order, ct);\n}"
+      },
+      "options": [
+        "Adapter: flag that IMemoryCache's API doesn't match the repository interface",
+        "Proxy: nothing to flag, cached reads of an order are safe",
+        "Decorator: SaveAsync never evicts, so reads return a stale order after any update",
+        "Repository: flag that caching belongs in the controller, not the data layer"
+      ],
+      "answer": 2,
+      "explanation": "It implements the same interface it wraps and adds behaviour around the inner call. That's a Decorator. Some people call this a caching proxy, and the label matters less than the bug. SaveAsync writes through to the database but leaves the old order in the cache. The next read returns the pre-update order, for example still 'Pending' after it's been paid. The fix is to evict or refresh the key in SaveAsync, and to give the entry a sensible expiry.",
+      "tempting": "'Proxy, nothing to flag' is tempting because the shape is so familiar that you pattern-match and move on. Naming the pattern is only half the job. The value of recognising a Decorator is knowing its classic risk: the wrapper only sees the calls that pass through it, so invalidation is easy to forget."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're onboarding onto a payments service. Which patterns are actually present in this excerpt? Select all that apply.",
+      "code": {
+        "file": "Payments/PaymentsModule.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddKeyedScoped<IPaymentGateway, StripeGateway>(\"stripe\");\nbuilder.Services.AddKeyedScoped<IPaymentGateway, LegacyBankGatewayAdapter>(\"bank\");\nbuilder.Services.AddScoped<Func<string, IPaymentGateway>>(sp =>\n    provider => sp.GetRequiredKeyedService<IPaymentGateway>(provider));\n\npublic sealed class LegacyBankGatewayAdapter(BankSoapClient client) : IPaymentGateway\n{\n    public async Task<PaymentResult> ChargeAsync(Money amount, string token, CancellationToken ct)\n    {\n        var resp = await client.DebitAsync(token, amount.MinorUnits, amount.Currency);\n        return resp.Code == \"00\" ? PaymentResult.Ok(resp.Ref) : PaymentResult.Declined(resp.Code);\n    }\n}"
+      },
+      "options": [
+        "Decorator",
+        "Strategy",
+        "Singleton",
+        "Adapter",
+        "Factory",
+        "Template Method"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "There are three patterns here. Strategy: two interchangeable IPaymentGateway implementations, picked at runtime by provider key. Adapter: LegacyBankGatewayAdapter translates a SOAP client's API (string codes, minor units) into your interface. Factory: the Func<string, IPaymentGateway> builds the right gateway from a key, so callers never call new. It isn't a Decorator, because nothing wraps an IPaymentGateway with another IPaymentGateway. It isn't a Singleton, because the registrations are scoped, one per request. It isn't Template Method either, because there's no base class with overridable steps. One risk to note: an unknown provider key throws at runtime, deep inside a request, not at startup."
+    },
+    {
+      "type": "spot",
+      "prompt": "Incident: a £250,000 purchase request was approved, and the audit log shows the approver as 'system'. Only Team Lead (≤ £1,000) and Finance (≤ £50,000) handlers are wired up. Click the line that causes it.",
+      "code": {
+        "file": "Approvals/ApprovalHandler.cs",
+        "lang": "cs",
+        "source": "public abstract class ApprovalHandler\n{\n    private ApprovalHandler? _next;\n    public ApprovalHandler SetNext(ApprovalHandler next) { _next = next; return next; }\n\n    public Decision Handle(PurchaseRequest request)\n    {\n        if (CanApprove(request))\n            return Decision.Approved(ApproverRole);\n        return _next?.Handle(request) ?? Decision.Approved(\"system\");\n    }\n    protected abstract bool CanApprove(PurchaseRequest request);\n    protected abstract string ApproverRole { get; }\n}"
+      },
+      "answerLine": 10,
+      "explanation": "This is a Chain of Responsibility: each handler either deals with the request or passes it on. The danger is what happens when the request runs off the end of the chain. Here, if no handler can approve it, the null fallback says 'Approved'. Nobody owned the decision, so the default should be the safe one: reject, or escalate to a manual queue. In an approval chain, falling off the end must never mean yes. Add a test with an amount above every limit."
+    },
+    {
+      "type": "match",
+      "prompt": "You're sketching designs for a bookings platform. Match each situation to the pattern you'd reach for.",
+      "pairs": [
+        {
+          "left": "VAT rules differ per country, and the right calculation is chosen per order at runtime",
+          "right": "Strategy"
+        },
+        {
+          "left": "A supplier's SOAP inventory client must sit behind your own IInventory interface",
+          "right": "Adapter"
+        },
+        {
+          "left": "An invoice allows different actions in Draft, Issued, Paid and Void, and illegal moves must be impossible",
+          "right": "State"
+        },
+        {
+          "left": "Email, audit and loyalty points must react when a booking is confirmed, without the booking code knowing about them",
+          "right": "Domain events (Observer)"
+        }
+      ],
+      "explanation": "Strategy swaps one algorithm for another behind a single interface. Adapter translates someone else's API into the shape your code expects. State moves the 'what can I do right now?' logic into one object per status, so an Issued invoice simply has no Edit method to call. Domain events let the booking say 'this happened' and let any number of listeners react, so adding loyalty points later doesn't mean touching the booking code."
+    },
+    {
+      "type": "order",
+      "prompt": "An approval request is approved, and the ApprovalGranted event must reach SQS reliably. Put these steps in the order they should happen.",
+      "items": [
+        "Approve() checks the transition is legal and records ApprovalGranted in the aggregate's pending events",
+        "The command handler calls SaveChangesAsync",
+        "A SaveChanges interceptor collects pending events from tracked aggregates and clears their lists",
+        "The events are written as outbox rows in the same transaction as the status change",
+        "The database transaction commits",
+        "A relay reads unsent outbox rows, publishes them to SQS and marks them sent"
+      ],
+      "explanation": "The aggregate records the event while it's making the state change, so the event and the change can never disagree. The interceptor gathers the events and turns them into outbox rows inside the same transaction. That's the whole trick: either both the status change and the event are saved, or neither is. Publishing to SQS only after the commit means you never announce an approval that was rolled back. If you publish before the commit, a failed save leaves Finance acting on an approval that doesn't exist. (This is the transactional outbox.) The relay may publish a row twice if it crashes after sending but before marking the row sent, so consumers must be idempotent: handling the same event twice must be safe."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "A colleague wants to refactor this to the State pattern (IBookingState, ActiveState, CancelledState) 'to be future-proof'. What do you say?",
+      "code": {
+        "file": "Bookings/Booking.cs",
+        "lang": "cs",
+        "source": "public enum BookingStatus { Active, Cancelled }\n\npublic sealed class Booking\n{\n    public BookingStatus Status { get; private set; }\n    public DateTimeOffset StartsAt { get; init; }\n\n    public void Cancel(DateTimeOffset now)\n    {\n        if (Status == BookingStatus.Cancelled) return;\n        if (now > StartsAt.AddHours(-24)) throw new DomainException(\"Too late to cancel\");\n        Status = BookingStatus.Cancelled;\n    }\n}"
+      },
+      "options": [
+        "Keep the enum and the guard in Cancel(); move to State when transitions and per-state behaviour multiply",
+        "Do it now: status logic always grows, and refactoring later is more expensive",
+        "Use Chain of Responsibility instead, so each cancellation rule is its own handler",
+        "Drop the status field and derive it by replaying domain events"
+      ],
+      "answer": 0,
+      "explanation": "There are two states, one transition and one rule, and it's all in one readable method behind a private setter. State earns its keep when the same switch on status appears in several methods, or when each status allows a different set of actions. Until then it adds three classes and an indirection for no gain. The signal to refactor is concrete: a third status, or a second method that branches on Status.",
+      "tempting": "'Status logic always grows' feels senior, but you'd be paying today for a future you can't see. The refactor later is cheap here, because Status has a private setter and all changes go through one method. Patterns are a response to pressure you can point at, not insurance."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Part A (15 pts): the starter has ten anonymised excerpts from typical .NET and TypeScript codebases. For each one, write a comment that names the pattern(s) and one real risk, in a single line, e.g. '// 1: Decorator. Risk: ...'. Part B (25 pts): implement the approval workflow sketched below. Use State for the request's lifecycle (Draft → Submitted → Approved | Rejected). Use Chain of Responsibility to decide who may approve by amount: TeamLead up to 1,000, Finance up to 50,000, Director above that. Use domain events: ApprovalSubmitted, ApprovalGranted and ApprovalRejected are recorded on the aggregate, not published directly. Illegal transitions must throw. Running off the end of the chain must never approve.",
+    "starter": "// ===== Part A: name the pattern(s) and one risk for each =====\n// 1\npublic sealed class RetryingSender(IHttpSender inner) : IHttpSender\n{ public Task<HttpResponseMessage> SendAsync(HttpRequestMessage r) => Policy.RetryAsync(3, () => inner.SendAsync(r)); }\n// 2\npublic static class Clock { public static IClock Current { get; set; } = new SystemClock(); }\n// 3\nIShippingCost cost = carrier switch { \"dhl\" => new DhlCost(), \"ups\" => new UpsCost(), _ => new FlatCost() };\n// 4\nvar invoice = new InvoiceBuilder().ForCustomer(id).AddLine(sku, 2).DueIn(days: 30).Build();\n// 5\npublic sealed class CrmDirectory(SoapCrmClient client) : ICustomerDirectory\n{ public async Task<Customer> GetAsync(string id) => Map(await client.FetchAccountAsync(id)); }\n// 6\nawait mediator.Send(new CancelBookingCommand(bookingId, reason), ct);\n// 7\npublic abstract class ReportExporter\n{ public byte[] Export() => Encode(Format(LoadRows())); protected abstract string Format(IReadOnlyList<Row> rows); }\n// 8 (TypeScript)\n// bus.on('booking.confirmed', async (e) => { await sendEmail(e.customerId); });\n// 9\nvar order = await orders.GetAsync(id, ct); order.MarkPaid(); await unitOfWork.CommitAsync(ct);\n// 10\npublic sealed class OverdueInvoices : Specification<Invoice>\n{ public override Expression<Func<Invoice, bool>> ToExpression() => i => i.DueDate < DateTime.Now && !i.Paid; }\n\n// ===== Part B: approval workflow =====\npublic abstract record DomainEvent(DateTimeOffset OccurredAt);\npublic sealed record ApprovalSubmitted(Guid RequestId, decimal Amount, DateTimeOffset OccurredAt) : DomainEvent(OccurredAt);\npublic sealed record ApprovalGranted(Guid RequestId, string ApproverRole, DateTimeOffset OccurredAt) : DomainEvent(OccurredAt);\npublic sealed record ApprovalRejected(Guid RequestId, string Reason, DateTimeOffset OccurredAt) : DomainEvent(OccurredAt);\n\npublic interface IApprovalState\n{\n    string Name { get; }\n    IApprovalState Submit(ApprovalRequest r, DateTimeOffset now);\n    IApprovalState Approve(ApprovalRequest r, string role, DateTimeOffset now);\n    IApprovalState Reject(ApprovalRequest r, string reason, DateTimeOffset now);\n}\n\n// TODO: DraftState, SubmittedState, ApprovedState, RejectedState\n\npublic abstract class ApproverHandler\n{\n    // TODO: SetNext, Handle(decimal amount) returning the role that may approve, or null to escalate\n}\n\n// TODO: TeamLeadHandler (<= 1000), FinanceHandler (<= 50000), DirectorHandler (above)\n\npublic sealed class ApprovalRequest\n{\n    private readonly List<DomainEvent> _events = [];\n    public IReadOnlyList<DomainEvent> PendingEvents => _events;\n    public Guid Id { get; } = Guid.NewGuid();\n    public decimal Amount { get; init; }\n    public IApprovalState State { get; private set; } = new DraftState();\n\n    internal void Record(DomainEvent e) => _events.Add(e);\n    public void ClearEvents() => _events.Clear();\n\n    // TODO: Submit(now), Approve(chain, actingRole, now), Reject(reason, now)\n}\n",
+    "rubric": [
+      "Part A: each of the ten excerpts correctly named (Decorator, Ambient context/Singleton, Strategy + simple Factory, Builder, Adapter, Mediator/Command, Template Method, Observer/pub-sub, Repository + Unit of Work, Specification), 1 pt each (10)",
+      "Part A: risks are specific and real, e.g. retrying non-idempotent POSTs, mutable static clock breaks parallel tests, Build() skipping validation, vendor types leaking through the Adapter, DateTime.Now in the Specification making queries untestable (5)",
+      "State: each state is its own class, legal transitions return the next state, and illegal ones (approve a Draft, approve twice, submit after rejection) throw a domain exception (8)",
+      "Chain of Responsibility: handlers are linked by amount, the acting role must match the role the chain returns, and an empty or exhausted chain escalates or rejects, never approves (7)",
+      "Domain events: events are recorded on the aggregate during the transition, exposed via PendingEvents and cleared by the caller, never published from inside the entity (6)",
+      "Edge cases are shown by a few xUnit-style tests or clear usage: boundary amounts (1000, 50000), a wrong-role approval, and a double approval (4)"
+    ],
+    "max": 40
+  }
+}

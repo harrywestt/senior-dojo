@@ -1,0 +1,106 @@
+{
+  "oneLiner": "Terraform makes the real world match your code, and it finds your resources by name in a state file, so a changed name means a different thing, and a plan that says 'destroy' needs a human to read it.",
+  "onTheJob": [
+    {
+      "title": "The rename that became a destroy",
+      "story": "You tidy a Terraform file and rename `aws_db_instance.main` to `aws_db_instance.orders`, because 'main' is a vague name. The plan on your pull request says 1 to add, 1 to destroy, and the one being destroyed is the production orders database. Nobody changed the database. You changed its name, and Terraform reads a new name as a new thing."
+    },
+    {
+      "title": "The fix that lived only in the console",
+      "story": "During a late-night incident, someone raised the SQS visibility timeout in the AWS console to stop duplicate emails. Two days later an unrelated apply quietly sets it back and the duplicates return. The code never knew about the fix, so Terraform did exactly what the code told it to."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What Terraform is.** Think of your Terraform files as the architect's drawings and your AWS account as the building. You don't write steps like \"create a queue, then attach a policy\". You draw the end result, and Terraform works out the steps to make the building match. (That's *declarative* code: you state the *desired state*, not the instructions.)\n\n```hcl\nresource \"aws_sqs_queue\" \"orders\" {\n  name = \"orders-prod\"\n}\n```\n\nRead it as: \"there should be one SQS queue called orders-prod.\" Run it once and the queue appears. Run it again and nothing happens, because the building already matches the drawing.\n\n**Providers, resources and data sources.** Three words you'll see in every file.\n\n- A **provider** is a plugin that knows how to talk to one API: AWS, Auth0, Postgres, and so on. It's the translator between your drawing and the real service.\n- A **resource** is a thing Terraform creates and owns. The queue above is a resource. If you delete it from the code, Terraform deletes the queue.\n- A **data source** is a read-only lookup of something that already exists and that you don't own. For example, a VPC another team built. Terraform reads it, never changes it.\n\n**State.** Terraform can't just ask AWS \"which queues are mine?\". The account has hundreds. So Terraform keeps its own notebook, the **state file**. It's JSON that maps each name in your code to the real thing it built.\n\n| Name in code | Real thing in AWS |\n|---|---|\n| `aws_sqs_queue.orders` | the queue `orders-prod` and its URL |\n\nThat name, `aws_sqs_queue.orders`, is the **address**. It's the only link between your code and the real queue. Most of this lesson hangs on that.\n\n**Plan and apply.** The surveyor checks the building against the drawings. `terraform plan` compares your code with the state, and asks AWS for the current values too. It prints what it would change and changes nothing. `terraform apply` then makes the changes.\n\n| Code says | State has | Plan says |\n|---|---|---|\n| queue `orders` | nothing | create |\n| queue `orders`, timeout 60s | queue `orders`, timeout 30s | update in place |\n| queue `orders`, timeout 30s | queue `orders`, timeout 30s | no changes |\n| nothing | queue `orders` | destroy |\n\n**Why a rename bites.** Now rename the address and read the same table:\n\n| Code says | State has | Plan says |\n|---|---|---|\n| `aws_db_instance.orders` | `aws_db_instance.main` | create `orders`, destroy `main` |\n\nTerraform doesn't compare databases. It compares names. A name in code with no match in state is new. A name in state with no match in code is to be deleted. It never thinks \"oh, you renamed it\". That is the whole destroy-prod scare, and the cure is further down."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**State lives in a remote backend, with a lock.** A state file on your laptop means only you know what exists. So teams keep it in an S3 bucket (versioned, encrypted, private). That's a *remote backend*.\n\nThen add a lock. Two applies running at once would both read the same state and overwrite each other's changes. A **state lock** makes the second one wait or fail. Current Terraform can lock with a lock file in the same S3 bucket. Older setups used a DynamoDB table for this, and that route is now deprecated.\n\n```hcl\nterraform {\n  backend \"s3\" {\n    bucket       = \"acme-tfstate-prod\"\n    key          = \"orders/terraform.tfstate\"\n    region       = \"eu-west-2\"\n    use_lockfile = true\n    encrypt      = true\n  }\n}\n```\n\n**State holds secrets.** Say you pass a database password to `aws_db_instance`. Terraform stores it in the state file in plain text. Marking a variable `sensitive = true` only hides it from plan output and logs. It does not hide it from the file.\n\nSo treat the state bucket like a secrets store: tight IAM, encryption, no wide read access. Better still, keep secrets out of state. RDS can manage its own master password in Secrets Manager. Newer Terraform also has write-only arguments that never reach state, where the provider supports them.\n\n**Never edit state by hand.** It's JSON, so it's tempting. But a typo corrupts the notebook, and hand edits skip the lock. Use `terraform state mv`, or better, the `moved` and `import` blocks below. Those are reviewable in a pull request.\n\n**Plan, then apply that exact plan.** Run `terraform plan -out=tfplan`, have someone read it, then `terraform apply tfplan`. You apply what was reviewed, not whatever the code says five minutes later.\n\nDo this in CI, not on laptops. A laptop apply has no audit trail, uses personal credentials, may run a different provider version, and may be on a stale branch.\n\n**`-target` is a trap.** `-target=aws_sqs_queue.orders` tells Terraform to consider only that resource and what it depends on. Everything else is skipped, so state and code drift apart, and the next full plan shows surprises. Terraform warns you for good reason. Keep it for break-glass recovery, and follow it with a full plan.\n\n**Drift.** *Drift* means the real world no longer matches what Terraform last recorded, usually because someone clicked in the console. A normal plan refreshes from AWS and shows it as a diff.\n\nYou then choose. Either revert the change (apply, and Terraform puts it back), or adopt it (edit the code to match). `terraform plan -refresh-only` shows drift and nothing else. To catch it early, run a scheduled plan with `-detailed-exitcode`. It exits with code 2 when there are changes, and your pipeline can alert on that.\n\n**Modules.** A **module** is a folder of Terraform you call like a function. It has *inputs* (variables), *outputs* (values it hands back) and resources inside. A queue-plus-dead-letter-queue-plus-alarm module is a classic.\n\nPin its version: `?ref=v2.3.0` for a git source, or `version = \"~> 2.3\"` for a registry module. Unpinned, someone's change on `main` lands in every environment on the next plan. Use `validation` blocks on inputs so bad values fail at plan time, with a clear message.\n\n**Environments: directories or workspaces.** With **directories**, you have `envs/dev` and `envs/prod`. Each has its own backend and state and calls the same modules with different inputs. With **workspaces**, one set of code has several state files and you switch with `terraform workspace select`.\n\nMost seniors pick directories for real environments. With workspaces it's easy to forget which one you're in. They share one backend and credentials, and they can't differ in shape. Workspaces suit short-lived copies, such as a preview environment per pull request.\n\n**Refactors without destroying anything.**\n\n- `moved`: \"the thing at this old address now lives at that new address.\" The plan shows a move, not a destroy.\n- `import`: adopt something that already exists into state, such as a bucket someone made by hand. `terraform plan -generate-config-out=...` can draft the matching code.\n- `removed`: stop managing a resource without deleting it. Use `lifecycle { destroy = false }` inside it.\n\n```hcl\nremoved {\n  from = aws_s3_bucket.legacy_exports\n\n  lifecycle {\n    destroy = false\n  }\n}\n```\n\n**`lifecycle` settings.** `prevent_destroy = true` makes any plan that would destroy the resource fail with an error. It's a seatbelt. It doesn't help if you delete the whole resource block, because the setting goes with it. Pair it with the service's own protection, such as `deletion_protection` on RDS.\n\n`create_before_destroy = true` is for when a replacement is unavoidable. Terraform builds the new one first, then deletes the old. Names must not collide, so use a generated name or `name_prefix`.\n\n**`for_each` versus `count`.** Both make several copies of a resource. They differ in the address each copy gets.\n\n- `count` addresses by position: `this[0]`, `this[1]`, `this[2]`.\n- `for_each` addresses by key: `this[\"orders\"]`, `this[\"bookings\"]`.\n\nRemove the first item from a list under `count`, and everything shifts down one place. Terraform sees `this[0]` change from orders to bookings and replaces it. With `for_each`, removing `orders` touches only `orders`. Keep `count` for on/off switches: `count = var.enabled ? 1 : 0`."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use Terraform:**\n\n- More than one environment that should look alike.\n- Infrastructure that was clicked together and nobody can explain.\n- The same group of resources copy-pasted for each new service.\n- You want infrastructure changes reviewed in a pull request like any other code.\n\n**The simpler thing that's often enough.** A one-off bucket for a prototype doesn't need a module, a backend and a pipeline. And don't write a module until you have two real users of it. Copy a few resources first and see what actually varies. A module built from one example usually has the wrong inputs.\n\nAlso, don't wrap every AWS resource in a thin module that just passes the same arguments through. It adds a layer to read and nothing else.\n\n**What seniors argue about:**\n\n- **Directories or workspaces.** Directories are more typing but harder to get wrong in prod.\n- **One big state or many small ones.** One big state means a slow plan and a huge blast radius. Many small ones mean wiring outputs between them.\n- **Who may touch the console.** A read-only console role for humans in prod stops most drift at the source. The cost is that incident fixes now need a quick pull request.\n- **Wrapper tools such as Terragrunt.** They cut repetition, but they're one more tool everyone must learn."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A team runs an ordering platform. Everything is in one flat `main.tf`: the orders database, queues, alarms. It's 900 lines and every environment is a copy-paste. They decide to move the database into a versioned `rds` module so dev and prod share it.\n\nAn engineer makes the change, pushes, and CI posts the plan on the pull request. It says `Plan: 1 to add, 0 to change, 1 to destroy`. The destroy is `aws_db_instance.orders`. The create is `module.database.aws_db_instance.this`. The configuration is identical. Only the address moved.\n\nThe reviewer spots it because the pipeline prints destroys in a separate block. Nobody applies. The engineer adds a `moved` block from the old address to the new one and pushes again. Now the plan says `0 to add, 0 to change, 0 to destroy`, plus a line noting the resource has moved. That's the plan you want to merge.\n\nThen they add two seatbelts in the module: `deletion_protection = true` on the instance and `prevent_destroy = true` in `lifecycle`. The next time someone's change would replace the database, the plan fails loudly instead of waiting for a human to notice.\n\nA week later a scheduled drift plan flags that the prod queue's visibility timeout differs from the code. Someone had changed it in the console during an incident. The team agrees the new value is right, so they update the code to match. They don't revert the change, and the plan goes quiet. Only the pipeline's role can apply to prod, so the next apply is reviewed and logged, not run from someone's laptop."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **`count` over a list.** Reordering or removing an item shifts every address after it and Terraform destroys and recreates things. Use `for_each` over a set or map with stable keys.\n- **Secrets in state.** `sensitive = true` hides output, not the file. Lock down the bucket, and prefer managed secrets or write-only arguments.\n- **Applying from laptops.** No review, no audit, wrong credentials, stale branch. Apply from CI with a saved plan.\n- **Renaming without a `moved` block.** The plan shows a destroy and a create. Always read the destroy lines before approving.\n- **Treating `-target` as a normal tool.** It leaves state and code out of step. Use it for recovery only, then run a full plan.\n- **Editing state by hand.** Use `moved`, `import` and `removed`, which are reviewed and repeatable.\n- **Unpinned modules and providers.** Pin versions and commit `.terraform.lock.hcl`, or an upstream change breaks your next plan.\n- **Using `prevent_destroy` as the only protection.** Deleting the block removes the guard. Add service-level protection and backups.\n- **Workspaces for prod versus non-prod.** Easy to run against the wrong one. Use separate directories, backends and credentials.\n- **One state for everything.** Slow plans and a huge blast radius. Split by service or by how often things change.\n- **Using `ignore_changes` to hide drift.** It silences the symptom. Decide whether the console change or the code is right."
+    }
+  ],
+  "code": [
+    {
+      "file": "queues.tf",
+      "lang": "hcl",
+      "caption": "before: count addresses queues by position, so removing \"orders\" shifts the rest",
+      "source": "variable \"queue_names\" {\n  type    = list(string)\n  default = [\"orders\", \"bookings\", \"notifications\"]\n}\n\nresource \"aws_sqs_queue\" \"this\" {\n  count = length(var.queue_names)\n  name  = \"${var.queue_names[count.index]}-prod\"\n}",
+      "bad": [
+        7,
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "queues.tf",
+      "lang": "hcl",
+      "caption": "after: for_each keys by name; moved blocks carry the old addresses across with no destroy",
+      "source": "variable \"queue_names\" {\n  type    = set(string)\n  default = [\"orders\", \"bookings\", \"notifications\"]\n}\n\nresource \"aws_sqs_queue\" \"this\" {\n  for_each = var.queue_names\n  name     = \"${each.key}-prod\"\n}\n\n# repeat for [1] and [2]\nmoved {\n  from = aws_sqs_queue.this[0]\n  to   = aws_sqs_queue.this[\"orders\"]\n}",
+      "bad": [],
+      "good": [
+        7,
+        8,
+        12,
+        13,
+        14,
+        15
+      ]
+    },
+    {
+      "file": "terminal",
+      "lang": "bash",
+      "caption": "before: the database moved into a module, and the plan reads it as delete and create",
+      "source": "$ terraform plan\n\n  # aws_db_instance.orders will be destroyed\n  # (because aws_db_instance.orders is not in configuration)\n  # module.database.aws_db_instance.this will be created\n\nPlan: 1 to add, 0 to change, 1 to destroy.",
+      "bad": [
+        3,
+        5,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "main.tf",
+      "lang": "hcl",
+      "caption": "after: a pinned module, a moved block, and two seatbelts against destroying the database",
+      "source": "module \"database\" {\n  source = \"git::https://git.example.com/infra/modules.git//rds?ref=v2.3.0\"\n  name   = \"orders-prod\"\n}\n\nmoved {\n  from = aws_db_instance.orders\n  to   = module.database.aws_db_instance.this\n}\n\n# inside modules/rds/main.tf\nresource \"aws_db_instance\" \"this\" {\n  # engine, size, storage as before\n  deletion_protection = true\n  lifecycle {\n    prevent_destroy = true\n  }\n}",
+      "bad": [],
+      "good": [
+        2,
+        6,
+        7,
+        8,
+        9,
+        14,
+        16
+      ]
+    },
+    {
+      "file": "modules/queue/interface.tf",
+      "lang": "hcl",
+      "caption": "a module's interface: validated inputs fail at plan time, and an output hands back what callers need",
+      "source": "variable \"name\" {\n  type = string\n  validation {\n    condition     = can(regex(\"^[a-z0-9-]{3,60}$\", var.name))\n    error_message = \"Use 3-60 lowercase letters, digits or hyphens.\"\n  }\n}\n\nvariable \"max_receive_count\" {\n  type    = number\n  default = 5\n}\n\noutput \"queue_url\" {\n  value = aws_sqs_queue.this.url\n}",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        5,
+        6,
+        15
+      ]
+    }
+  ],
+  "soundbite": "I stop and don't apply, because a destroy after a refactor usually means the address changed, not the database. I add a `moved` block (or an `import`) until the plan shows zero destroys, then make sure `prevent_destroy` and the database's own deletion protection are on. If the plan still wants a replacement, I treat it as a planned migration with a snapshot, not a side effect of a refactor."
+}

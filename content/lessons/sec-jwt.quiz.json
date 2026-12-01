@@ -1,0 +1,132 @@
+{
+  "monster": {
+    "name": "The Counterfeit Courier",
+    "taunt": "My seal says 'none', my letter says 'admin', and your guards never asked which king I serve."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Auth0 rotated its signing key this morning. Since then, every new token gets a 401 from this API. Tokens issued before the rotation still work until they expire. What's wrong, and what's the fix?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(o =>\n    {\n        var pem = File.ReadAllText(\"auth0-signing.pem\");\n        var rsa = RSA.Create();\n        rsa.ImportFromPem(pem);\n        o.TokenValidationParameters = new TokenValidationParameters\n        {\n            ValidIssuer = \"https://tenant.eu.auth0.com/\",\n            ValidAudience = \"https://api.example.com\",\n            IssuerSigningKey = new RsaSecurityKey(rsa)\n        };\n    });"
+      },
+      "options": [
+        "Clock skew with Auth0 has grown past five minutes; raise ClockSkew",
+        "The audience changed during rotation; add the new one to ValidAudiences",
+        "The key is pinned from a file, but new tokens carry a new kid. Set Authority so the JWKS is fetched and refreshed",
+        "The cached JWKS is stale; restart the API after every rotation"
+      ],
+      "answer": 2,
+      "explanation": "A token's header names its signing key with a kid (key ID). After rotation, new tokens name a key this API has never seen, because it only knows the one public key in the PEM file. Old tokens still verify, which is the giveaway. Set o.Authority to the tenant URL. JwtBearer then reads the OpenID discovery document and fetches the JWKS, the published list of public keys. When it sees an unknown kid, it refetches the list.",
+      "tempting": "Restarting would only help if the API fetched keys at startup. Here it reloads the same stale PEM file. Even with JWKS, restarting on every rotation means downtime as policy. Discovery already refreshes on an unknown kid."
+    },
+    {
+      "type": "spot",
+      "prompt": "A pen tester takes your RS256 public key, which is published, and signs their own token with it as an HMAC secret. They set \"alg\":\"HS256\" and send it in. The API accepts it. Click the line that lets them in.",
+      "code": {
+        "file": "verify.ts",
+        "lang": "ts",
+        "source": "import { createVerify, createHmac } from \"node:crypto\";\n\nexport function verify(token: string, publicKeyPem: string) {\n  const [h, p, s] = token.split(\".\");\n  const header = JSON.parse(Buffer.from(h, \"base64url\").toString());\n  const data = `${h}.${p}`;\n  if (header.alg === \"HS256\") {\n    const mac = createHmac(\"sha256\", publicKeyPem).update(data).digest(\"base64url\");\n    return mac === s;\n  }\n  return createVerify(\"RSA-SHA256\").update(data).verify(publicKeyPem, s, \"base64url\");\n}"
+      },
+      "answerLine": 7,
+      "explanation": "Line 7 lets the attacker choose the algorithm. The header is attacker-controlled, so trusting its alg means they pick how you check them. Once they choose HS256, line 8 treats your public key as a shared secret, and they know that key too. This is algorithm confusion. The fix is to decide the algorithm on the server: an allow-list of exactly RS256, and reject anything else, including \"none\", before touching a key. Line 9's plain === comparison also leaks timing, but it isn't what enables the forgery."
+    },
+    {
+      "type": "order",
+      "prompt": "You're writing middleware that validates an incoming access token. Put these steps in the order they should run.",
+      "items": [
+        "Split the token into three parts and base64url-decode the header",
+        "Reject unless the header's alg is on the allow-list (RS256)",
+        "Find the public key by kid in the cached JWKS, refetching once if it's missing",
+        "Verify the signature over the exact header.payload text",
+        "Check iss, aud, exp and nbf, allowing a small clock skew",
+        "Read sub and scope/permissions to authorise the request"
+      ],
+      "explanation": "Decode only the header first. You need it to pick an algorithm and a key. Check alg against your own allow-list before anything else, so the token can't choose its own verification. Look up the key by kid, and refetch the JWKS once if the kid is unknown, which covers rotations. Then verify the signature. Only once the signature passes can you trust anything in the payload, so issuer, audience and expiry checks come after it. Authorisation comes last: who the user is (sub) and what they may do (scopes)."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review: a teammate added this Auth0 Action so the API can skip a database lookup per request. Which of these are real problems? Select all that apply.",
+      "code": {
+        "file": "post-login.js",
+        "lang": "js",
+        "source": "exports.onExecutePostLogin = async (event, api) => {\n  const ns = \"https://api.example.com\";\n  const app = event.user.app_metadata;\n  api.accessToken.setCustomClaim(`${ns}/tenant_id`, app.tenantId);\n  api.accessToken.setCustomClaim(\"roles\", event.authorization?.roles ?? []);\n  api.accessToken.setCustomClaim(`${ns}/email`, event.user.email);\n  api.accessToken.setCustomClaim(`${ns}/dob`, event.user.user_metadata.dateOfBirth);\n  api.accessToken.setCustomClaim(`${ns}/plan`, app.plan);\n};"
+      },
+      "options": [
+        "\"roles\" isn't namespaced, so it can collide with standard or Auth0-reserved claim names",
+        "Date of birth is readable by anyone holding the token: it's signed, not encrypted",
+        "tenant_id should come from user_metadata so users can switch tenants themselves",
+        "Email ends up in every API, proxy log and browser tool that sees the token",
+        "If a customer upgrades mid-session, plan stays stale until the token expires",
+        "Auth0 encrypts custom claims, so none of this content is visible to clients"
+      ],
+      "answers": [
+        0,
+        1,
+        3,
+        4
+      ],
+      "explanation": "A JWT is signed, not encrypted (that's a JWS). Anyone can base64url-decode the payload, so date of birth and email leak to every hop and log line. Keep personal data (PII) out. Send the user ID and look the rest up. Namespacing custom claims with a URL you own avoids clashes with reserved names. Any claim is a snapshot from login time, so plan stays wrong until refresh. Moving tenant_id to user_metadata would be a serious bug: users can edit user_metadata, so they could put themselves in another tenant. Keep authorisation data in app_metadata."
+    },
+    {
+      "type": "match",
+      "prompt": "Tokens can't be un-issued once they're out. Match each situation to the control you'd reach for.",
+      "pairs": [
+        {
+          "left": "An employee is offboarded and their access must stop within about 10 minutes",
+          "right": "Short access-token lifetime plus revoking their refresh token"
+        },
+        {
+          "left": "A stolen refresh token is replayed from an unfamiliar device",
+          "right": "Refresh token rotation with reuse detection"
+        },
+        {
+          "left": "During an incident, one specific token must stop working right now",
+          "right": "A deny-list of jti values checked on each request"
+        },
+        {
+          "left": "The private signing key is found in a leaked backup",
+          "right": "Rotate the key and remove the old kid from the JWKS"
+        }
+      ],
+      "explanation": "An API checks a JWT on its own, without calling the issuer, so it can't know the token was withdrawn. You control the size of that blind spot. Short lifetimes cap the damage. The refresh token is where you can actually say no, so revoke it at the identity provider. With rotation, every refresh gives a new refresh token, so reuse of an old one exposes theft. A jti deny-list (jti is the token's unique ID) gives instant revocation, at the cost of a lookup on each request. Keep it for emergencies. A leaked key invalidates everything signed with it, so pull it from the JWKS."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "One Auth0 tenant issues tokens for your payments API and for a read-only reporting API. A partner is given client credentials for reporting only. The payments API is configured as below. What happens when the partner sends their reporting token to payments?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(o =>\n    {\n        o.Authority = \"https://tenant.eu.auth0.com/\";\n        o.TokenValidationParameters = new TokenValidationParameters\n        {\n            ValidateIssuer = true,\n            ValidateAudience = false,\n            ValidateLifetime = true,\n            ClockSkew = TimeSpan.FromSeconds(30)\n        };\n    });"
+      },
+      "options": [
+        "It's rejected: each API in Auth0 signs with its own key, so the signature fails",
+        "It's authenticated: the payments API accepts it, and only per-endpoint scope checks stand in the way",
+        "It's rejected: setting Authority switches audience validation back on",
+        "Only ID tokens slip through like this; access tokens always fail without an aud check"
+      ],
+      "answer": 1,
+      "explanation": "The signature is valid, because the same tenant signs every token with the same keys. The issuer matches too. The aud claim (audience) is the only thing that says which API a token is for, and this code ignores it. So the payments API accepts a reporting token as a valid caller. Set Audience (or ValidAudience) and leave ValidateAudience on. Without that, one leaked low-privilege token works against every API on the tenant.",
+      "tempting": "Signing keys belong to the tenant, not to each API. Every audience shares the same JWKS. The signature only proves who issued the token, not which API it was meant for."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Finish verify() in this Node script, using only node:crypto. It must verify an RS256 JWT against a JWKS and enforce iss, aud, exp and nbf. Return the payload when the token is valid. Otherwise throw an error that names the reason. Then write test cases using sign(): a valid token, a tampered payload, alg \"none\", an unknown kid, a wrong audience and an expired token.",
+    "starter": "import { generateKeyPairSync, createSign, createVerify, createPublicKey } from \"node:crypto\";\n\nconst { privateKey, publicKey } = generateKeyPairSync(\"rsa\", { modulusLength: 2048 });\nconst jwk = { ...publicKey.export({ format: \"jwk\" }), kid: \"k1\", alg: \"RS256\", use: \"sig\" };\nconst jwks = { keys: [jwk] };\n\nconst b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString(\"base64url\");\n\nfunction sign(payload, { kid = \"k1\", alg = \"RS256\" } = {}) {\n  const head = b64u({ alg, typ: \"JWT\", kid });\n  const body = b64u(payload);\n  const sig = createSign(\"RSA-SHA256\").update(`${head}.${body}`).sign(privateKey, \"base64url\");\n  return `${head}.${body}.${sig}`;\n}\n\nconst ISS = \"https://tenant.eu.auth0.com/\";\nconst AUD = \"https://api.example.com\";\nconst now = Math.floor(Date.now() / 1000);\n\n// TODO: return the payload if valid, otherwise throw with a clear reason.\nfunction verify(token, jwks, { iss, aud, skew = 60 }) {\n\n}\n\n// TODO: tests: valid, tampered payload, alg none, unknown kid, wrong aud, expired\nconst good = sign({ iss: ISS, aud: AUD, sub: \"user|42\", iat: now, exp: now + 300 });\nconsole.log(verify(good, jwks, { iss: ISS, aud: AUD }));\n",
+    "rubric": [
+      "Splits into exactly three parts and base64url-decodes the header and payload (2)",
+      "Rejects any alg other than RS256 before selecting a key (3)",
+      "Selects the key by kid from the JWKS and fails clearly on an unknown kid (3)",
+      "Verifies the signature over the original header.payload text using createPublicKey({ key: jwk, format: 'jwk' }) (4)",
+      "Checks iss exactly, and aud whether it's a string or an array (3)",
+      "Checks exp and nbf with the skew allowance (2)",
+      "Tests show valid passes and tampered, alg none, unknown kid, wrong aud and expired each fail (3)"
+    ],
+    "max": 20
+  }
+}

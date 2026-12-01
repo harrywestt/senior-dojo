@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Phantom Renovator",
+    "taunt": "I knocked through a wall while you weren't looking. Your drawings are fiction now, and your next apply will tear the house down."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "You renamed a resource for clarity. Plan now says aws_db_instance.main will be destroyed and aws_db_instance.orders created. It's the prod database. What do you do?",
+      "code": {
+        "file": "infra/prod/database.tf",
+        "lang": "hcl",
+        "source": "# Previously: resource \"aws_db_instance\" \"main\" { ... }\nresource \"aws_db_instance\" \"orders\" {\n  identifier        = \"orders-prod\"\n  engine            = \"postgres\"\n  engine_version    = \"17\"\n  instance_class    = \"db.r6g.large\"\n  allocated_storage = 200\n  storage_encrypted = true\n}"
+      },
+      "options": [
+        "Add lifecycle { prevent_destroy = true } and apply so Terraform can't delete it",
+        "Add a moved block from aws_db_instance.main to aws_db_instance.orders and re-plan until it shows no changes",
+        "Run terraform state mv on your laptop against prod state, then re-plan",
+        "Apply with -target=aws_db_instance.orders first so the new one exists before the old one goes"
+      ],
+      "answer": 1,
+      "explanation": "Terraform tracks things by address. Renaming the block changes the address, so Terraform sees 'old thing gone, new thing wanted'. A moved block tells it the two addresses are the same object. It lives in code, goes through review, and applies the same way in every environment. Success looks like a plan with zero changes.",
+      "tempting": "state mv also fixes the address, but it's a hand edit to shared state from a laptop. Nobody reviews it, and every other environment needs the same manual step. prevent_destroy only makes the apply fail. It doesn't fix the mismatch."
+    },
+    {
+      "type": "spot",
+      "prompt": "A teammate removed \"orders\" from the list. Plan now wants to destroy and recreate the payments and notifications queues, messages and all. Click the line that causes it.",
+      "code": {
+        "file": "infra/modules/queues/main.tf",
+        "lang": "hcl",
+        "source": "variable \"queues\" {\n  type    = list(string)\n  default = [\"orders\", \"payments\", \"notifications\"]\n}\n\nresource \"aws_sqs_queue\" \"this\" {\n  count = length(var.queues)\n  name  = \"${var.queues[count.index]}-prod\"\n}"
+      },
+      "answerLine": 7,
+      "explanation": "With count, each queue's address is its position: this[0], this[1], this[2]. Remove the first item and everything shifts up. this[0] is now told to be 'payments', and queue names can't change in place, so it gets replaced. Use for_each = toset(var.queues) instead. Each address is then keyed by name, e.g. this[\"payments\"], so reordering or removing one item touches only that item."
+    },
+    {
+      "type": "multi",
+      "prompt": "During an incident last week someone added an inbound rule for port 5432 from 0.0.0.0/0 to the database security group in the console. Today's plan wants to remove it. What should you do? Select all that apply.",
+      "options": [
+        "Find out why it was added before applying, in case something still depends on it",
+        "If the rule should stay (in a narrower form), write it into the .tf so plan shows no changes",
+        "Run apply -refresh-only to accept the console change into state and move on",
+        "Run a scheduled plan with -detailed-exitcode that alerts when real infrastructure drifts from code",
+        "Add lifecycle { ignore_changes = all } to the security group so console edits stop showing up",
+        "Make prod console access read-only for humans so changes have to go through the pipeline"
+      ],
+      "answers": [
+        0,
+        1,
+        3,
+        5
+      ],
+      "explanation": "When the real infrastructure no longer matches the code, that's drift. Treat it as a question: was this change wanted? If yes, put it in the code. If not, let the apply remove it. Then stop it recurring: detect drift on a schedule and take away the console write access that caused it. A refresh-only apply only updates state to match reality. The config still says no rule, so the next plan removes it anyway. ignore_changes = all blinds you to exactly the drift you need to see."
+    },
+    {
+      "type": "order",
+      "prompt": "A change to the prod SQS and RDS setup needs to ship. Put these in the order they should be done.",
+      "items": [
+        "Open a pull request with the .tf changes",
+        "CI runs fmt check and validate",
+        "CI runs plan against the remote state and posts the output on the pull request",
+        "A reviewer reads the plan, paying particular attention to any destroy or replace lines",
+        "Merge, and the pipeline applies that saved plan file using its own deploy role while holding the state lock"
+      ],
+      "explanation": "The plan is the thing you review, not just the diff. A one-word rename in the code can mean 'replace the database' in the plan. Apply the saved plan file so prod gets exactly what was reviewed. Running it from the pipeline gives you one set of credentials, one audit trail and the state lock. Applying from laptops means local versions differ, credentials sit on personal machines, and there's no record of who changed what."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each refactoring situation to the Terraform tool that handles it without data loss.",
+      "pairs": [
+        {
+          "left": "Moving an S3 bucket resource into a new shared module without recreating the bucket",
+          "right": "moved block"
+        },
+        {
+          "left": "Bringing a queue someone created by hand in the console under Terraform management",
+          "right": "import block"
+        },
+        {
+          "left": "Handing a log group over to another team's stack without deleting it",
+          "right": "removed block with lifecycle { destroy = false }"
+        },
+        {
+          "left": "Rotating a TLS certificate on a load balancer without a gap where none is attached",
+          "right": "lifecycle { create_before_destroy = true }"
+        }
+      ],
+      "explanation": "moved changes an address. import adopts something that already exists. removed tells Terraform to stop managing a resource while leaving it running. create_before_destroy flips the replacement order, so the new resource exists before the old one goes. All four are blocks in code, so they get reviewed and applied the same way in every environment. That's why they're safer than one-off state commands."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "The PR description says: \"Password is marked sensitive, so it's safe.\" What's your review comment?",
+      "code": {
+        "file": "infra/prod/database.tf",
+        "lang": "hcl",
+        "source": "variable \"db_password\" {\n  type      = string\n  sensitive = true\n}\n\nresource \"aws_db_instance\" \"orders\" {\n  identifier     = \"orders-prod\"\n  engine         = \"postgres\"\n  instance_class = \"db.r6g.large\"\n  username       = \"app\"\n  password       = var.db_password\n}"
+      },
+      "options": [
+        "Approve. sensitive = true keeps the value out of both plan output and the state file",
+        "Ask for the password to come from a git-ignored terraform.tfvars file instead",
+        "Ask for the state bucket to be KMS-encrypted, after which the plaintext password is fine",
+        "Use manage_master_user_password = true so RDS keeps it in Secrets Manager and it never enters state"
+      ],
+      "answer": 3,
+      "explanation": "sensitive = true only hides the value from CLI output. Terraform still writes it in plain text to the state file. Anyone who can read the state bucket can read the database password. With manage_master_user_password, RDS generates the password and stores it in Secrets Manager, so Terraform never sees it.",
+      "tempting": "Encrypting the bucket is worth doing, but it only protects the bytes on disk. Anyone with read access to the state still sees the password in plain text. Moving it to tfvars changes where the value comes from, but it still lands in state."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Write a small reusable Terraform module: an SQS queue with a dead-letter queue and a CloudWatch alarm that fires when anything lands in the DLQ. A dead-letter queue (DLQ) is where messages go after failing processing too many times. Include typed variables with at least one validation block, a redrive policy wiring the queue to the DLQ, alarm actions passed in as a variable, and outputs for what callers need. Keep it fmt-clean and valid. No apply.",
+    "starter": "# modules/sqs-with-dlq/main.tf\n\nvariable \"name\" {\n  type        = string\n  description = \"Base name, e.g. orders-created\"\n  # TODO: validation\n}\n\nvariable \"max_receive_count\" {\n  type    = number\n  default = 5\n  # TODO: validation\n}\n\nvariable \"alarm_actions\" {\n  type    = list(string)\n  default = []\n}\n\nvariable \"tags\" {\n  type    = map(string)\n  default = {}\n}\n\nresource \"aws_sqs_queue\" \"dlq\" {\n  # TODO\n}\n\nresource \"aws_sqs_queue\" \"main\" {\n  # TODO: redrive_policy\n}\n\nresource \"aws_cloudwatch_metric_alarm\" \"dlq_not_empty\" {\n  # TODO\n}\n\n# TODO: outputs\n",
+    "rubric": [
+      "Typed variables, with at least one meaningful validation block, e.g. name pattern or max_receive_count range, with a clear error_message (4)",
+      "Main queue wired to the DLQ via redrive_policy using jsonencode with deadLetterTargetArn and maxReceiveCount (4)",
+      "Alarm on the DLQ's ApproximateNumberOfMessagesVisible > 0, correct QueueName dimension, actions from var.alarm_actions (4)",
+      "Outputs for main queue URL and ARN and DLQ ARN, so callers can grant IAM access and wire consumers (3)",
+      "Sensible settings: DLQ retention longer than the main queue, explicit visibility timeout, tags passed through to every resource (3)",
+      "Formatted idiomatically and would pass validate: no hard-coded environment names or account IDs (2)"
+    ],
+    "max": 20
+  }
+}

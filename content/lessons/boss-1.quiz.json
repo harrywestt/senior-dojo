@@ -1,0 +1,132 @@
+{
+  "monster": {
+    "name": "The Fallthrough Hydra",
+    "taunt": "Cut off one case and two grow back, and my default branch swallows whatever you forgot."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "situation": "Incident",
+      "prompt": "Last night a migration imported legacy opt-outs, and some rows have user_id NULL. This morning the email digest went to nobody, and nothing errored. Click the line that causes it.",
+      "code": {
+        "file": "digest/recipients.sql",
+        "lang": "sql",
+        "source": "-- Active users who haven't opted out of the email digest\nSELECT u.id, u.email\nFROM users u\nWHERE u.is_active = true\n  AND u.id NOT IN (\n      SELECT o.user_id\n      FROM notification_opt_outs o\n      WHERE o.channel = 'email'\n  )\nORDER BY u.id;"
+      },
+      "answerLine": 5,
+      "explanation": "NOT IN means 'different from every value in this list'. One value in the list is now NULL. Is user 42 different from NULL? SQL won't say yes or no. It says 'don't know'. So for every user, the NOT IN can never be a clear yes, and WHERE throws away anything that isn't a clear yes. Every row goes, silently. (That's three-valued logic.) Rewrite it as NOT EXISTS (SELECT 1 FROM notification_opt_outs o WHERE o.user_id = u.id AND o.channel = 'email'). A NULL user_id never equals anything, so those rows just don't match, which is what you meant. Adding 'AND o.user_id IS NOT NULL' inside the subquery also works, but it's a guard you have to remember every time. NOT EXISTS is safe by default."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A colleague added the devices join so a later change can show 'on N devices'. Priya has 3 unread notifications and 2 registered devices. What badge number does she see?",
+      "code": {
+        "file": "Notifications/UnreadQueries.cs",
+        "lang": "cs",
+        "source": "// Badge count shown in the app header\nconst string UnreadSql = \"\"\"\n    SELECT u.id,\n           COUNT(n.id) AS unread\n    FROM users u\n    LEFT JOIN notifications n ON n.user_id = u.id AND n.read_at IS NULL\n    LEFT JOIN devices d       ON d.user_id = u.id\n    GROUP BY u.id;\n    \"\"\";"
+      },
+      "options": [
+        "3, because COUNT(n.id) only counts notification rows",
+        "6, because each unread notification is repeated once per device",
+        "5, because the notification rows and the device rows are added together",
+        "2, because the last join decides how many rows each user ends up with"
+      ],
+      "answer": 1,
+      "explanation": "Joins multiply. Each of Priya's 3 notification rows gets paired with each of her 2 device rows, so there are 6 rows before GROUP BY. COUNT(n.id) counts non-NULL ids, and all 6 have one. (This is join fan-out: joining two independent one-to-many tables off the same parent.) The fix is to stop the two lists meeting. Either drop the devices join until it's needed, or count each one in its own subquery grouped by user_id and join the totals. COUNT(DISTINCT n.id) gives 3 here, but it hides the multiplication. The next SUM someone adds will be wrong in exactly the same way.",
+      "tempting": "3 feels right because you're counting notification ids. But COUNT doesn't know which rows are duplicates. It sees 6 rows with a non-NULL n.id and counts 6."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review: the god-method's switch has been replaced with one class per channel. INotificationChannel exposes Kind and SendAsync. Which comments are worth blocking the PR for? Select all that apply.",
+      "code": {
+        "file": "Notifications/Channels.cs",
+        "lang": "cs",
+        "source": "public sealed class SmsChannel(ISmsGateway sms) : INotificationChannel\n{\n    public ChannelKind Kind => ChannelKind.Sms;\n    public Task SendAsync(Notification n, CancellationToken ct) => n.Body.Length > 160\n        ? throw new NotSupportedException(\"SMS body too long\")\n        : sms.SendAsync(n.Recipient.Phone!, n.Body, ct);\n}\n\npublic sealed class NotificationSender(IEnumerable<INotificationChannel> channels)\n{\n    public Task SendAsync(Notification n, CancellationToken ct) =>\n        channels.Single(c => c.Kind == n.Channel).SendAsync(n, ct);\n}"
+      },
+      "options": [
+        "INotificationChannel should be an abstract base class so channels can share helper code",
+        "SmsChannel throws on long bodies where other channels accept them, so callers must special-case SMS",
+        "Phone! silences the compiler; a user with no phone fails deep inside the gateway instead of being skipped",
+        "Injecting IEnumerable<INotificationChannel> breaks dependency inversion; the sender should create its channels",
+        "A missing or duplicate registration makes Single() throw a vague error at send time; check it at startup",
+        "Kind on the interface brings the switch back; the sender should test 'c is SmsChannel' instead"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "SMS throwing is the real design smell. Callers can no longer treat every channel the same, so someone will add 'if (channel is Sms) truncate…' upstream, and the switch is back. Truncate or split inside SmsChannel, or reject the message before it reaches any channel. (That's the Liskov substitution principle: any implementation should work wherever the interface is expected.) Phone! tells the compiler 'trust me', and production won't. Handle a missing phone in one agreed way, such as skip and log. Single() fails the first time a user picks an unregistered channel, with a message about sequences. Build a dictionary at startup and fail fast. Injecting the collection is dependency inversion done right: the sender depends on the interface, and composition happens in DI. Kind as a lookup key is fine. Type checks would be worse. A base class adds coupling for no gain here."
+    },
+    {
+      "type": "order",
+      "prompt": "You're taking a 200-line SendNotification method with nested switches apart, in production, without an outage. Put these in the order they should be done.",
+      "items": [
+        "Write characterisation tests that record what each channel sends today, odd cases included",
+        "Extract each channel's branch into its own private method without changing behaviour",
+        "Introduce a channel interface and move each extracted method into its own class",
+        "Route sends through the new sender behind a feature flag, with the old method still in place",
+        "Switch on the flag one channel at a time, watching send and failure metrics",
+        "Delete the old method and the flag"
+      ],
+      "explanation": "First, pin down what the code actually does, not what you think it does. These tests capture current behaviour, bugs included. (They're called characterisation tests.) Without them, every later step is a guess. Next, extract methods in place. It's a mechanical, low-risk move, the tests stay green, and the seams become visible. Only then introduce the interface and classes, because now you're moving code that's already separated. The flag lets you switch paths without a deploy and switch back in seconds. Rolling out per channel limits the damage to one channel if, say, Teams formatting differs. Delete the old path last, once metrics have been quiet for a while. The common mistake is starting with the interface. You end up redesigning and changing behaviour in the same step, so when something breaks you can't tell which change did it."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation in the notifications codebase to the move you'd actually make.",
+      "pairs": [
+        {
+          "left": "Adding WhatsApp means editing a 200-line switch that also handles retries and templating",
+          "right": "One class per channel behind an interface (open/closed, via Strategy)"
+        },
+        {
+          "left": "Unit tests for the digest can't run without a real SMTP server",
+          "right": "Depend on an ISmtpClient abstraction and inject a fake (dependency inversion)"
+        },
+        {
+          "left": "One class picks recipients, renders templates and calls the Slack API",
+          "right": "Split it by reason to change (single responsibility)"
+        },
+        {
+          "left": "A two-case switch on Priority that hasn't changed in three years",
+          "right": "Leave it as a switch expression"
+        }
+      ],
+      "explanation": "Each principle fixes a specific pain, so match the pain first. A switch you edit for every new channel is the open/closed problem: adding behaviour shouldn't mean opening working code. Strategy fixes that. Untestable code that reaches for real infrastructure needs dependency inversion: depend on an interface you own, and plug the real thing in at the edge. A class that changes when the SQL changes, when the copy changes and when Slack's API changes has three reasons to change. Split it along those lines. The last one is the trap. A small, stable switch isn't a monster. Wrapping two cases in an interface, two classes and a DI registration adds indirection and saves nothing. Patterns pay off when the list of cases keeps growing."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A report should list every user with their unread count, zeros included. Which users does this query actually return?",
+      "code": {
+        "file": "reports/unread_by_user.sql",
+        "lang": "sql",
+        "source": "-- Unread notifications per user, for the weekly ops report\nSELECT u.id, u.email, COUNT(n.id) AS unread\nFROM users u\nLEFT JOIN notifications n ON n.user_id = u.id\nWHERE n.read_at IS NULL\nGROUP BY u.id, u.email;"
+      },
+      "options": [
+        "Every user, because read notifications are filtered out but the LEFT JOIN keeps each user",
+        "Every user except those with no notifications; the WHERE quietly turns it into an inner join",
+        "None. The query fails because n.read_at isn't in the GROUP BY",
+        "Every user except those whose notifications are all read; users with none still show 0"
+      ],
+      "answer": 3,
+      "explanation": "Run it in your head. A LEFT JOIN keeps a user with no notifications by giving them one row where every n column is NULL. Then WHERE runs on the joined rows. That NULL-filled row has read_at NULL, so it passes, and the user shows 0. A user whose notifications are all read has only rows with read_at set. Every one of them fails, so the user vanishes from the report. A user with some read and some unread keeps only the unread rows, so their count is right. The fix is to move the condition into the join, as in LEFT JOIN notifications n ON n.user_id = u.id AND n.read_at IS NULL. The filter then decides which notifications to attach, not which users survive.",
+      "tempting": "'A WHERE on the right-hand table turns a LEFT JOIN into an inner join' is a good rule of thumb, but IS NULL is the exception. It's the one test the NULL-filled row passes, so users with no notifications survive and the fully-read ones are the ones that disappear."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "This NotificationService sends digests over Email, Slack, Teams and SMS. It has two data bugs. Some users who should get the digest receive nothing, and unread counts come out too high for anyone with more than one device. Do three things. (1) Fix the SQL so muted controls with a NULL user_id don't wipe out every recipient, and so unread counts aren't multiplied by devices. You can try your version in the SQL sandbox against users/controls first. (2) Refactor the C# into a SOLID design: keep recipient lookup apart from sending, give each channel its own class behind one interface, and inject dependencies. Write the interface, the sender, the recipient query and at least two channels in full (Email and SMS). Stub the other two. (3) In a short comment block, name each principle you applied and point to where it shows in your code, and say how you'd prove behaviour didn't change. Practical /40.",
+    "starter": "// Assumed schema (mirrors the SQL sandbox):\n//   users(id, email, phone, slack_id, is_active)\n//   controls(user_id, channel, muted)   -- user_id NULL = org-wide control\n//   notifications(id, user_id, read_at)\n//   devices(id, user_id)\n\npublic enum Channel { Email, Slack, Teams, Sms }\n\npublic sealed class NotificationService(NpgsqlDataSource db, ISmtpClient smtp, HttpClient http, ISmsGateway sms)\n{\n    private const string RecipientsSql = \"\"\"\n        SELECT u.id, u.email, u.phone, u.slack_id,\n               COUNT(n.id) AS unread\n        FROM users u\n        LEFT JOIN notifications n ON n.user_id = u.id AND n.read_at IS NULL\n        LEFT JOIN devices d       ON d.user_id = u.id\n        WHERE u.is_active\n          AND u.id NOT IN (SELECT c.user_id FROM controls c WHERE c.channel = @channel AND c.muted)\n        GROUP BY u.id, u.email, u.phone, u.slack_id;\n        \"\"\";\n\n    public async Task SendDigestAsync(Channel channel, CancellationToken ct)\n    {\n        await using var cmd = db.CreateCommand(RecipientsSql);\n        cmd.Parameters.AddWithValue(\"channel\", channel.ToString().ToLowerInvariant());\n        await using var r = await cmd.ExecuteReaderAsync(ct);\n        while (await r.ReadAsync(ct))\n        {\n            var unread = r.GetInt64(4);\n            if (unread == 0) continue;\n            switch (channel)\n            {\n                case Channel.Email:\n                    var subject = unread == 1 ? \"1 unread item\" : $\"{unread} unread items\";\n                    switch (unread > 10)\n                    {\n                        case true: await smtp.SendAsync(r.GetString(1), \"[Action needed] \" + subject, \"...\", ct); break;\n                        case false: await smtp.SendAsync(r.GetString(1), subject, \"...\", ct); break;\n                    }\n                    break;\n                case Channel.Slack:\n                    if (r.IsDBNull(3)) break;\n                    await http.PostAsJsonAsync(\"https://slack.com/api/chat.postMessage\",\n                        new { channel = r.GetString(3), text = $\"You have {unread} unread items\" }, ct);\n                    break;\n                case Channel.Teams:\n                    await http.PostAsJsonAsync(Environment.GetEnvironmentVariable(\"TEAMS_WEBHOOK\"),\n                        new { text = $\"{r.GetString(1)} has {unread} unread items\" }, ct);\n                    break;\n                case Channel.Sms:\n                    switch (unread)\n                    {\n                        case > 99: await sms.SendAsync(r.GetString(2), \"99+ unread items\", ct); break;\n                        default: await sms.SendAsync(r.GetString(2), $\"{unread} unread items\", ct); break;\n                    }\n                    break;\n            }\n        }\n    }\n}\n",
+    "rubric": [
+      "NOT IN replaced with NOT EXISTS (or an explicit NULL guard), with a one-line explanation of why a NULL in the list empties the result (6)",
+      "Unread count fixed by removing the devices join or counting in a separate subquery, with the fan-out explained (6)",
+      "Recipient lookup moved out of the sending code into a reader/repository that returns typed records, not raw column indexes (5)",
+      "One class per channel behind a single interface; a new channel needs a new class and a registration, not edits to existing code (8)",
+      "Dependencies injected as abstractions: no env-var reads or hard-coded URLs inside send logic, and channels testable with fakes (5)",
+      "Channels honour the same contract: missing phone or Slack id handled consistently, no channel-specific throws callers must know about (4)",
+      "Each principle named and tied to a specific place in the code, plus a credible way to prove behaviour is unchanged, such as characterisation tests (6)"
+    ],
+    "max": 40
+  }
+}

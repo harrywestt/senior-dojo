@@ -1,0 +1,89 @@
+{
+  "oneLiner": "Business code should announce what happened, in the past tense, and let audit and notifications subscribe, instead of calling them by name.",
+  "onTheJob": [
+    {
+      "title": "Every method ends with the same three lines",
+      "story": "You add a new status change, copy the audit call, the email call and the push call from the last method, and miss one. A week later support asks why customers get no message when a booking is cancelled. The business logic is buried under plumbing, and each new side-effect means editing a dozen methods."
+    },
+    {
+      "title": "The email service was down for ten minutes",
+      "story": "Orders were committed and marked shipped, but the notification call threw straight after. Nobody retried, so 40 customers never heard anything. The database says everything is fine, and the side-effect is simply gone."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**An observer is a list of callbacks.** Picture a town crier. Villagers tell him 'shout when the market opens'. He keeps a list. When it opens, he walks the list and tells each one. He doesn't know what they'll do with the news.\n\nIn code, the crier is the **subject** (the thing that announces). The villagers are **subscribers** (the code that reacts). C# has this built in as the `event` keyword:\n\n```cs\norder.Shipped += id => Console.WriteLine($\"audit: {id}\");\norder.Shipped += id => Console.WriteLine($\"email: {id}\");\norder.Ship();   // inside Ship: Shipped?.Invoke(Id);\n```\n\n| step | output |\n|---|---|\n| `order.Ship()` runs | `audit: 42` |\n| (same call, next subscriber) | `email: 42` |\n\n`Order` never mentions audit or email. Adding a third subscriber changes nothing inside `Order`. (That's the **observer pattern**. `IObservable<T>` is the same idea for a stream of values over time, as in Rx. Plain `event` is enough for most business code.)\n\n**Pub/sub adds a middleman.** With an observer, subscribers attach directly to the subject. In **pub/sub** (publish/subscribe), the publisher hands the news to a **bus**, a small router in the middle. The bus knows who listens. The publisher doesn't, and the subscribers don't know who published.\n\n| | who knows whom |\n|---|---|\n| Observer | subscriber attaches to the subject itself |\n| Pub/sub | publisher and subscriber only know the bus and the message type |\n\n**A domain event is a fact, in the past tense.** `OrderShipped` says something already happened in the business. Nobody can refuse it. Compare that with a **command** like `SendShippedEmail`, which is a request that can fail or be ignored.\n\n| name | kind | can it be refused? |\n|---|---|---|\n| `SendShippedEmail` | command | yes |\n| `OrderShipped` | event | no, it already happened |\n\nNaming it in the past tense keeps the publisher honest. It reports what it did and doesn't tell others what to do.\n\n**A commit is the point of no return.** A **transaction** groups database changes so they all happen or none do. **Commit** makes them permanent. **Rollback** throws them away.\n\n| moment | what other readers of the DB see |\n|---|---|\n| after `order.Status = Shipped`, before commit | still `Packed` |\n| after commit | `Shipped`, permanently |\n\nThis matters because the side-effects of an event, like an email, can't be rolled back. Sooner or later you have to decide whether they run before the commit point or after it.\n\n**Two kinds of event, by who hears them.** A **domain event** stays inside one service and one process. An **integration event** is sent to other services, usually through a queue such as SQS. They look similar, but they're built differently, as you'll see next."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Here's the in-process version used in most .NET codebases.\n\n1. The `Order` entity records the event when its state changes: `Raise(new OrderShipped(...))`. It only adds to a list. Nothing is sent yet.\n2. The service calls `SaveChangesAsync`. The database commits.\n3. After the commit, the DbContext pulls the raised events and hands each one to the `IEventBus`.\n4. The bus finds every `IEventHandler<OrderShipped>` registered in DI and runs them.\n\nStep 3 is where timing matters. You have two choices:\n\n| | dispatch before commit | dispatch after commit |\n|---|---|---|\n| handler throws | the whole transaction rolls back, so the order is not shipped | the order **is** shipped, and that handler's work is lost |\n| handler sends an email, then commit fails | customer told about a shipment that never happened | can't happen |\n| handler writes to the same DB | commits atomically with the order | needs its own transaction |\n| use it for | consistency rules that must hold together | emails, audit feeds, pushes, anything with the outside world |\n\nThe rule is simple. If a reaction must succeed or the business change must not exist, run it before the commit, in the same transaction. If a reaction touches the outside world, run it after. Something you can't undo shouldn't happen until the change is certain.\n\nAfter-commit has a cost. If a handler throws, the commit has already happened and can't be undone. You can log and swallow the error, as in the sample bus below, or retry. For reactions that must not be lost, use the **outbox pattern**. Instead of calling the handler, write the event to an `OutboxMessages` table in the same transaction as the order. A background worker reads that table and delivers each event, retrying until it works. The event is now as durable as the order itself.\n\n**Domain vs integration events.** `OrderShipped` is an internal fact. Its shape can change whenever your model changes. An integration event, say `OrderShipped.v1` on an SNS topic, is a public contract. Other teams parse it, so you version it, keep it small and stable, and don't leak your entity's internals. Usually a domain handler translates one into the other and writes it to the outbox.\n\nOut of process, delivery is normally **at-least-once**: a message may arrive twice. So handlers must be **idempotent**, meaning that running them twice has the same effect as running them once. Store the event id and skip any you've already processed.\n\n**Why audit and notifications should subscribe, not be injected.** Inject them and the service needs a constructor parameter per concern. Every method calls each one by hand, and every test mocks them all. With subscribers, `ShipAsync` knows one thing: the order shipped. Audit and notification are added later as new handlers, and nobody edits the business code."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use events:**\n\n- The same two or three lines (audit, email, cache bust) are pasted at the end of many methods.\n- A new requirement like 'also tell the warehouse' means editing code in a feature that has nothing to do with the warehouse.\n- One business change has several independent reactions, and none of them should block or fail the main action.\n- Another service needs to learn about the change. That's an integration event.\n\n**Simpler alternatives that are often enough:**\n\n- One side-effect, and it's part of the use case, such as charging a card when you place an order. Call it directly. An event would only hide it.\n- A plain method on a domain service, `await notifier.OrderShipped(order)`, is fine when there's a single consumer and no plans for more.\n- Hand-rolling the bus is about 30 lines. You don't need a library for it.\n\n**What seniors argue about:**\n\n- *Before or after commit by default.* Most teams pick after-commit for everything, because the failure mode, a missing email, is milder than a lying one. Some insist on the outbox from day one. Others say it's overkill until a lost event actually costs money.\n- *How visible the flow is.* Events trade explicit calls for flexibility. Reading `ShipAsync` no longer tells you what happens when an order ships. If you adopt events, keep handlers few, named after the event, and easy to search for.\n- *In-process or out-of-process.* In-process is simple and fast but dies with the process. Out-of-process (SQS, SNS) survives crashes and lets other services listen, but brings latency, duplicates and versioning. Move out when a reaction must survive a crash or needs to run in another service."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A bookings platform lets venues mark an order as shipped from a dashboard. Originally `ShipAsync` saved the order, wrote an audit row, sent an email through SES and posted to a Slack webhook. When SES throttled, the method threw after the commit. The venue saw an error page and clicked again, and the second click failed because the order was already shipped.\n\nThe team made three changes:\n\n- `Order.MarkShipped()` now raises `OrderShipped`. The service only loads the order, calls that method and saves.\n- Three handlers subscribe: `WriteAuditEntry`, `SendShippedEmail` and `PostToSlack`. Each handler logs its own failure and doesn't affect the others.\n- The audit entry has to exist, so it was moved to the outbox. It's written in the same transaction as the order and shipped to the audit store by a worker. Email and Slack stay best-effort, running after commit with retries.\n\nA later request, 'tell the fulfilment partner', was a new handler that translates `OrderShipped` into an `OrderShipped.v1` integration event on an SNS topic. `ShipAsync` wasn't touched.\n\nThe cost was visible too. A new developer asked why an email was sent when nothing in `ShipAsync` mentioned it. The team added a short README listing each event and its handlers. A one-line convention helped as well: a handler never raises another event unless a test covers the chain."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Handler fails after the commit, so the side-effect is lost.** The data says shipped, but the email never went. Log failures, add retries, and use an outbox for anything that must happen.\n- **Handler fails before the commit and rolls back the whole business action.** A flaky email service now blocks shipping. Only put reactions in the transaction if they truly belong to it.\n- **Event chains become invisible control flow.** `OrderShipped` triggers `InvoiceIssued`, which triggers `LedgerUpdated`, and nobody can follow it. Keep chains to one hop and document each event's handlers.\n- **Sending the email before the commit.** If the commit then fails, you've told a customer something that isn't true.\n- **Handlers that aren't idempotent.** Out-of-process delivery repeats messages. Without a dedupe by event id, customers get two emails.\n- **Depending on handler order.** The bus doesn't promise one. If handler B needs A's result, they're one step, not two events.\n- **Exposing the domain event as the public contract.** Rename a property and another team's consumer breaks. Publish a separate, versioned integration event.\n- **Forgetting to unsubscribe from C# `event`.** The subject holds a reference to each subscriber. A long-lived subject with short-lived subscribers leaks memory."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrdersService.cs",
+      "lang": "cs",
+      "caption": "before: the business method knows about every side-effect",
+      "source": "public async Task ShipAsync(Guid orderId, CancellationToken ct)\n{\n    var order = await db.Orders.FindAsync([orderId], ct);\n    order!.MarkShipped();\n    await db.SaveChangesAsync(ct);\n\n    await audit.WriteAsync(\"OrderShipped\", orderId, ct);\n    await emailSender.SendShippedEmailAsync(order.CustomerId, orderId, ct);\n    await push.NotifyAsync(order.CustomerId, \"Your order shipped\", ct);\n}",
+      "bad": [
+        6,
+        7,
+        8,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "OrdersService.cs",
+      "lang": "cs",
+      "caption": "after: the entity raises a fact, the service just saves",
+      "source": "public sealed record OrderShipped(Guid OrderId, Guid CustomerId) : IDomainEvent;\n\npublic void MarkShipped()\n{\n    Status = OrderStatus.Shipped;\n    Raise(new OrderShipped(Id, CustomerId));   // only recorded, not sent yet\n}\n\npublic async Task ShipAsync(Guid orderId, CancellationToken ct)\n{\n    var order = await db.Orders.FindAsync([orderId], ct);\n    order!.MarkShipped();\n    await db.SaveChangesAsync(ct);   // commit, then events go out\n}",
+      "bad": [],
+      "good": [
+        5,
+        13
+      ]
+    },
+    {
+      "file": "AppDbContext.cs",
+      "lang": "cs",
+      "caption": "dispatch only after the commit succeeds; one failing handler doesn't stop the others",
+      "source": "public override async Task<int> SaveChangesAsync(CancellationToken ct = default)\n{\n    var events = ChangeTracker.Entries<Entity>()\n        .SelectMany(x => x.Entity.PullEvents())   // collect and clear\n        .ToList();\n\n    var rows = await base.SaveChangesAsync(ct);   // commit first\n\n    foreach (var e in events)\n        await bus.PublishAsync(e, ct);            // then announce\n    return rows;\n}\n\npublic async Task PublishAsync(IDomainEvent e, CancellationToken ct)\n{\n    var type = typeof(IEventHandler<>).MakeGenericType(e.GetType());\n    foreach (dynamic h in sp.GetServices(type))\n    {\n        try { await h.HandleAsync((dynamic)e, ct); }\n        catch (Exception ex) { log.LogError(ex, \"{Handler} failed\", h.GetType().Name); }\n    }\n}",
+      "bad": [],
+      "good": [
+        7,
+        10,
+        18
+      ]
+    },
+    {
+      "file": "AppDbContext.cs",
+      "lang": "cs",
+      "caption": "when a reaction must not be lost: outbox rows commit with the order",
+      "source": "public override async Task<int> SaveChangesAsync(CancellationToken ct = default)\n{\n    foreach (var e in PullDomainEvents())\n    {\n        OutboxMessages.Add(new OutboxMessage(\n            Id: Guid.NewGuid(),\n            Type: e.GetType().Name,\n            Payload: JsonSerializer.Serialize(e, e.GetType()),\n            CreatedAt: DateTimeOffset.UtcNow));\n    }\n\n    return await base.SaveChangesAsync(ct);   // order + outbox rows, one transaction\n}",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        11
+      ]
+    }
+  ],
+  "soundbite": "I'd have the business method change state and raise a past-tense domain event like OrderShipped, then let audit and notification handlers subscribe to it, dispatched after the commit so we never announce something that rolled back. For reactions we can't afford to lose, I'd write the event to an outbox in the same transaction and deliver it from a worker, and I'd make those handlers idempotent."
+}

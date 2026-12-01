@@ -1,0 +1,99 @@
+{
+  "oneLiner": "Put each version of a rule behind one small interface and pick the right one at runtime by lookup; a new case then becomes a new class instead of another edit to the switch everyone touches.",
+  "onTheJob": [
+    {
+      "title": "The pricing switch that grows every quarter",
+      "story": "Sales has launched a 'Scale' plan with a per-framework discount above five frameworks, so you open `CalculateMonthlyPrice` again. It is a 200-line switch on plan, and two other pull requests are already editing it this sprint. Every change risks breaking Enterprise billing, and to test one rule you have to set up all of them."
+    },
+    {
+      "title": "Slack, Teams or email, per user",
+      "story": "Users pick in their settings where 'invoice overdue' alerts should go, and the handler switches on that preference. The Slack branch now does token refresh, Teams builds Adaptive Cards, and email handles templates and bounces, all in one method. Last week a Slack fix broke email formatting, and nobody noticed for two days."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Before the pattern, here are the five ideas it's built from. If any feel rusty, slow down on this page.\n\n**An interface is a promise about shape, not behaviour.** It lists the methods a class must have, with no code inside. Any class that implements it can be used wherever the interface is asked for.\n\n```csharp\npublic interface IPricingStrategy\n{\n    decimal MonthlyPrice(Tenant tenant);\n}\n```\n\nThat says: 'give me a tenant, I'll give you a price.' It says nothing about how the price is worked out.\n\n**Same call, different behaviour.** Three classes implement that interface, each with different maths. The caller writes `strategy.MonthlyPrice(tenant)` once. What happens depends on which object is sitting in `strategy`. (That's polymorphism, meaning 'many shapes' behind one call.)\n\n| Object in `strategy` | Tenant | Result |\n|---|---|---|\n| `StarterPricing` | 5 seats | 49 + 2 × 12 = **73** |\n| `GrowthPricing` | 10 seats, 2 frameworks | 150 + 400 = **550** |\n| `EnterprisePricing` | 100 seats, 3 frameworks | max(5000, 1450) = **5000** |\n\nOne line of calling code gives three different answers. In this lesson a 'framework' is a compliance framework the tenant tracks, such as SOC 2 or ISO 27001.\n\n**Functions are values.** In C#, a `Func<Tenant, decimal>` is a variable that holds a function. The function takes a tenant and returns a decimal. In TypeScript the same thing is written `(t: Tenant) => number`. You can store these, pass them around and call them later.\n\n```csharp\nFunc<Tenant, decimal> starter = t => 49m + Math.Max(0, t.Seats - 3) * 12m;\nvar price = starter(tenant); // 73 for 5 seats\n```\n\nAn interface with one method and a function type are nearly the same thing. That comes back later.\n\n**A dictionary turns 'which one?' into a lookup.** You don't ask a chain of questions. You file each option under a key and fetch it.\n\n| Key (plan) | Value |\n|---|---|\n| Starter | StarterPricing |\n| Growth | GrowthPricing |\n\n| Input `tenant.Plan` | Output |\n|---|---|\n| Growth | GrowthPricing |\n| Partner | not found → throw |\n\n**Dependency injection (DI): someone else builds your objects.** Your class lists what it needs in its constructor. At startup you tell the container (ASP.NET Core's built-in object factory) something like: 'when someone asks for `IPricingStrategy`, give them these classes.' The container creates them and hands them over. Your class never calls `new` on the things it depends on, so tests can hand it fakes instead.\n\n**Why the big switch hurts.** A `switch` on plan is fine with three cases. By case twelve, things go wrong:\n\n- Every pricing change edits the same method.\n- Every pull request conflicts with the others.\n- To test the Trial rule, you have to load the whole method.\n\nThe pattern in this lesson fixes exactly that."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Picture the pit wall at an F1 race. The car doesn't know how to run a one-stop or a two-stop race. It has a slot for 'the current tyre strategy' and follows whatever is in that slot. The engineers swap the strategy mid-race, and nobody rebuilds the car.\n\nThat's the whole pattern. It has three roles:\n\n- **Strategy interface:** the slot. Here it's `IPricingStrategy`, with one method.\n- **Concrete strategies:** the options. `StarterPricing`, `GrowthPricing` and `EnterprisePricing` are small classes, each holding one rule.\n- **Context:** the car. This is the code that needs a price, such as `PricingService`. It calls whichever strategy it has been given and never contains pricing maths itself.\n\nThe interesting part is how the context gets the *right* strategy. There are three common ways to do it in .NET.\n\n**1. A dictionary of strategies.** Each strategy says which plan it serves, through a `Plan` property. You register all of them and inject `IEnumerable<IPricingStrategy>`, which gives you every registration. Then you build a dictionary keyed by plan.\n\nLookup is instant. If two classes claim the same plan, `ToFrozenDictionary` throws at startup, so the bug is caught before any customer is billed. Use this when the choice comes down to one clean key.\n\n**2. `IEnumerable<IStrategy>` with `CanHandle`.** Each strategy has a method `bool CanHandle(Tenant t)`, and the context picks the first one that says yes. Use this when the rule isn't a single key. For example, 'Enterprise *and* on a custom contract' goes to `ContractPricing`.\n\nThere is a cost:\n\n- Order now matters, and the order is registration order.\n- Two strategies can both say yes without anyone noticing.\n\nPut a catch-all strategy last, and write a test that exactly one strategy handles each case.\n\n**3. Keyed services (.NET 8+).** Here the container itself files each registration under a key, for example `AddKeyedScoped<INotificationChannel, SlackChannel>(Channel.Slack)`. How you ask for one depends on when you know the key.\n\n- **The key is fixed in code.** Ask for it in the constructor with `[FromKeyedServices(Channel.Email)]`. Attribute arguments must be compile-time constants, so this only works when you know the key while writing the code.\n- **The key comes from data**, such as a user's saved preference. Call `services.GetRequiredKeyedService<INotificationChannel>(user.PreferredChannel)`.\n\nThe second option works, but your business code is now reaching into the container. That's the 'service locator' smell: dependencies are hidden inside methods instead of being declared in the constructor. Many teams wrap the call in one small factory class so the smell stays in one place.\n\n**The lightweight version: functions.** Sometimes each strategy is just one calculation with no dependencies of its own. Then you can skip the classes. In C# use a `Dictionary<Plan, Func<Tenant, decimal>>`. In TypeScript use a `Record<Plan, PricingRule>` object. It's the same pattern in five lines.\n\nIn TypeScript, add `satisfies Record<Plan, PricingRule>`. If someone adds `'trial'` to the `Plan` union and forgets to give it a price, compilation fails. Move up to classes when a strategy needs injected things, such as a database, an HTTP client or a logger."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say 'use it':**\n\n- A `switch` or `if` chain on the same value appears in more than one place, or keeps growing. The value is often a plan, a country, a channel or a provider.\n- Each branch is more than a line or two, and setting up a test for one branch is painful.\n- Different people change different branches and keep colliding in the same file.\n- New cases are a business decision, not an engineering one. Sales invents a plan every quarter.\n\n**When a switch is fine.** Two cases that will never grow, such as 'monthly or annual billing', don't need four files and DI wiring. A modern switch expression is readable, short, and the compiler warns you if you miss a case. Start there. A common rule of thumb: refactor on the third case, or when the same switch appears somewhere else.\n\n**Often you don't need new code at all.** Suppose your plans differ only in *numbers*, such as the base fee and the price per seat. Then put those numbers in a table and keep one formula. Strategy earns its place when the *shape* of the rule differs: a minimum spend, a per-framework charge, a free tier. Numbers belong in config; shapes belong in code.\n\n**Strategy and its look-alikes.** All three patterns below swap behaviour. They differ in who does the swapping, and how.\n\n- **Strategy:** chosen from outside, and it never changes itself. The pricing rule doesn't decide to become a different rule.\n- **State:** the object *moves itself* to the next state. A booking in `Pending` handles `Confirm()` by switching the booking to `Confirmed`. A booking in `Cancelled` throws on the same call. The code looks similar, but the transitions live inside the states.\n- **Template Method:** uses inheritance instead. A base class fixes the steps: load the invoice, calculate, apply tax, save. Each subclass overrides one step.\n\nStrategy uses composition instead of inheritance: the context *holds* a strategy rather than *being* a subclass. That makes it easier to test and to swap at runtime, which is why it usually wins.\n\n**Open/Closed in practice.** The principle says code should be open for extension and closed for modification. In other words, you add behaviour by adding code, not by editing code that already works.\n\nBe honest about what adding Trial actually takes:\n\n- one new class\n- one registration line in `Program.cs`\n- one new enum value\n\nThat's not zero edits, but the edits are in the wiring, not inside tested pricing logic. Teams that want literally zero edits can scan the assembly for implementations; the Scrutor library does this. The cost is that the wiring becomes less visible.\n\n**What seniors argue about:**\n\n- Is the extra indirection worth it? 'I now open five files to see how pricing works.'\n- Is `GetRequiredKeyedService` pragmatic, or a service locator in disguise?\n\nBoth sides have a point. Let the size of the switch, and how often it changes, settle it."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B SaaS app sends notifications such as 'invoice overdue', 'booking confirmed' and 'export ready'. In their settings, users choose where these go: Slack, Teams or email. That preference is a column on the user row.\n\nThe first version was a `switch (user.PreferredChannel)` inside the notification handler. Then the branches grew:\n\n- The Slack branch gained OAuth token refresh.\n- The Teams branch gained Adaptive Card formatting.\n- The email branch needed templates and bounce handling.\n\nThe method reached 300 lines, and every Slack change risked breaking email.\n\n**The refactor:**\n\n- An `INotificationChannel` interface with one method: `SendAsync(User user, Message message, CancellationToken ct)`. `Message` holds content that works for any channel: a title, a body and a link.\n- Three classes, `SlackChannel`, `TeamsChannel` and `EmailChannel`, each registered as a keyed service under its `Channel` enum value.\n- Each channel gets its *own* dependencies through its constructor. Slack gets the token store and an `HttpClient`. Email gets the SES client and the template renderer. None of that leaks into the interface.\n- A small `Notifier` looks up the right channel by the user's preference with `GetRequiredKeyedService`, then calls it.\n\nThis runs in an ECS worker that reads from an SQS queue, so a slow Slack API never blocks a web request.\n\nSometimes a user's Slack workspace has been disconnected. In that case `SlackChannel` throws a specific exception, and `Notifier` falls back to the email channel. The fallback rule lives in one place instead of being scattered across branches.\n\nThe payoff came the next quarter, when product asked for SMS for on-call alerts. The change was one new class (`SmsChannel`), one keyed registration and one enum value. No existing channel's code or tests changed. Someone who had never seen the Slack code could review the pull request.\n\nPricing follows the same path:\n\n- one class per plan\n- a dictionary of them built at startup\n- a new `TrialPricing` that returns zero, added without touching the other plans"
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Interface bloat from mismatched inputs.** Enterprise pricing needs the signed contract, but Starter needs only seats. Suppose you add `contract`, `region` and `couponCode` to `MonthlyPrice(...)`. Now every strategy gets parameters it ignores. The rule: the method takes what the caller naturally has (the tenant). Anything else a strategy needs, it gets through its own constructor. If strategies need completely unrelated inputs, they probably don't belong in one strategy family.\n- **Strategy for two cases that will never grow.** Take monthly vs annual billing. Strategy adds four files, DI wiring and an interface just to replace a two-line switch expression. Wait for the third case.\n- **The switch just moved.** Sometimes a factory method picks the strategy using the same 200-line `switch`. Then you've added classes and kept the problem. Picking a strategy should be a lookup, not a decision tree.\n- **Overlapping `CanHandle`.** If two strategies both say yes, registration order decides, and nobody notices. Write a test that each input is handled by exactly one strategy.\n- **Silent defaults.** A `default` branch that falls back to Starter pricing turns a missing registration into under-billing. Throw on unknown keys, and check at startup that every plan has a strategy.\n- **Lifetime mismatches.** DI lifetimes control how long an object lives: singleton (one for the whole app) or scoped (one per request). A singleton strategy that depends on a scoped `DbContext` either fails the container's startup check or holds on to one context forever. Keep pure-maths strategies as singletons, and register data-hungry ones as scoped.\n- **Business logic leaking into the context.** Watch for `PricingService` adding 'except for Enterprise' tweaks after it calls the strategy. The rule is now split across two places. Push the tweak into the strategy."
+    }
+  ],
+  "code": [
+    {
+      "file": "PricingCalculator.cs",
+      "lang": "cs",
+      "caption": "before: every plan's maths lives in one switch that every quarter's change has to edit",
+      "source": "public decimal CalculateMonthlyPrice(Tenant tenant)\n{\n    switch (tenant.Plan)\n    {\n        case Plan.Starter:\n            return 49m + Math.Max(0, tenant.Seats - 3) * 12m;\n        case Plan.Growth:\n            var seatCost = tenant.Seats * 15m;\n            var frameworkCost = tenant.Frameworks.Count * 200m;\n            return seatCost + frameworkCost;\n        case Plan.Enterprise:\n            return Math.Max(5000m, tenant.Seats * 10m + tenant.Frameworks.Count * 150m);\n        // Q3: Trial goes here... Q4: Partner goes here...\n        default:\n            throw new NotSupportedException($\"Unknown plan {tenant.Plan}\");\n    }\n}",
+      "bad": [
+        3,
+        7,
+        11,
+        13
+      ],
+      "good": []
+    },
+    {
+      "file": "PricingStrategies.cs",
+      "lang": "cs",
+      "caption": "after: one interface and one small class per plan, each testable on its own",
+      "source": "public interface IPricingStrategy\n{\n    Plan Plan { get; }\n    decimal MonthlyPrice(Tenant tenant);\n}\n\npublic sealed class StarterPricing : IPricingStrategy\n{\n    public Plan Plan => Plan.Starter;\n    public decimal MonthlyPrice(Tenant t) => 49m + Math.Max(0, t.Seats - 3) * 12m;\n}\n\npublic sealed class TrialPricing : IPricingStrategy\n{\n    public Plan Plan => Plan.Trial;\n    public decimal MonthlyPrice(Tenant t) => 0m;\n}",
+      "bad": [],
+      "good": [
+        1,
+        7,
+        13
+      ]
+    },
+    {
+      "file": "PricingService.cs",
+      "lang": "cs",
+      "caption": "after: the context builds a lookup at startup; adding Trial is one class plus one registration line",
+      "source": "public sealed class PricingService(IEnumerable<IPricingStrategy> strategies)\n{\n    private readonly FrozenDictionary<Plan, IPricingStrategy> _byPlan =\n        strategies.ToFrozenDictionary(s => s.Plan); // throws on duplicate plans\n\n    public decimal MonthlyPrice(Tenant tenant) =>\n        _byPlan.TryGetValue(tenant.Plan, out var strategy)\n            ? strategy.MonthlyPrice(tenant)\n            : throw new NotSupportedException($\"No pricing for {tenant.Plan}\");\n}\n\n// Program.cs\nbuilder.Services.AddSingleton<IPricingStrategy, StarterPricing>();\nbuilder.Services.AddSingleton<IPricingStrategy, GrowthPricing>();\nbuilder.Services.AddSingleton<IPricingStrategy, EnterprisePricing>();\nbuilder.Services.AddSingleton<IPricingStrategy, TrialPricing>();\nbuilder.Services.AddSingleton<PricingService>();",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        16
+      ]
+    },
+    {
+      "file": "NotificationSetup.cs",
+      "lang": "cs",
+      "caption": "after: keyed services; inject by constant key with [FromKeyedServices], resolve by runtime key from the user's preference",
+      "source": "builder.Services.AddKeyedScoped<INotificationChannel, SlackChannel>(Channel.Slack);\nbuilder.Services.AddKeyedScoped<INotificationChannel, TeamsChannel>(Channel.Teams);\nbuilder.Services.AddKeyedScoped<INotificationChannel, EmailChannel>(Channel.Email);\n\n// Key known at compile time: inject it directly\npublic sealed class InvoiceSender([FromKeyedServices(Channel.Email)] INotificationChannel email)\n{\n    public Task SendAsync(User user, Invoice invoice, CancellationToken ct) => email.SendAsync(user, invoice.ToMessage(), ct);\n}\n\n// Key only known at runtime (user preference): resolve by key, in one place\npublic sealed class Notifier(IServiceProvider services)\n{\n    public Task SendAsync(User user, Message message, CancellationToken ct) =>\n        services.GetRequiredKeyedService<INotificationChannel>(user.PreferredChannel)\n            .SendAsync(user, message, ct);\n}",
+      "bad": [],
+      "good": [
+        1,
+        6,
+        15
+      ]
+    },
+    {
+      "file": "pricing.ts",
+      "lang": "ts",
+      "caption": "after: the lightweight version, functions as strategies; satisfies makes a missing plan a compile error",
+      "source": "type Plan = 'starter' | 'growth' | 'enterprise' | 'trial';\ntype PricingRule = (tenant: Tenant) => number;\n\nconst pricingByPlan = {\n  starter: (t) => 49 + Math.max(0, t.seats - 3) * 12,\n  growth: (t) => t.seats * 15 + t.frameworks.length * 200,\n  enterprise: (t) => Math.max(5000, t.seats * 10 + t.frameworks.length * 150),\n  trial: () => 0,\n} satisfies Record<Plan, PricingRule>;\n\nexport function monthlyPrice(tenant: Tenant): number {\n  return pricingByPlan[tenant.plan](tenant);\n}",
+      "bad": [],
+      "good": [
+        2,
+        9,
+        12
+      ]
+    }
+  ],
+  "soundbite": "First I'd pin today's behaviour with tests that record the price each plan produces now. Then I'd pull each case into its own IPricingStrategy class, register them in DI, and select them through a dictionary built at startup that throws on unknown or duplicate plans; a new plan becomes one new class plus one registration line, each rule is tested on its own, and plans that differ only in numbers move into data rather than code."
+}

@@ -1,0 +1,128 @@
+{
+  "monster": {
+    "name": "The Audit Tower Titan",
+    "taunt": "Every floor you climbed is load-bearing. Let's see which one gives way when I lean on it."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Incident: a user in org A changed the orgId in the URL and downloaded org B's evidence. Evidence has a global query filter that scopes rows by the org_id claim in the token. Click the line that causes it.",
+      "code": {
+        "file": "Api/EvidenceEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapGet(\"/orgs/{orgId}/evidence/{id}\", async (\n    Guid orgId, Guid id, ClaimsPrincipal user,\n    EvidenceDb db, IAmazonS3 s3) =>\n{\n    var doc = await db.Evidence.AsNoTracking()\n        .IgnoreQueryFilters()\n        .SingleOrDefaultAsync(e => e.Id == id && e.OrgId == orgId);\n    if (doc is null) return Results.NotFound();\n    var url = s3.GetPreSignedURL(new GetPreSignedUrlRequest {\n        BucketName = \"evidence\", Key = doc.S3Key,\n        Expires = DateTime.UtcNow.AddMinutes(5) });\n    return Results.Redirect(url);\n}).RequireAuthorization(\"ReadEvidence\");"
+      },
+      "answerLine": 6,
+      "explanation": "The global filter was the only thing tying the query to the caller's token. IgnoreQueryFilters() switches it off. After that, the only org check left is orgId from the route, and the caller controls the route. Delete line 6 and the filter adds 'OrgId == token org'. Org B's row then simply isn't found. The rule: the tenant always comes from the token, never from the URL. Treat IgnoreQueryFilters as something that needs a reviewer's sign-off."
+    },
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "You're building ingestion for 20 third-party tools. Some send webhooks; vendors retry if you don't answer within about 5 seconds, and they sometimes send the same event twice. What should the webhook path do?",
+      "options": [
+        "Parse the payload, evaluate the affected controls and write results to RDS, then return 200",
+        "Publish straight to SNS; each check Lambda subscribes and calls the vendor API for the full details",
+        "Verify the signature, write the raw payload to S3, put a pointer on SQS, return 200; workers normalise idempotently",
+        "Stand up MSK (Kafka) with a topic per vendor so every signal can be replayed later"
+      ],
+      "answer": 2,
+      "explanation": "Do the smallest safe thing, then answer. Checking the signature rejects forgeries. The raw copy in S3 lets you reprocess when your parser has a bug. SQS absorbs bursts, retries failures and sends poison messages to a dead-letter queue (a holding queue for messages that keep failing). Vendors will send duplicates, so workers must be idempotent: handling the same message twice has the same effect as handling it once. Key each signal on its vendor event id.",
+      "tempting": "Doing all the work inline feels simpler. But one slow control evaluation or one RDS hiccup blows the vendor's timeout. The vendor then retries, and you double-process under load, which is exactly when you can least afford it."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review: this SQS consumer turns a signal into a check result and tells the rest of the platform. Which of these are real problems? Select all that apply.",
+      "code": {
+        "file": "Checks/SignalHandler.cs",
+        "lang": "cs",
+        "source": "public async Task Handle(SignalReceived msg, CancellationToken ct)\n{\n    var control = await db.Controls.SingleAsync(c => c.Id == msg.ControlId, ct);\n    var result = evaluator.Evaluate(control, msg.Payload);\n    db.CheckResults.Add(new CheckResult {\n        Id = Guid.NewGuid(), ControlId = control.Id,\n        Passed = result.Passed, EvaluatedAt = DateTime.UtcNow });\n    await db.SaveChangesAsync(ct);\n    await bus.PublishAsync(\n        new ControlStatusChanged(control.Id, result.Passed), ct);\n}"
+      },
+      "options": [
+        "SingleAsync should be FirstAsync, because SingleAsync is noticeably slower on a primary key lookup",
+        "A redelivered message inserts a second CheckResult, because the Id is new on every attempt",
+        "DateTime.UtcNow should be DateTime.Now so auditors see times in their own time zone",
+        "If the process dies after SaveChangesAsync, ControlStatusChanged is never published",
+        "Signals arriving out of order can overwrite a newer status with an older one, because EvaluatedAt is processing time",
+        "SaveChangesAsync should run before Evaluate so the control row is locked first"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "SQS delivers at least once, so the same message can arrive again. A fresh Guid on each attempt means each attempt adds a row. Derive the key from the signal id instead, with a unique constraint. Writing to the database and then publishing is two separate writes (a dual write). A crash between them leaves the rest of the system stale. Fix it with an outbox: save the event in the same transaction as the result, and have a relay publish it afterwards. Finally, order by when the signal happened at the vendor, not when you processed it. Otherwise a late, old 'fail' can flip a current 'pass'."
+    },
+    {
+      "type": "order",
+      "prompt": "You need to rename evidence.file_path to s3_key on a live, multi-tenant Postgres table without downtime. ECS runs old and new tasks side by side during each deploy. Put these in the order they should be done.",
+      "items": [
+        "Add a nullable s3_key column in a migration-only release",
+        "Deploy code that writes both columns and still reads file_path",
+        "Backfill s3_key for existing rows in small batches",
+        "Deploy code that reads s3_key while still writing both",
+        "Deploy code that stops writing file_path",
+        "Drop the file_path column"
+      ],
+      "explanation": "This is expand/contract. During a rolling deploy, old and new tasks run at the same time, so every step must work with the version on either side of it. You expand first: add the new column and write both. Then backfill, so reads can safely switch. Then you contract: stop writing the old column, and only drop it once nothing reads or writes it. Each step can be rolled back on its own."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each requirement on the compliance platform to the approach you'd use.",
+      "pairs": [
+        {
+          "left": "An external audit firm needs read-only access to one customer's evidence for six weeks",
+          "right": "Auth0 Organization membership with an auditor role and an expiry, enforced by API policy"
+        },
+        {
+          "left": "Evidence gets replaced, but you must prove exactly what existed on the audit date",
+          "right": "S3 versioning with Object Lock, and the version id stored on the evidence row"
+        },
+        {
+          "left": "Polling vendors must wait out rate-limit windows, retry, and fan out per tenant",
+          "right": "Step Functions with a Map state, Wait states and retry policies"
+        },
+        {
+          "left": "The public trust centre must stay up even when the app API is down",
+          "right": "Pre-built pages from a published snapshot, served through CloudFront"
+        }
+      ],
+      "explanation": "An auditor is a person with a role and an end date, so model that in identity and check it in the API. 'Prove what existed' means old versions must not be changeable. Object Lock makes S3 refuse deletes until the retention period ends, and the stored version id points at the exact file. Long-running polling that has to wait and retry is what Step Functions is for. Without it you end up with Lambdas sleeping or scheduling themselves. The trust centre is public and changes rarely. Publish a snapshot and serve it statically, so it doesn't depend on the app's uptime."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "You added Postgres row-level security (RLS) as a backstop for tenant isolation. In staging, a request as org B still reads org A's rows. What's the cause?",
+      "code": {
+        "file": "db/rls-check.sql",
+        "lang": "sql",
+        "source": "-- migration, run as app_user\nCREATE TABLE evidence (\n  id uuid PRIMARY KEY, org_id uuid NOT NULL, s3_key text NOT NULL);\nALTER TABLE evidence ENABLE ROW LEVEL SECURITY;\nCREATE POLICY tenant_isolation ON evidence\n  USING (org_id = current_setting('app.org_id')::uuid);\n\n-- request path, same connection, also as app_user\nSELECT set_config('app.org_id', '6f1c...org-b', false);\nSELECT id, s3_key FROM evidence;  -- org A rows come back too"
+      },
+      "options": [
+        "set_config with is_local = false leaks org A's id from a pooled connection into this request",
+        "app_user owns the table, and a table's owner skips RLS unless FORCE ROW LEVEL SECURITY is set",
+        "current_setting returns NULL here, so the comparison is unknown and Postgres lets the row through",
+        "The policy needs a WITH CHECK clause before it will filter SELECTs"
+      ],
+      "answer": 1,
+      "explanation": "RLS doesn't apply to the table's owner by default. Because the app's runtime user also ran the migrations, it owns the table and sails past the policy. Use separate roles: a migration role that owns the tables, and a non-owner app role that RLS applies to. Add FORCE ROW LEVEL SECURITY as a belt-and-braces setting.",
+      "tempting": "Session-level settings leaking through a connection pool is a real risk. Prefer set_config(..., true) inside a transaction. But here org B is set on this very connection just before the read, so it can't explain org A's rows. Also, a NULL comparison filters rows out; it doesn't let them through."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Design, from scratch, a multi-tenant compliance evidence platform. Integrations take in signals from 20 third-party tools. Checks evaluate controls. Evidence documents are stored and versioned. Auditors get read-only access. The trust centre is public. Use bullets, not essays. Cover: bounded contexts, auth for B2B orgs, the data model, the AWS architecture, async processing, tenant isolation, observability, SLOs, deployment, and 3 short ADRs (context, decision, consequences). Then answer these 5 challenges in 2-3 lines each: (1) One vendor sends a 50x burst for one tenant. (2) An auditor asks what a control's status was on 1 March. (3) A worker bug wrote wrong results for 6 hours. (4) An enterprise customer demands its own database. (5) The trust centre shows a control as passing while it's failing in the app.",
+    "starter": "# Compliance Evidence Platform\n\n## Bounded contexts\n- \n\n## Auth (B2B orgs, auditors, public)\n- \n\n## Data model (key tables/aggregates)\n- \n\n## AWS architecture + async flow\n- \n\n## Tenant isolation\n- \n\n## Observability + SLOs\n- \n\n## Deployment\n- \n\n## ADRs\n### ADR-1\n### ADR-2\n### ADR-3\n\n## Challenges\n1. \n2. \n3. \n4. \n5. \n",
+    "rubric": [
+      "Bounded contexts (Integrations, Controls & Checks, Evidence, Audit Access, Trust Centre, Tenancy/Identity) with clear ownership and events between them (5)",
+      "Auth: Auth0 Organizations, roles including an auditor role with an expiry, org id taken only from the token, trust centre public with no session (5)",
+      "Data model: tenants, controls, check results keyed on signal and event time, evidence with immutable versions, append-only history (5)",
+      "Async: webhook/poller to raw S3 to SQS to idempotent workers, DLQ and redrive, outbox for events, Step Functions for polling (6)",
+      "Tenant isolation: org_id everywhere, RLS backstop with a non-owner app role, S3 per-tenant prefixes and short presigned URLs, per-tenant rate limits (5)",
+      "Observability and SLOs: tenant-tagged traces, metrics and logs; 2-3 SLOs with targets, e.g. signal-to-status freshness and API availability, plus an error budget (4)",
+      "Deployment: Terraform, rolling or blue/green on ECS, expand/contract migrations, feature flags (3)",
+      "Three ADRs, each with a real alternative rejected and its consequences stated (4)",
+      "Defends all 5 challenges with concrete mechanisms and admitted trade-offs, not slogans (3)"
+    ],
+    "max": 40
+  }
+}

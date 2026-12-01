@@ -1,0 +1,131 @@
+{
+  "monster": {
+    "name": "The Clipboard Hoarder",
+    "taunt": "I've noted every row you ever glanced at — and I'll fetch that customer again, and again, and again."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Lazy-loading proxies are on. This list endpoint logs 201 SQL queries per request and takes 1.8s. What's the right fix?",
+      "code": {
+        "file": "OrderQueries.cs",
+        "lang": "cs",
+        "source": "public async Task<List<OrderSummary>> ListOrders(Guid tenantId)\n{\n    var orders = await _db.Orders\n        .Where(o => o.TenantId == tenantId)\n        .OrderByDescending(o => o.PlacedAt)\n        .Take(200)\n        .ToListAsync();\n\n    return orders\n        .Select(o => new OrderSummary(o.Id, o.Customer.Name, o.PlacedAt))\n        .ToList();\n}"
+      },
+      "options": [
+        "Add a composite index on Orders (TenantId, PlacedAt) so each query is faster",
+        "Move the Select into the query before ToListAsync, so Customer.Name becomes a JOIN in one query",
+        "Add AsNoTracking so the 200 customer loads skip the change tracker",
+        "Run the customer lookups with Task.WhenAll so they happen in parallel"
+      ],
+      "answer": 1,
+      "explanation": "The first query fetches 200 orders. Then the Select runs in memory. Each time it touches o.Customer, the lazy-loading proxy quietly sends another query. That's 1 + 200. (This is the N+1 problem.) If you project into OrderSummary inside the IQueryable, EF translates o.Customer.Name into a JOIN. One round trip, and only three columns.",
+      "tempting": "The index makes the first query faster, but that query was never the problem. You'd still make 200 extra round trips. Each one is cheap on its own, but 200 of them add up."
+    },
+    {
+      "type": "spot",
+      "prompt": "The SQL log for this endpoint shows SELECT * FROM bookings WHERE venue_id = @p, with no date filter, no status filter and no ORDER BY. It returns 40,000 rows to show 30. Click the line that causes it.",
+      "code": {
+        "file": "BookingQueries.cs",
+        "lang": "cs",
+        "source": "public List<BookingDto> UpcomingForVenue(Guid venueId)\n{\n    var today = DateOnly.FromDateTime(DateTime.UtcNow);\n\n    IEnumerable<Booking> bookings = _db.Bookings\n        .AsNoTracking()\n        .Where(b => b.VenueId == venueId);\n\n    return bookings\n        .Where(b => b.Date >= today && b.Status != BookingStatus.Cancelled)\n        .OrderBy(b => b.Date)\n        .Select(b => new BookingDto(b.Id, b.Date, b.GuestName))\n        .ToList();\n}"
+      },
+      "answerLine": 5,
+      "explanation": "Declaring the variable as IEnumerable<Booking> means every operator after it is the in-memory LINQ version, not EF's. EF only sees the query up to the VenueId filter. It runs that, then streams every booking for the venue into memory. The date filter, the sort and the projection all run in C#. Keep the variable typed as IQueryable<Booking>, or just var. Then the whole chain becomes one SQL statement, and the database does the filtering. Calling ToList() too early does the same damage, and is easier to spot."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're reviewing this read-only dashboard endpoint. It's slow, memory-hungry and throws intermittently. Which review comments are correct? Select all that apply.",
+      "code": {
+        "file": "DashboardService.cs",
+        "lang": "cs",
+        "source": "public async Task<DashboardDto> GetDashboard(Guid tenantId)\n{\n    var ordersTask = _db.Orders\n        .Include(o => o.Lines).ThenInclude(l => l.Product)\n        .Where(o => o.TenantId == tenantId)\n        .ToListAsync();\n    var bookingsTask = _db.Bookings\n        .Where(b => b.TenantId == tenantId)\n        .ToListAsync();\n\n    await Task.WhenAll(ordersTask, bookingsTask);\n\n    return new DashboardDto(\n        ordersTask.Result.Select(o => new OrderRow(o.Id, o.Total, o.Lines.Count)).ToList(),\n        bookingsTask.Result.Count);\n}"
+      },
+      "options": [
+        "Call SaveChangesAsync at the end so the change tracker releases the loaded entities",
+        "Two queries run at once on one DbContext, which throws. Await them in turn, or use IDbContextFactory",
+        "Switch to synchronous ToList so the two queries stop competing for the connection",
+        "Nothing here is saved, so tracking is pure overhead. Use AsNoTracking, or project and skip tracking entirely",
+        "Include pulls every Line and Product column to build three fields. Select into OrderRow and count in SQL",
+        "Add AsSplitQuery so the change tracker stops allocating snapshots for each entity"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "A DbContext isn't thread-safe. Start a second query before the first finishes and EF throws 'A second operation was started on this context instance'. Tracking means every loaded entity gets a snapshot kept in the identity map — a dictionary of entities by key. That's wasted memory if you never save. And Include loads whole graphs, when a projection could send back three columns plus a COUNT. Bookings only needs CountAsync. SaveChanges doesn't detach anything, sync ToList still breaks the same rule, and AsSplitQuery changes how rows are fetched, not whether they're tracked."
+    },
+    {
+      "type": "order",
+      "prompt": "You're adding a nullable CancelledAt column to Bookings. Put these steps in the order they should be done.",
+      "items": [
+        "Add the property to the Booking entity and its configuration",
+        "Generate a migration with dotnet ef migrations add AddBookingCancelledAt",
+        "Read the generated Up and Down methods for unexpected drops, renames or data loss",
+        "Commit the migration files and model snapshot alongside the code change",
+        "Produce an idempotent SQL script from the migrations in CI",
+        "Apply the script to staging and check the app runs against it",
+        "Apply the same reviewed script to production"
+      ],
+      "explanation": "The model change comes first, because the migration is a diff between your model and the last snapshot. Read what EF generated before you trust it. A renamed property can come out as a drop and an add, which loses data. The migration and the snapshot get committed together, or the next developer's diff is wrong. In CI, an idempotent script — one that's safe to run twice — gives you a reviewable artefact. You test it on staging, then ship the exact same file to production. Don't let the app migrate itself on startup across several ECS tasks."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the EF Core tool you'd reach for.",
+      "pairs": [
+        {
+          "left": "Support needs an admin screen that lists soft-deleted invoices so they can be restored",
+          "right": "IgnoreQueryFilters()"
+        },
+        {
+          "left": "A nightly job must mark 300,000 expired holds as Released without loading them",
+          "right": "ExecuteUpdateAsync()"
+        },
+        {
+          "left": "Loading an order with Lines and Payments together returns 40 × 15 = 600 rows for one order",
+          "right": "AsSplitQuery()"
+        },
+        {
+          "left": "In code review you want to see the exact SQL a LINQ query produces, without running it",
+          "right": "ToQueryString()"
+        }
+      ],
+      "explanation": "A global query filter adds WHERE NOT IsDeleted (or WHERE TenantId = …) to every query. IgnoreQueryFilters turns it off for one query. Do that deliberately, and re-add the tenant check yourself. ExecuteUpdate sends one UPDATE … WHERE and never touches the change tracker. Including two sibling collections joins them together, so each row of one is repeated for every row of the other. (That's cartesian explosion.) AsSplitQuery fetches each collection in its own query instead. ToQueryString shows you the SQL as a string — handy in tests and PR descriptions."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "An admin renames a venue. The API returns 200, but the name never changes. What does SaveChangesAsync do here?",
+      "code": {
+        "file": "VenueService.cs",
+        "lang": "cs",
+        "source": "public async Task RenameVenue(Guid id, string newName)\n{\n    var venue = await _db.Venues\n        .AsNoTracking()\n        .SingleAsync(v => v.Id == id);\n\n    venue.Name = newName;\n    venue.UpdatedAt = DateTime.UtcNow;\n\n    await _db.SaveChangesAsync();\n}"
+      },
+      "options": [
+        "Sends an UPDATE that sets only Name and UpdatedAt",
+        "Sends an UPDATE that rewrites every column on the Venues row",
+        "Throws InvalidOperationException because the entity is detached",
+        "Sends no SQL and returns 0, because the context never tracked the venue"
+      ],
+      "answer": 3,
+      "explanation": "SaveChanges only writes what the change tracker knows about. It compares each tracked entity with the snapshot taken at load time, and marks it Modified if anything changed. AsNoTracking means there's no snapshot and no entry, so as far as the context knows, nothing changed. Drop AsNoTracking on write paths. Or, for a simple rename, use ExecuteUpdateAsync(s => s.SetProperty(v => v.Name, newName)).",
+      "tempting": "Option one is exactly what would happen with a tracked query, so it reads as correct. The catch is the AsNoTracking added for 'performance'. Attaching the entity with _db.Update(venue) would save it, but that marks every column as modified."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "This read-only endpoint is slow. For a tenant with 4,000 invoices, 150 of which are overdue, it makes hundreds of queries and holds every invoice in memory. Rewrite GetOverdue so it runs as one query that returns only what InvoiceRow needs. Then, as comments, write the SQL you'd expect ToQueryString() to show before and after, and the number of round trips each version makes. Lazy-loading proxies are on, and Invoice has a global soft-delete filter.",
+    "starter": "// Read-only dashboard query. Lazy-loading proxies are enabled.\n// Invoice has a global query filter: HasQueryFilter(i => !i.IsDeleted)\npublic async Task<List<InvoiceRow>> GetOverdue(Guid tenantId)\n{\n    var invoices = await _db.Invoices\n        .Where(i => i.TenantId == tenantId)\n        .ToListAsync();\n\n    var overdue = invoices\n        .Where(i => i.DueDate < DateTime.UtcNow && !i.IsPaid);\n\n    var rows = new List<InvoiceRow>();\n    foreach (var inv in overdue)\n    {\n        rows.Add(new InvoiceRow(\n            inv.Id,\n            inv.Customer.Name,\n            inv.Lines.Sum(l => l.Amount),\n            inv.DueDate));\n    }\n    return rows;\n}\n\npublic record InvoiceRow(Guid Id, string CustomerName, decimal Total, DateTime DueDate);\n\n// TODO 1: rewrite GetOverdue above.\n// TODO 2: BEFORE SQL (as ToQueryString / logs would show):\n//\n// TODO 3: AFTER SQL:\n//\n// TODO 4: round trips before vs after, for 150 overdue invoices:\n",
+    "rubric": [
+      "Moves the DueDate and IsPaid filters into the IQueryable, before anything is materialised, so the database does the filtering (4)",
+      "Projects with Select straight into InvoiceRow: Customer.Name becomes a JOIN and the Lines sum becomes a SQL SUM, so no lazy loads remain (5)",
+      "Removes tracking: uses AsNoTracking, or notes that a projection to a DTO isn't tracked (3)",
+      "BEFORE SQL shows a wide SELECT of all the tenant's invoices plus per-row Customer and Lines queries. AFTER shows one SELECT with a JOIN and a correlated SUM subquery (4)",
+      "Round trips correct: before is 1 + up to 150 customer loads (fewer if customers repeat, thanks to the identity map) + 150 line loads, so about 301. After is 1 (2)",
+      "Keeps the tenant filter, relies on the global soft-delete filter rather than duplicating it, and awaits ToListAsync (2)"
+    ],
+    "max": 20
+  }
+}

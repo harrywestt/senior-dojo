@@ -1,0 +1,95 @@
+{
+  "oneLiner": "Test behaviour at the cheapest level that still uses the real parts that can hurt you, and the real database is always one of them.",
+  "onTheJob": [
+    {
+      "title": "Green tests, red production",
+      "story": "Your order service passes all 400 tests on Friday. On Monday, prod throws a unique-constraint error and a foreign-key error on the first duplicate booking reference. The tests use the EF Core in-memory provider, which has no constraints, so nothing could ever have failed."
+    },
+    {
+      "title": "The suite nobody trusts",
+      "story": "CI takes 38 minutes and goes red about one run in five. Re-running 'fixes' it, so people stop reading failures. Last week a real bug shipped because everyone assumed it was just the flaky checkout test again."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Think of how a car maker tests safety. They test a brake pad on a bench, crash a whole car into a wall, and send a driver round a real road. Software has the same three levels.\n\n**What a test is.** A test is a small program that runs your code and checks the answer. It has three steps, called **Arrange-Act-Assert**: set things up, do the one thing you're testing, check the result. The check is called an **assertion**.\n\n| Arrange | Act | Assert |\n|---|---|---|\n| cart with a mug (1000p) and a tee (1000p) | apply 20% off | total is 1600p |\n| cart with a mug (1000p) | apply 20% off | total is 800p |\n| empty cart | apply 20% off | total is 0p |\n\n**Three sizes of test.**\n\n| Level | Car version | Software version | Speed |\n|---|---|---|---|\n| Unit | one brake pad on a bench | one class, all in memory | milliseconds |\n| Integration | whole car into a wall | your app with a real database and the real HTTP pipeline | seconds |\n| End-to-end (e2e) | test drive on a real road | a browser clicking through the deployed system | tens of seconds |\n\nEach step up uses more real parts. You get more confidence, but it is slower, breaks more easily and is harder to diagnose.\n\n**Dependencies and test doubles.** A **dependency** is anything your code calls that isn't itself: a database, a payment API, the clock. In a test you can swap it for a **test double**, a stand-in, like a crash-test dummy. There are five kinds. Here they are for an `IPaymentGateway`:\n\n| Double | What it does | Example: `Charge(2000p)` |\n|---|---|---|\n| Dummy | fills a parameter, never actually used | `null!` passed in, never called |\n| Stub | returns canned answers | always returns `Approved` |\n| Fake | really works, but simplified | in-memory list of charges; rejects a repeated idempotency key like the real one |\n| Spy | records what happened so you can ask later | `gateway.Charges` contains one 2000p charge |\n| Mock | pre-loaded with expectations, fails if they aren't met | fails unless `Charge` is called exactly once with 2000p |\n\n**Behaviour, not implementation.** Behaviour is what a user or caller can observe. Implementation is how your code happens to do it today.\n\n- Brittle: assert that `repo.Save` was called once, before `logger.Info`. Refactor the internals and the test fails, though nothing is broken.\n- Solid: assert the order ends up `Paid` and a 2000p charge exists. You can rewrite the internals freely and the test stays green, unless the behaviour really changed.\n\nA good test fails only when something a customer would notice is broken."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Pyramid vs trophy.** The **test pyramid** says: many unit tests at the base, fewer integration tests in the middle, a handful of e2e tests on top. The reason is cost. Every step up is slower and more brittle.\n\nThe **testing trophy** is a newer shape, popular in frontend work. It says the middle matters most. A unit test with everything mocked only proves your mocks agree with each other. So the trophy has static checks (types, linting) as its base, mostly integration tests, a few unit tests for real logic, and a few e2e tests.\n\nBoth are right, for different code. Pure logic (pricing, state machines, date maths) wants unit tests. Glue code (controller, service, database) wants integration tests. Put tests where the bugs actually live.\n\n**Integration tests in .NET.** `WebApplicationFactory<Program>` boots your real ASP.NET Core app in memory: real routing, auth middleware, model binding, JSON. You get an `HttpClient` that talks to it. You swap only the edges. Auth0 becomes a test auth handler, and the email sender becomes a fake. The database stays real.\n\n**Why EF InMemory lies.** The in-memory provider isn't a small Postgres. It's a dictionary of objects with a LINQ layer. So:\n\n- It never generates SQL. A query that can't be translated to SQL still passes.\n- It ignores unique indexes, foreign keys and check constraints.\n- Transactions do nothing. A rollback rolls nothing back.\n- String comparison and sorting follow .NET rules, not the database collation (its sorting rules).\n- Postgres features like `jsonb`, arrays and `ILike` don't exist.\n\nThe EF Core docs themselves advise against it for testing. SQLite in memory is closer, but it is still not Postgres.\n\n**The cure: Testcontainers.** **Testcontainers** is a library that starts a throwaway Docker container, here a real Postgres, for your test run. Start it once per test class or collection (a few seconds), run your real migrations, and reset data between tests. A tool like Respawn can do the reset, or each test can use its own tenant ID.\n\n**Choosing doubles.** Prefer stubs and fakes when you care about what ended up true. Use a spy or mock only for an outgoing effect nobody else can observe, such as 'an email was sent'.\n\nThen there's **mocking what you don't own**. Don't mock `HttpClient` or a vendor SDK directly. Your mock records your guess about how the library behaves. If the guess is wrong, the test stays green and production breaks. Instead, wrap the vendor in your own small interface, fake that in most tests, and test the thin wrapper once against the vendor's sandbox."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Architecture tests.** Signal: the same review comment for the third time, such as 'controllers shouldn't touch `DbContext`' or 'Domain must not reference EF Core'. Libraries like NetArchTest or ArchUnitNET let you write that rule as a test. They run in milliseconds like unit tests.\n\nThe simpler alternative is project references. Split Domain and Infrastructure into separate projects and an illegal reference won't compile. Use architecture tests for the rules the compiler can't see.\n\n**Contract tests (Pact).** Signal: your Next.js frontend and .NET API deploy separately, and someone renamed a JSON field. The API build was green and the checkout page broke.\n\nHere is how it works. The **consumer** (the frontend) writes down what it needs: 'GET /orders/42 returns `id` as a string and `total` as a number'. That goes into a pact file. The **provider** (the API) replays that file against the real API in CI and fails if it can't satisfy it. Each side tests alone, yet drift gets caught. A contract checks the agreed shape, not business logic.\n\nIf one team ships both sides together, a generated OpenAPI client with TypeScript types plus a few integration tests is often enough. Contracts pay off when deploys or teams are independent.\n\n**Snapshot tests.** A snapshot test saves the output to a file. The next run compares against it, and any difference fails. They suit serialised API responses, generated SQL and email templates. The Verify library does this well in .NET. They are poor for huge React render trees, where people press 'update snapshot' without reading the diff. Keep snapshots small, stable and reviewed in the pull request.\n\n**What seniors argue about.**\n\n- Pyramid or trophy. The honest answer is 'it depends on how much logic is in your code versus wiring'.\n- Mocks or fakes. The 'London school' mocks collaborators. The 'classicist' school prefers real objects and fakes.\n- Coverage targets. A number says what code ran, not what was checked.\n\n**When not.** Don't put Testcontainers under every test. Pure logic stays a plain unit test. Keep e2e to a handful of money paths, such as sign up, book and pay. Everything else is cheaper one level down."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B booking platform has a suite that takes 38 minutes and fails about one run in five. The team triages it by cause. Almost every flaky test falls into one of five buckets.\n\n- **Shared state.** Tests read each other's rows and only pass in a certain order. Cure: each test creates its own tenant with a fresh GUID, or the database is reset with Respawn. Never depend on test order.\n- **Real time.** Trial-expiry checks fail near midnight, and `Task.Delay(1100)` fails on a busy CI agent. Cure: inject `TimeProvider` and use `FakeTimeProvider`, then advance the clock by hand.\n- **Generated IDs.** Snapshots contain a new GUID each run, and lists sort by GUID. Cure: inject an ID generator in tests, or scrub IDs from the snapshot.\n- **Sleeping for async work.** A test sends an SQS message and sleeps two seconds. Cure: poll for the outcome (the outbox row, the status change) with a timeout, or call the handler directly.\n- **Real network.** A test calls a vendor sandbox that has a bad day. Cure: fake it at your own interface.\n\nThe team also adds the test that matters most for a multi-tenant product: tenant isolation. It does four things:\n\n1. Seed a booking for tenant A and one for tenant B in the real Postgres.\n2. Make requests as a user of tenant B through `WebApplicationFactory`.\n3. `GET /bookings/{idOfA}` must return 404, not 403. Don't confirm the record exists.\n4. `GET /bookings` must list only B's booking.\n\nNo unit test could catch a break here, because the rule spans the auth claim, the middleware, the EF global query filter and Postgres itself. Only an integration test sees all four together.\n\nLast, they set a flake policy. A failing-then-passing test is quarantined the same day (moved out of the blocking run) and fixed within a week. After that, red means real again."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Mocking what you don't own.** Your mock of a vendor SDK encodes your guess, not the vendor's behaviour. Wrap it in your own interface and fake that.\n- **Asserting on log strings.** Log wording is for humans and changes freely. Assert on the outcome (response, database state, message sent). If logging truly is a contract, assert on a structured event ID, not text.\n- **Using EF InMemory for relational behaviour.** It skips SQL, constraints and transactions. Green means nothing about Postgres.\n- **Shared mutable state between tests.** Order-dependent tests are flaky tests that haven't failed yet.\n- **`Thread.Sleep` and `Task.Delay` as synchronisation.** Wait for a condition with a timeout instead.\n- **Testing implementation.** Asserting call counts and call order makes every refactor break tests.\n- **Snapshot approve-all.** If nobody reads the diff, the snapshot proves nothing.\n- **Chasing a coverage number.** Executing a line is not the same as checking it.\n- **Too many e2e tests.** They're slow and flaky, and they point at 'something is broken' without saying where."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrderPersistenceTests.cs",
+      "lang": "cs",
+      "caption": "before: green on the in-memory provider, red in prod (no unique index, no foreign key)",
+      "source": "[Fact]\npublic async Task Saves_orders_for_tenant()\n{\n    var options = new DbContextOptionsBuilder<AppDbContext>()\n        .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;\n    await using var db = new AppDbContext(options);\n\n    db.Orders.Add(NewOrder(tenant: \"a\", reference: \"ORD-1\", productId: Guid.NewGuid()));\n    db.Orders.Add(NewOrder(tenant: \"a\", reference: \"ORD-1\", productId: Guid.NewGuid()));\n    await db.SaveChangesAsync(); // passes: nothing checks constraints\n\n    Assert.Equal(2, await db.Orders.CountAsync());\n}",
+      "bad": [
+        5,
+        10
+      ],
+      "good": []
+    },
+    {
+      "file": "PostgresFixture.cs",
+      "lang": "cs",
+      "caption": "after (1 of 2): a real throwaway Postgres, started once, with your real migrations applied",
+      "source": "public sealed class PostgresFixture : IAsyncLifetime\n{\n    private readonly PostgreSqlContainer _pg = new PostgreSqlBuilder().WithImage(\"postgres:17-alpine\").Build();\n\n    public AppDbContext CreateDbContext() => new(\n        new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(_pg.GetConnectionString()).Options);\n\n    public async ValueTask InitializeAsync()\n    {\n        await _pg.StartAsync();\n        await using var db = CreateDbContext();\n        await db.Database.MigrateAsync();\n    }\n\n    public ValueTask DisposeAsync() => _pg.DisposeAsync();\n}",
+      "bad": [],
+      "good": [
+        3,
+        12
+      ]
+    },
+    {
+      "file": "OrderPersistenceTests.cs",
+      "lang": "cs",
+      "caption": "after (2 of 2): the same rule now tested against the real constraint",
+      "source": "public class OrderPersistenceTests(PostgresFixture pg) : IClassFixture<PostgresFixture>\n{\n    [Fact]\n    public async Task Duplicate_reference_in_one_tenant_is_rejected()\n    {\n        await using var db = pg.CreateDbContext();\n        db.Orders.Add(NewOrder(tenant: \"a\", reference: \"ORD-1\"));\n        db.Orders.Add(NewOrder(tenant: \"a\", reference: \"ORD-1\"));\n\n        var ex = await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());\n\n        Assert.IsType<PostgresException>(ex.InnerException);\n    }\n}",
+      "bad": [],
+      "good": [
+        1,
+        6,
+        10,
+        12
+      ]
+    },
+    {
+      "file": "TrialExpiryTests.cs",
+      "lang": "cs",
+      "caption": "before: a real clock and a real wait, so it's slow and flaky on a busy CI agent",
+      "source": "[Fact]\npublic async Task Trial_expires_after_window()\n{\n    // Trial reads DateTime.UtcNow internally\n    var trial = Trial.Start(window: TimeSpan.FromSeconds(1));\n\n    await Task.Delay(1100);\n\n    Assert.True(trial.IsExpired);\n}",
+      "bad": [
+        4,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "TrialExpiryTests.cs",
+      "lang": "cs",
+      "caption": "after: an injected TimeProvider, so time moves only when the test says so",
+      "source": "[Fact]\npublic void Trial_expires_after_window()\n{\n    var clock = new FakeTimeProvider(new DateTimeOffset(2026, 3, 1, 9, 0, 0, TimeSpan.Zero));\n    var trial = Trial.Start(TimeSpan.FromDays(14), clock);\n\n    clock.Advance(TimeSpan.FromDays(14));\n\n    Assert.True(trial.IsExpired);\n}",
+      "bad": [],
+      "good": [
+        4,
+        7
+      ]
+    }
+  ],
+  "soundbite": "I'd drop the in-memory provider, because it skips SQL, constraints and transactions, so green tests say nothing about Postgres. I'd run integration tests against a real Postgres with Testcontainers through WebApplicationFactory, keep unit tests for pure logic, and reset data per test so the suite stays fast and stable."
+}

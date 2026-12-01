@@ -1,0 +1,130 @@
+{
+  "monster": {
+    "name": "The Midnight Gatecrasher",
+    "taunt": "Your clicker resets on the hour, bouncer. I queue at 11:59 and walk in twice."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "This runs on a single instance. A tenant's cron fires 600 requests at 12:00:59.5 and another 600 at 12:01:00.2. What happens?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddRateLimiter(o =>\n{\n    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;\n    o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>\n        RateLimitPartition.GetFixedWindowLimiter(\n            ctx.User.FindFirst(\"org_id\")?.Value ?? \"anon\",\n            _ => new FixedWindowRateLimiterOptions\n            {\n                PermitLimit = 600,\n                Window = TimeSpan.FromMinutes(1),\n                QueueLimit = 0\n            }));\n});"
+      },
+      "options": [
+        "The second batch is mostly rejected, because 600 in under a second trips the limit",
+        "About 600 succeed and the rest wait in a queue until the next window opens",
+        "Every request is rejected, because both batches are counted in one window",
+        "All 1,200 succeed in under a second, because they land in two separate windows"
+      ],
+      "answer": 3,
+      "explanation": "A fixed window is a clicker that resets on the minute. The first batch uses 600 permits in the 12:00 window. At 12:01:00 the count resets to zero, so the second batch fits as well. The tenant gets double the rate in under a second, which is exactly the burst your database was meant to be protected from. A sliding window counter or a token bucket smooths this out.",
+      "tempting": "It feels as if 600 in under a second must trip a 600-per-minute limit. A fixed window doesn't look at the last 60 seconds, though. It only looks at the current calendar minute, and the second batch starts a fresh one."
+    },
+    {
+      "type": "spot",
+      "prompt": "A tenant's sync job calls you once every 20 seconds, which is 3 a minute against a limit of 100 a minute. After about half an hour it gets 429 on every call, and it never recovers while the job keeps running. Click the line that causes it.",
+      "code": {
+        "file": "RedisRateLimiter.cs",
+        "lang": "cs",
+        "source": "public async Task<bool> TryAcquireAsync(string tenantId)\n{\n    var db = _redis.GetDatabase();\n    var key = $\"rl:{tenantId}\";\n\n    var count = await db.StringIncrementAsync(key);\n    await db.KeyExpireAsync(key, TimeSpan.FromMinutes(1));\n\n    return count <= 100;\n}"
+      },
+      "answerLine": 7,
+      "explanation": "Every call pushes the expiry another minute into the future. A client that calls more often than once a minute keeps the key alive for ever, so the counter only ever goes up. After 100 calls the tenant is locked out for good. The fix is to set the expiry only when the count is 1, or to put the window in the key (rl:{tenant}:{minute}). Do the increment and the expiry together in one Lua script. Otherwise a crash between the two calls leaves a key with no expiry, and you get the same permanent lockout."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're about to deploy this limiter to 4 ECS tasks behind an ALB. Which statements are true? Select all that apply.",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>\n    RateLimitPartition.GetFixedWindowLimiter(\n        ctx.User.FindFirst(\"org_id\")?.Value ?? \"anon\",\n        _ => new FixedWindowRateLimiterOptions\n        {\n            PermitLimit = 600,\n            Window = TimeSpan.FromMinutes(1),\n            QueueLimit = 0\n        }));"
+      },
+      "options": [
+        "Each task counts on its own, so a tenant can get roughly 2,400 requests a minute through",
+        "Switching to the sliding window limiter closes the gap between the four tasks",
+        "A Redis counter updated by one atomic Lua script gives all four tasks the same count",
+        "ALB sticky sessions make each tenant's count exact",
+        "Callers without an org_id claim all share one \"anon\" bucket and can starve each other",
+        "Setting PermitLimit to 150 per task is a fair stopgap, but it drifts when tasks scale or traffic skews"
+      ],
+      "answers": [
+        0,
+        2,
+        4,
+        5
+      ],
+      "explanation": "The built-in limiter keeps its count in the process's memory. Four tasks means four clickers, and none of them knows about the others. Changing the algorithm doesn't change where the count lives. Stickiness uses a cookie, and machine-to-machine integrations often don't send one, so traffic still spreads across tasks. A shared store with an atomic script gives you one real count. Dividing the limit by the number of tasks is a cheap, honest approximation until you build that. The \"anon\" fallback is a quiet bug: one noisy unauthenticated caller can use up everyone else's allowance."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the control you'd reach for first.",
+      "pairs": [
+        {
+          "left": "One tenant's integration hammers your public API and slows every other tenant down",
+          "right": "Per-tenant token bucket in ASP.NET Core's partitioned rate limiter"
+        },
+        {
+          "left": "A few hundred IPs try thousands of passwords against /login",
+          "right": "AWS WAF rate-based rule keyed on IP, applied at the edge"
+        },
+        {
+          "left": "Your worker posts alerts to one Slack channel and keeps getting 429s",
+          "right": "Outbound per-channel queue that paces sends and honours Retry-After"
+        },
+        {
+          "left": "SQS consumers write to the reporting database faster than it can absorb",
+          "right": "Cap consumer concurrency and let the queue hold the backlog"
+        }
+      ],
+      "explanation": "Choose the key and the layer based on who is causing the load. A noisy tenant is identified by its tenant id, and only the app knows that. Attackers on a login page are unauthenticated, so the IP is all you have, and the edge (the WAF) stops them before they cost you compute. With Slack, you are the noisy client, so you limit yourself and obey its Retry-After rather than retrying blindly. With the database, the queue already is your buffer. Slowing the consumers down is backpressure: the backlog grows in SQS, where it is cheap, rather than in Postgres, where it hurts."
+    },
+    {
+      "type": "order",
+      "prompt": "Put these steps of a token bucket check in the order the code should run them for one request.",
+      "items": [
+        "Load the tenant's stored token count and last-refill timestamp",
+        "Work out how much time has passed since the last refill",
+        "Add elapsed time × refill rate to the tokens, capped at the bucket's capacity",
+        "Take one token if available; if not, reject with 429 and a Retry-After based on the shortfall",
+        "Save the new token count and the current time as the last-refill timestamp"
+      ],
+      "explanation": "A token bucket doesn't need a timer that drips tokens in. You refill lazily, from the time that has passed, whenever a request arrives. Without the cap, an hour of idling would bank thousands of tokens and allow a huge burst. Retry-After is just the missing tokens divided by the refill rate. Across instances, all five steps have to run as one atomic unit, such as a single Redis Lua script. Otherwise two tasks can read the same count and both spend the last token."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "During a promo, POST /notifications keeps returning 202 quickly. The worker can only send 50 a second (the provider's limit). Memory climbs until the ECS task is killed and about 40k queued notifications are lost. What's the fix?",
+      "code": {
+        "file": "NotificationQueue.cs",
+        "lang": "cs",
+        "source": "public sealed class NotificationQueue\n{\n    private readonly Channel<Notification> _channel =\n        Channel.CreateUnbounded<Notification>();\n\n    public ValueTask EnqueueAsync(Notification n, CancellationToken ct) =>\n        _channel.Writer.WriteAsync(n, ct);\n\n    public IAsyncEnumerable<Notification> ReadAllAsync(CancellationToken ct) =>\n        _channel.Reader.ReadAllAsync(ct);\n}"
+      },
+      "options": [
+        "Use a bounded channel with FullMode = DropOldest, so memory stays flat under load",
+        "Use a bounded channel; when TryWrite fails, return 503 with Retry-After so callers back off",
+        "Raise the task's memory to 4 GB, so a promo-sized spike fits in the buffer",
+        "Drain faster with Parallel.ForEachAsync and 8 concurrent senders"
+      ],
+      "answer": 1,
+      "explanation": "An unbounded queue doesn't absorb overload. It only hides it until you run out of memory. Put a ceiling on the buffer and, once it's full, say no early and clearly. That is load shedding (refusing work you can't handle), and it is how backpressure reaches the caller: they slow down and retry later. If the notifications must survive a restart, move the buffer to SQS next. The ceiling and the shedding still apply there.",
+      "tempting": "DropOldest does keep memory flat, but it throws away notifications you already acknowledged with a 202. The caller thinks they were delivered. Losing data silently is worse than an honest 503."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Implement a per-tenant token bucket in TypeScript (or rewrite it in C# if you prefer). Inject the clock so the tests are deterministic. Write tests for: an instant burst up to capacity, refill after time passes, isolation between tenants, and the cap after a long idle period. Then, in a comment at the bottom, explain how you'd make it give one shared limit across 4 instances: where the state lives, how a check stays atomic, and what happens if that store goes down.",
+    "starter": "type Clock = () => number; // epoch ms\n\nexport interface BucketOptions {\n  capacity: number;        // max burst\n  refillPerSecond: number; // steady rate\n}\n\nexport interface Decision {\n  allowed: boolean;\n  retryAfterMs: number;    // 0 when allowed\n}\n\nexport class TenantRateLimiter {\n  constructor(private readonly opts: BucketOptions, private readonly now: Clock = Date.now) {}\n\n  tryAcquire(tenantId: string, cost = 1): Decision {\n    // TODO: lazy refill from elapsed time, cap at capacity, take or reject\n    throw new Error(\"not implemented\");\n  }\n}\n\n// Tests (use a fake clock you can advance):\n// 1. burst: capacity 10 -> 10 allowed instantly, 11th rejected with retryAfterMs > 0\n// 2. refill: at 4/s, advancing 500 ms allows exactly 2 more\n// 3. isolation: tenant A emptying its bucket doesn't affect tenant B\n// 4. cap: idle for an hour still yields only `capacity` tokens\n\n// Across 4 instances:\n// ...",
+    "rubric": [
+      "Lazy refill from elapsed time, capped at capacity, with no timers (4)",
+      "Per-tenant state kept in a map, tenants isolated, and memory growth or eviction of idle tenants addressed (3)",
+      "retryAfterMs calculated correctly from the token shortfall and refill rate (3)",
+      "Deterministic tests using a fake clock that cover burst, refill, isolation and cap (4)",
+      "Multi-instance design: state in Redis, read-refill-take-write in one atomic Lua script, a TTL on keys, and one time source (e.g. Redis TIME) (4)",
+      "A stated fail-open or fail-closed choice for when Redis is unavailable, with the reason (2)"
+    ],
+    "max": 20
+  }
+}

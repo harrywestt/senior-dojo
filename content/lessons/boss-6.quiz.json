@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Inside Man",
+    "taunt": "Your guards check the badge, never which vault it opens. One genuine badge is all I need."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A PR wires up JWT validation for the Orders API. Several APIs share one Auth0 tenant. What's the real hole?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(o =>\n    {\n        o.Authority = \"https://acme.eu.auth0.com/\";\n        o.TokenValidationParameters = new TokenValidationParameters\n        {\n            ValidateIssuer = true,\n            ValidateAudience = false,\n            ValidateLifetime = true,\n            NameClaimType = ClaimTypes.NameIdentifier\n        };\n    });"
+      },
+      "options": [
+        "Expired tokens are accepted for up to five minutes because ClockSkew isn't set to zero",
+        "Any token this Auth0 tenant issued for a different API will be accepted here",
+        "An attacker can sign their own HS256 token, because the algorithm isn't pinned",
+        "NameClaimType points at the wrong claim, so User.Identity.Name comes back null"
+      ],
+      "answer": 1,
+      "explanation": "The issuer check only asks who signed the token. Everything this Auth0 tenant signs passes it. The audience check asks who the token is for. With it switched off, a token a user got for the low-privilege reporting API also works against Orders. That's a genuine, signed token used at the wrong door. It's a spoofing and elevation-of-privilege threat. The fix is one line: set Audience to this API's identifier and leave ValidateAudience on.",
+      "tempting": "Clock skew is real, but five minutes of extra life on a token that was legitimately issued is a small risk you can accept. The HS256 trick fails here: the handler only trusts the RSA keys it fetches from the Authority's JWKS endpoint (the published list of signing keys), so a token signed with a made-up shared secret is rejected."
+    },
+    {
+      "type": "spot",
+      "prompt": "A tester logged in as Tenant A reads Tenant B's invoices by editing the URL. Their token is valid and has read:invoices. Click the line that causes it.",
+      "code": {
+        "file": "InvoiceEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapGet(\"/tenants/{tenantId:guid}/invoices/{id:guid}\", async (\n    Guid tenantId, Guid id, ClaimsPrincipal user, AppDb db, CancellationToken ct) =>\n{\n    if (!user.HasClaim(\"permissions\", \"read:invoices\"))\n        return Results.Forbid();\n\n    var invoice = await db.Invoices\n        .AsNoTracking()\n        .SingleOrDefaultAsync(i => i.TenantId == tenantId && i.Id == id, ct);\n\n    return invoice is null ? Results.NotFound() : Results.Ok(invoice.ToDto());\n}).RequireAuthorization();"
+      },
+      "answerLine": 9,
+      "explanation": "The permission check asks 'may this user read invoices?' It never asks 'whose invoices?'. The query then filters by the tenantId from the URL, which the caller controls. The tenant must come from the token, e.g. an org_id claim, and never from the request. Better still, put it in an EF Core global query filter so no endpoint can forget it. This is the most common API flaw in practice: the user is authenticated and authorised for the action, but not for that particular object. (OWASP calls it Broken Object Level Authorization, or BOLA.)"
+    },
+    {
+      "type": "multi",
+      "prompt": "Your BFF (a server-side backend that the Next.js app talks to) keeps Auth0 tokens server-side. The browser only holds an HttpOnly, SameSite=Lax session cookie. Which threats still apply to this proxy? Select all that apply.",
+      "code": {
+        "file": "app/api/proxy/[...path]/route.ts",
+        "lang": "ts",
+        "source": "export async function POST(req: Request, { params }: { params: Promise<{ path: string[] }> }) {\n  const { path } = await params;\n  const session = await auth0.getSession();\n  if (!session) return new Response(null, { status: 401 });\n\n  const { token } = await auth0.getAccessToken();\n  return fetch(`${process.env.API_URL}/${path.join(\"/\")}`, {\n    method: \"POST\",\n    headers: { Authorization: `Bearer ${token}`, \"Content-Type\": \"application/json\" },\n    body: await req.text(),\n  });\n}"
+      },
+      "options": [
+        "A form on a compromised sibling subdomain POSTs to the proxy and the browser sends the session cookie",
+        "Injected script reads the access token out of localStorage and sends it to the attacker",
+        "Injected script calls /api/proxy/... as the user for as long as the tab is open",
+        "A crafted path like ../admin/purge reaches API routes the BFF was never meant to expose",
+        "Injected script copies the refresh token from document.cookie and replays it elsewhere",
+        "Someone calls the API directly, skipping the BFF, and the API trusts its network instead of the token"
+      ],
+      "answers": [
+        0,
+        2,
+        3,
+        5
+      ],
+      "explanation": "The BFF moves the tokens out of the browser, so script can't steal them (options 2 and 5 are gone). Script can still ride the session: it calls the proxy, and the cookie goes along automatically. SameSite=Lax blocks cross-site POSTs, but a sibling subdomain counts as the same site, so it isn't stopped. You still need a CSRF token or a check on the Origin header. The catch-all route forwards any path, and URL resolution collapses '..'. That makes the BFF an open door into the API, so allow-list the paths it forwards. And the API must validate every JWT itself, whoever is calling."
+    },
+    {
+      "type": "order",
+      "prompt": "You're threat-modelling a new 'invite a teammate' flow before it's built. Put these in the order they should be done.",
+      "items": [
+        "Agree the scope and the assets worth stealing: tenant data, invite tokens, roles",
+        "Draw the data flow and mark every trust boundary it crosses",
+        "Walk each element on a boundary through Spoofing, Tampering, Repudiation, Info disclosure, DoS, Elevation",
+        "Rate each threat by likelihood and impact",
+        "Decide per threat: mitigate, accept or transfer, and name an owner",
+        "Turn the mitigations into tests and tickets, and revisit when the design changes"
+      ],
+      "explanation": "You can't find threats until you know what you're protecting and where data changes hands. That's why assets and the diagram come first. A trust boundary is any place where data moves between parties you trust differently, like browser to BFF or BFF to API. Most threats sit on those lines. STRIDE is just a checklist for each crossing. Rating comes after listing, so you don't drop ideas early. Decisions need owners, or nothing happens. A threat model nobody revisits goes stale as soon as the design changes."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each finding from the login threat model to the mitigation that actually closes it.",
+      "pairs": [
+        {
+          "left": "A refresh token stolen from one device is replayed from another",
+          "right": "Refresh token rotation with reuse detection"
+        },
+        {
+          "left": "The login page redirects to whatever URL is in ?returnTo=",
+          "right": "Allow-list of redirect targets, checked on the server"
+        },
+        {
+          "left": "An admin denies ever approving a bulk refund",
+          "right": "Append-only audit log keyed by the token's sub claim"
+        },
+        {
+          "left": "The auth code is intercepted on its way back to the redirect URI",
+          "right": "PKCE: a code verifier tied to the original login request"
+        }
+      ],
+      "explanation": "Rotation means every refresh hands out a new refresh token. If an old one turns up again, Auth0 treats it as theft and kills the whole family of tokens. An open returnTo lets a phishing link start on your real login page and end on an attacker's site. Denial ('I never did that') is beaten by evidence the user can't edit, tied to an identity they can't forge. PKCE binds the code to a secret only the original client holds, so a stolen code is useless on its own."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "The threat model produced four findings. You have capacity for one fix this sprint. Which goes first?",
+      "options": [
+        "Access tokens last 24 hours; cut them to 10 minutes and lean on refresh",
+        "Add rate limiting to the login endpoint against password spraying",
+        "Enforce the tenant from the token on every query; one endpoint already leaks across tenants",
+        "Pin the JWT algorithm to RS256 explicitly in the API's validation config"
+      ],
+      "answer": 2,
+      "explanation": "Rank by how likely it is and how bad it would be. The cross-tenant leak is already exploitable. Any customer can do it with a URL edit, and it exposes the crown: other tenants' data. That makes it both very likely and very damaging. Auth0 already provides brute-force and breached-password protection on hosted login. The algorithm is effectively pinned already, because only the JWKS keys are trusted. Those two are hardening, not fixes.",
+      "tempting": "Long-lived tokens feel scary, but they only hurt once a token has been stolen, and with a BFF the browser never holds it. Shortening them shrinks the damage window of a breach that hasn't happened. The tenant bug is a breach that's waiting to happen."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "STRIDE threat-model the login → BFF proxy → API path. Base it on your own app's code, or on the reference setup in the starter if you don't have code to hand. (1) Complete the sequence diagram end to end: hosted login, the code exchange, the session cookie, the proxy call and the API's token check. Mark the trust boundaries. (2) List 8 threats. Each one names its STRIDE category, the exact step it attacks, likelihood (L/M/H), impact (L/M/H) and a concrete mitigation. (3) Name one genuine improvement to the current setup: what changes, why it beats what's there, and what it costs. Finish with your top 3 fixes in priority order.",
+    "starter": "%% Reference setup: Next.js BFF using Auth0 SDK (session in HttpOnly cookie),\n%% catch-all /api/proxy/[...path] route, .NET 10 API on ECS validating JWTs,\n%% EF Core -> Postgres (RDS) with TenantId on every table.\nsequenceDiagram\n    autonumber\n    actor U as Browser\n    participant B as Next.js BFF\n    participant A as Auth0\n    participant API as .NET API\n    participant DB as Postgres\n    %% Trust boundary 1: Browser | BFF\n    U->>B: GET /auth/login\n    B-->>U: 302 to Auth0 /authorize (state, PKCE challenge)\n    U->>A: Credentials + MFA\n    %% TODO: code back to BFF, token exchange, session cookie\n    %% TODO: proxy call, Bearer token, API validation, tenant-scoped query\n\n%% Threats (8)\n%% | # | STRIDE | Step | Threat | L | I | Mitigation |\n%% | 1 |        |      |        |   |   |            |\n\n%% Improvement:\n%% Top 3 priorities:",
+    "rubric": [
+      "Diagram covers browser, BFF, Auth0, API and DB, with trust boundaries clearly marked (8)",
+      "Flow is correct: auth code + PKCE, server-side exchange, cookie-only browser, Bearer to API, API validates iss/aud/exp (6)",
+      "8 threats spread across all six STRIDE categories, each tied to a specific step in the diagram (8)",
+      "Likelihood and impact ratings are justified and discriminating, not everything rated High (5)",
+      "Mitigations are concrete and checkable (config, code or test), not 'be careful' (6)",
+      "One genuine improvement with reasoning and an honest cost or trade-off (5)",
+      "Top 3 priorities ordered by likelihood × impact, with tenant isolation weighed correctly (2)"
+    ],
+    "max": 40
+  }
+}

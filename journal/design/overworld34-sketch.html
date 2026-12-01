@@ -1,0 +1,429 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Overworld 3/4 sketch</title>
+<style>
+  body { margin: 0; background: #0a0a12; }
+  .o34-page { padding: 22px; font-family: "Segoe UI", system-ui, sans-serif; color: #e9ebf3; }
+  .o34-head { display: flex; align-items: baseline; gap: 14px; margin-bottom: 10px; }
+  .o34-head b { font: 800 13px "Segoe UI"; letter-spacing: 3px; text-transform: uppercase; color: #9fb6d9; }
+  .o34-head span { font-size: 13px; color: #9aa3bd; }
+  .o34-bar { display: flex; gap: 8px; margin: 12px 0 0; align-items: center; flex-wrap: wrap; font-size: 12px; color: #9aa3bd; }
+  .o34-bar button { background: #1d2236; color: #e9ebf3; border: 1px solid #3a4260; padding: 5px 10px; border-radius: 4px; font: 600 12px "Segoe UI"; cursor: pointer; }
+  .o34-bar button:hover { background: #2a3150; }
+  #log { margin-left: 8px; color: #ffcf9e; }
+  #host { width: min(1152px, 100%); }
+</style>
+<div class="o34-page">
+  <div class="o34-head"><b>Overworld · 3/4 view</b><span>384x184 logical pixels, scaled x3. Three islands: the 18 worlds plus the Custom Dojo.</span></div>
+  <div id="host"></div>
+  <div class="o34-bar">
+    <button data-go="0">run to World 1</button><button data-go="5">World 6</button><button data-go="11">World 12</button>
+    <button data-go="12">World 13 (over the sea bridge)</button><button data-go="17">World 18</button><button data-go="18">Custom Dojo</button>
+    <button id="reset">re-render</button><span id="log"></span>
+  </div>
+</div>
+<script>
+/*
+ * OVERWORLD 3/4  —  exports (top level):
+ *   renderOverworld34(host, { worlds, onPick, heroWorld = 0, heroFrames, onCustom })
+ *       worlds[i] = { week, name, done, current }  (18 entries)
+ *       onPick(i)  fired when the hero arrives at world i (or immediately if already there)
+ *       onCustom() fired when the hero arrives at the Custom Dojo
+ *       heroFrames = { idle: [dataURL], run: [dataURL] }  (placeholder ninja silhouette if missing)
+ *       Adds class "ow34-frame" to host, injects its own CSS (.ow34-*), builds:
+ *         <canvas> (384 x OW34_SIZE[1] logical), .ow34-plaque (pointer-events:none, % positioned),
+ *         .ow34-hot invisible hotspots (19), .ow34-ninja <img>. One runner at a time; a new click cancels the run and
+ *         re-routes from where the hero is; any trip takes at most ~0.8s.
+ *       Returns { go(i), stop() }  (i = 0..17 worlds, 18 = Custom Dojo)
+ *   WORLD_XY_34   array of 19 [x, y] in logical canvas pixels (castle / temple footing, already projected for terrain
+ *                 height). Index 18 = Custom Dojo. Convert to % with x / OW34_SIZE[0], y / OW34_SIZE[1].
+ *   OW34_SIZE     [384, 184]
+ */
+const MODEL34 = buildModel34();
+const WORLD_XY_34 = MODEL34.xy;
+const OW34_SIZE = [MODEL34.W, MODEL34.GH];
+
+function ensureStyle34() {
+  if (document.getElementById('ow34-style')) return;
+  const s = document.createElement('style'); s.id = 'ow34-style';
+  s.textContent = `
+  .ow34-frame { position: relative; width: 100%; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px rgba(255,255,255,.12), 0 14px 34px rgba(0,0,0,.5); }
+  .ow34-frame canvas { width: 100%; display: block; image-rendering: pixelated; }
+  .ow34-plaque { position: absolute; transform: translateX(-50%); padding: 1px 5px 2px; background: #2a1a10; color: #f3e4c8; font: 700 9.5px/1.25 "Segoe UI", system-ui; letter-spacing: -.1px; white-space: nowrap; pointer-events: none;
+    box-shadow: inset 0 0 0 1px #a9865a, inset 0 0 0 2px #2a1a10, 2px 2px 0 rgba(0,0,0,.55); border-radius: 2px; }
+  .ow34-plaque.done { color: #ffe9a8; }
+  .ow34-plaque.cur { background: #ff9a5a; color: #2a0f08; box-shadow: inset 0 0 0 1px #ffe1c4, 2px 2px 0 rgba(0,0,0,.55); z-index: 2; }
+  .ow34-plaque.dojo { background: #14303a; color: #d9f4ef; box-shadow: inset 0 0 0 1px #4fb8b0, inset 0 0 0 2px #14303a, 2px 2px 0 rgba(0,0,0,.55); }
+  .ow34-hot { position: absolute; width: 4.5%; height: 9%; transform: translate(-50%, -85%); cursor: pointer; }
+  .ow34-ninja { position: absolute; width: 3.6%; pointer-events: none; z-index: 3; image-rendering: pixelated; }`;
+  document.head.appendChild(s);
+}
+
+function buildModel34() {
+  const W = 384, H = 168, OFF = 16, GH = H + OFF, N = W * GH, SEED = 1337;
+  const hex = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  const rnd = (ix, iy, s = SEED) => { let h = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(s, 982451653); h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; return (h >>> 0) / 4294967296; };
+  const sm = t => t * t * (3 - 2 * t);
+  const vn = (x, y, s) => { const ix = Math.floor(x), iy = Math.floor(y), fx = sm(x - ix), fy = sm(y - iy); const a = rnd(ix, iy, s), b = rnd(ix + 1, iy, s), c = rnd(ix, iy + 1, s), d = rnd(ix + 1, iy + 1, s); return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy; };
+  const fbm = (x, y, s = SEED) => vn(x / 30, y / 30, s) * .55 + vn(x / 13, y / 13, s + 1) * .3 + vn(x / 5, y / 5, s + 2) * .15;
+  const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+  const I = (x, y) => (y + OFF) * W + x;           // plane coords (y may be negative: headroom) -> grid index
+  const inB = (x, y) => x >= 0 && x < W && y >= -OFF && y < H;
+
+  const WP = [[30,128],[67,138],[101,117],[77,96],[40,62],[101,38],[144,50],[175,80],[148,107],[195,128],[232,101],[215,56],
+              [295,128],[332,138],[356,107],[322,84],[295,56],[339,32]];
+  const CUSTOM = [262, 148];
+  const NAMES = ['Query Swamp','Schema Woods','Index Caves','Pattern Peaks',"Architect's Keep",'Auth Fortress','Cloud Highlands','Event Harbour','Distributed Dunes','Pipeline Works','Runtime Ruins','Design Summit','Terraform Forge','Prompt Lab','Flow River','Agent Arena','Review Tower','Staff Spire','Custom Dojo'];
+  const ALLP = [...WP, CUSTOM];
+  const BUMPS = [[226, 138, 9]];                     // landing for the dojo bridge
+  const MTN = [[58,80,14,17],[71,72,15,23],[94,79,12,15],[200,40,14,19],[222,33,16,27],[242,46,13,17],[250,76,9,11],[352,52,12,16],[310,31,10,14]];
+
+  const ell = (x, y, cx, cy, rx, ry) => 1 - (((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2);
+  const inCircle = (x, y, cx, cy, r) => Math.hypot(x - cx, y - cy) < r * (0.78 + vn(x / 9, y / 9, 61) * 0.44);
+
+  // ---------- land masks ----------
+  const land = new Uint8Array(N), cust = new Uint8Array(N);
+  for (let gy = 0; gy < GH; gy++) for (let x = 0; x < W; x++) {
+    const y = gy - OFF; let m = Math.max(ell(x, y, 132, 88, 126, 70), ell(x, y, 324, 85, 52, 66));
+    for (const [wx, wy] of WP) { const d = Math.hypot(x - wx, y - wy); if (d < 13) m += (13 - d) / 13 * .7; }
+    for (const [bx, by, br] of BUMPS) { const d = Math.hypot(x - bx, y - by); if (d < br) m += (br - d) / br * .9; }
+    const main = m + (fbm(x, y) - .5) * .6 > 0;
+    const c = x > 236 && ell(x, y, 258, 148, 21, 10) + (fbm(x * 1.4 + 90, y * 1.4, 5) - .5) * .45 > 0;
+    land[gy * W + x] = main || c ? 1 : 0; cust[gy * W + x] = c && !main ? 1 : 0;
+  }
+  function distTo(target, mask, cap = 8) {
+    const D = new Uint8Array(N).fill(255), q = new Int32Array(N); let qt = 0;
+    for (let i = 0; i < N; i++) if (mask[i] === target) { D[i] = 0; q[qt++] = i; }
+    for (let h = 0; h < qt; h++) { const i = q[h], x = i % W, y = (i / W) | 0; if (D[i] >= cap) continue;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= W || ny >= GH) continue; const j = ny * W + nx; if (D[j] > D[i] + 1) { D[j] = D[i] + 1; q[qt++] = j; } } }
+    return D;
+  }
+  const toLand = distTo(1, land), toWater = distTo(0, land);
+
+  // ---------- roads (chain through the 18 worlds + a spur over the rope bridge to the dojo) ----------
+  const quad = (a, b, ctrl, dens = 2) => { const c = ctrl || [(a[0] + b[0]) / 2 + (a[1] - b[1]) * .18, (a[1] + b[1]) / 2 + (b[0] - a[0]) * .18]; const n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) * dens); const out = []; for (let k = 0; k <= n; k++) { const t = k / n; out.push([(1 - t) ** 2 * a[0] + 2 * (1 - t) * t * c[0] + t * t * b[0], (1 - t) ** 2 * a[1] + 2 * (1 - t) * t * c[1] + t * t * b[1]]); } return out; };
+  const chain = [], widx = [0]; chain.push(WP[0]);
+  for (let i = 1; i < 18; i++) { chain.push(...quad(WP[i - 1], WP[i], i === 12 ? [272, 66] : null).slice(1)); widx.push(chain.length - 1); }
+  const spur = quad(WP[9], CUSTOM, [224, 143]);
+  const hub = widx[9]; spur[0] = chain[hub];
+  const road = new Uint8Array(N);
+  for (const pts of [chain, spur]) for (const [x, y] of pts) for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) { const X = Math.round(x) + dx, Y = Math.round(y) + dy; if (inB(X, Y)) road[I(X, Y)] = 1; }
+  const dRoad = distTo(0, road.map(v => v ? 0 : 1), 8);   // distance to road
+  const deck = new Uint8Array(N); for (let i = 0; i < N; i++) deck[i] = road[i] && !land[i] ? 1 : 0;
+
+  // ---------- height field ----------
+  const hr = new Float32Array(N), hm = new Float32Array(N);
+  const mtnH = (x, y) => { let m = 0; for (const [cx, cy, R, P] of MTN) { const d = Math.hypot(x - cx, (y - cy) * 1.15); if (d < R) m = Math.max(m, P * Math.pow(1 - d / R, 1.1) * (.8 + .5 * vn(x / 4 + cx, y / 4, 33))); } return m; };
+  for (let gy = 0; gy < GH; gy++) for (let x = 0; x < W; x++) {
+    const i = gy * W + x, y = gy - OFF;
+    if (deck[i]) { hr[i] = hm[i] = 6; continue; }
+    if (!land[i]) continue;
+    const tw = toWater[i];
+    let base;
+    if (cust[i]) base = 8;
+    else {
+      const cliff = vn(x / 16 + 7, y / 16, 41) > .5;
+      base = tw <= 2 ? (cliff ? 8 : 2) : tw <= 4 ? (cliff ? 8 : 4) : 8;
+    }
+    let dW = 99; for (const [wx, wy] of ALLP) dW = Math.min(dW, Math.hypot(x - wx, y - wy));
+    const cl = sm(clamp((dW - 9) / 10)) * sm(clamp(dRoad[i] / 5)), inner = tw > 4 && !cust[i];
+    const f = fbm(x * .9 + 200, y * .9, 17);
+    const hill = f > .6 ? 2 * clamp((f - .6) / .07) : 0;
+    hr[i] = base + (inner ? (mtnH(x, y) + hill) * cl : 0);
+    hm[i] = Math.round(hr[i] / 2) * 2;
+  }
+  const HR = (x, gy) => hr[clamp(gy, 0, GH - 1) * W + clamp(x, 0, W - 1)];
+  const hAt = (x, y) => hm[clamp(Math.round(y) + OFF, 0, GH - 1) * W + clamp(Math.round(x), 0, W - 1)];
+
+  // ---------- terrain colour ----------
+  const col = new Uint8ClampedArray(N * 3), kind = new Uint8Array(N);
+  const setC = (i, c) => { const k = i * 3; col[k] = c[0]; col[k + 1] = c[1]; col[k + 2] = c[2]; };
+  const H_ = s => hex(s);
+  const K = { deep: H_('#1b3550'), mid: H_('#21425f'), shallow: H_('#2c5878'), foam: H_('#a9cfe3'), wave: H_('#2a5474') };
+  for (let gy = 0; gy < GH; gy++) for (let x = 0; x < W; x++) {
+    const i = gy * W + x, y = gy - OFF, chk = (x + y) & 1;
+    if (!land[i]) {
+      const d = toLand[i];
+      let c = d === 1 ? (chk ? K.foam : K.shallow) : d <= 3 ? (d === 2 && chk && rnd(x, y, 9) > .6 ? K.foam : K.shallow) : d <= 5 ? K.mid : ((y % 7 === 0 || (y + 7) % 7 === 0) && (((x + ((y / 7) | 0) * 5) % 14 + 14) % 14) < 3 ? K.wave : K.deep);
+      if (deck[i]) c = mix(c, [10, 20, 32], .45);
+      setC(i, c); continue;
+    }
+    const tw = toWater[i], h = hm[i], e = hr[i] - 8;
+    if (cust[i]) { // dojo island: moss rim, raked gravel garden
+      kind[i] = 2;
+      const q = ell(x, y, 258, 148, 21, 10);
+      if (q < .38 || tw <= 1) setC(i, rnd(x, y, 5) > .8 ? H_('#5d8a4e') : chk ? H_('#4f7a46') : H_('#45703d'));
+      else { const rake = (y + Math.round(Math.sin(x / 5) * 1.2)) % 2 === 0; setC(i, rake ? H_('#bdb299') : (rnd(x, y, 6) > .93 ? H_('#9d937c') : H_('#d4cbb4'))); }
+      if (road[i]) setC(i, (x + y) % 3 === 0 ? H_('#8a8fa6') : H_('#b6b9c8'));
+      continue;
+    }
+    if (road[i]) { setC(i, rnd(x, y, 3) > .8 ? H_('#b49e62') : H_('#dccb94')); continue; }
+    if (dRoad[i] === 1) { setC(i, H_('#8a6a3e')); continue; }
+    const lit = HR(x - 1, gy - 1) < HR(x + 1, gy + 1);
+    if (e > 2.6) { // mountains
+      const n = rnd(x, y, 12), sn = 13 + (vn(x / 5, y / 5, 8) - .5) * 5;
+      if (e > sn) setC(i, lit ? H_('#eef2f8') : H_('#c9d2e2'));
+      else if (e > 8) setC(i, lit ? (n > .75 ? H_('#eef2f8') : H_('#a7adc0')) : (n > .8 ? H_('#c9d2e2') : H_('#6d7287')));
+      else if (e > 3.5) setC(i, lit ? (n > .7 ? H_('#a3a9bf') : H_('#8a8fa6')) : (n > .75 ? H_('#6d7287') : H_('#5d6178')));
+      else setC(i, chk ? H_('#5d6178') : H_('#4f7a46'));
+      kind[i] = 2; continue;
+    }
+    if (h <= 2 && tw <= 3) { kind[i] = 1; setC(i, rnd(x, y, 4) > .85 ? H_('#b49e62') : H_('#d8c48a')); continue; }
+    if (h <= 4 && h > 2 && tw <= 5) { setC(i, chk ? H_('#d8c48a') : H_('#5d8a4e')); continue; }
+    if (tw === 1 && h >= 6) { setC(i, chk ? H_('#3a5f36') : H_('#45703d')); continue; }
+    if (inCircle(x, y, 30, 126, 19)) { const s = fbm(x + 300, y + 300); setC(i, s > .6 ? (s > .66 ? H_('#2e4a40') : (chk ? H_('#2e4a40') : H_('#22382f'))) : (chk ? H_('#3a5f36') : H_('#45703d'))); continue; }
+    if (inCircle(x, y, 170, 116, 24)) { const rip = (y + Math.floor(x / 4) + Math.floor(fbm(x, y) * 6)) % 5 === 0; setC(i, rip ? H_('#b49e62') : (inCircle(x, y, 170, 116, 21) || chk ? H_('#d8c48a') : H_('#4f7a46'))); kind[i] = 1; continue; }
+    const g = fbm(x + 500, y + 500), band = g < .42 ? '#45703d' : g < .58 ? '#4f7a46' : '#5d8a4e', near = Math.abs(g - .42) < .02 || Math.abs(g - .58) < .02;
+    setC(i, near && chk ? H_(g < .5 ? '#4f7a46' : '#45703d') : H_(band));
+  }
+
+  // ---------- projection ----------
+  const out = new ImageData(W, GH), o = out.data, wmask = new Uint8Array(N);
+  for (let i = 0; i < N; i++) { o[i * 4] = 27; o[i * 4 + 1] = 53; o[i * 4 + 2] = 80; o[i * 4 + 3] = 255; }
+  const EARTH = ['#9a8260', '#7a6648', '#5c4a34'], SLATE = ['#9a9fb2', '#7b8196', '#565b70'], SAND = ['#e0cf9a', '#c4ae74', '#a08a52'];
+  function wallColor(x, gy, d, h, i) {
+    const elev = h - d, sdx = HR(x + 1, gy) - HR(x - 1, gy), side = sdx > .6 ? 0 : sdx < -.6 ? 2 : 1, n = rnd(x, gy + d * 3, 15), k = kind[i];
+    if (k === 1 && h <= 4) { const c = hex(SAND[side]); return d % 3 === 0 ? hex(SAND[2]) : n > .9 ? hex(SAND[0]) : c; }
+    if (elev >= 15 || (elev >= 11 && n > .55 && k === 2)) return hex(['#eef2f8', '#cfd7e6', '#97a2bb'][side]);
+    if (elev >= 7.5 && k === 2) { let c = hex(['#9a9fb2', '#7b8196', '#4e5268'][side]); if ((d + Math.round(vn(x / 6, 0, 7) * 3)) % 4 === 0) c = mix(c, [20, 22, 36], .3); if (n > .93) c = mix(c, [255, 255, 255], .2); return c; }
+    if (d <= 1 && !cust[i] && k !== 2) return hex(side === 2 ? '#2f4f2c' : '#3a5f36');
+    const pal = (cust[i] || k === 2) ? SLATE : EARTH; let c = hex(pal[side]);
+    if ((d + Math.round(vn(x / 5, 0, 3) * 2)) % 3 === 0) c = mix(c, [18, 14, 20], .22);
+    if (n > .94) c = mix(c, [255, 240, 210], .18);
+    if (elev <= 1.5) c = mix(c, [27, 53, 80], .3);
+    return c;
+  }
+  for (let gy = 0; gy < GH; gy++) for (let x = 0; x < W; x++) {
+    const i = gy * W + x, h = hm[i], sy = gy - h, hn = gy + 1 < GH ? hm[i + W] : 0, bottom = gy + 1 - hn;
+    let r = col[i * 3], g = col[i * 3 + 1], b = col[i * 3 + 2];
+    const isW = !land[i] && !deck[i], lit = gy > 0 && hm[i - W] < h;
+    const put = (yy, c, w) => { if (yy < 0 || yy >= GH) return; const j = yy * W + x; o[j * 4] = c[0]; o[j * 4 + 1] = c[1]; o[j * 4 + 2] = c[2]; wmask[j] = w ? 1 : 0; };
+    if (deck[i]) { const pl = (x + gy) % 3 === 0 ? [94, 68, 40] : [138, 106, 62]; put(sy, pl, 0); for (let yy = sy + 1; yy < bottom; yy++) { const dd = yy - sy; put(yy, x % 3 === 0 && dd < 4 ? [74, 52, 32] : [12, 24, 38], 0); } continue; }
+    if (isW) { put(sy, [r, g, b], 1); continue; }
+    put(sy, lit ? [r * 1.16, g * 1.16, b * 1.16] : [r, g, b], 0);
+    for (let yy = sy + 1; yy < bottom; yy++) { const c = wallColor(x, gy, yy - sy, h, i); put(yy, c, 0); }
+  }
+  // rope rails along the deck
+  for (let gy = 1; gy < GH - 1; gy++) for (let x = 0; x < W; x++) { const i = gy * W + x; if (!deck[i]) continue;
+    const sy = gy - 6; if (!deck[i - W]) { const j = (sy - 2) * W + x; if (sy - 2 >= 0) { const c = (x % 6 === 0) ? [74, 52, 32] : [214, 196, 150]; o[j * 4] = c[0]; o[j * 4 + 1] = c[1]; o[j * 4 + 2] = c[2]; wmask[j] = 0; if (x % 6 === 0) for (let k = 1; k < 3; k++) { const jj = (sy - 2 + k) * W + x; o[jj * 4] = 74; o[jj * 4 + 1] = 52; o[jj * 4 + 2] = 32; wmask[jj] = 0; } } } }
+  const staticBase = new Uint8ClampedArray(o);
+  const sparkles = []; for (let i = 0; i < N; i++) if (wmask[i]) { const r = o[i * 4 + 2]; if (r < 100 || true) sparkles.push(i); }
+
+  // ---------- pixel helpers + sprites ----------
+  function makeC(data) {
+    const px = (x, y, c) => { x |= 0; y |= 0; if (x < 0 || y < 0 || x >= W || y >= GH) return; if (typeof c === 'string') c = hex(c); const i = (y * W + x) * 4; data[i] = c[0]; data[i + 1] = c[1]; data[i + 2] = c[2]; };
+    const blend = (x, y, c, t) => { x |= 0; y |= 0; if (x < 0 || y < 0 || x >= W || y >= GH) return; if (typeof c === 'string') c = hex(c); const i = (y * W + x) * 4; data[i] += (c[0] - data[i]) * t; data[i + 1] += (c[1] - data[i + 1]) * t; data[i + 2] += (c[2] - data[i + 2]) * t; };
+    const draw = (rows, pal, ox, oy) => rows.forEach((r, y) => [...r].forEach((ch, x) => { if (pal[ch]) px(ox + x, oy + y, pal[ch]); }));
+    return { px, blend, draw };
+  }
+  const shadow = (c, x, by, rx) => { for (let dx = -rx; dx <= rx; dx++) { c.blend(x + dx, by, '#0a1208', Math.abs(dx) > rx - 1 ? .16 : .34); if (Math.abs(dx) < rx - 1) c.blend(x + dx + 1, by + 1, '#0a1208', .18); } };
+  const TREE = ['..ggg..', '.gLgLg.', 'gLgggLg', 'ggLgggg', 'dgggggd', '.ddgdd.', '...t...', '...t...'], TREEP = { g: '#2f5a35', L: '#4f8a52', d: '#22432a', t: '#5a3d22' };
+  const PINE = ['...g...', '..ggg..', '..gLg..', '.ggggg.', '.gLgLg.', 'ggggggg', '...t...'], PINEP = { g: '#2a4a35', L: '#e6ebf3', t: '#4a3420' };
+  const DEAD = ['.o..o.', '..oo..', 'o.oo.o', '.oooo.', '..oo..', '..oo..', '..oo..', '.oooo.'];
+  const CACT = ['..c..', 'c.cd.', 'c.cd.', 'ccccd', '..cd.', '..cd.', '..cd.'], CACTP = { c: '#6f9a4a', d: '#45703d' };
+  const CASTLE = ['.....p.....', '.....pFF...', '.....pF....', '.....p.....', '....oRo....', '...oRrRo...', '..o.o.o.o..', '..sssssss..', '..sSssSSs..', '..sssssss..', '..ssDDDss..', '..ssDDDss..', '..ooooooo..'];
+  const FLAGS = ['p..', 'pFF', 'pF.', 'p..'];
+  const BOAT = ['....w....', '....ww...', '....www..', '....wwww.', '....p....', 'bbbbbbbbb', '.bbbbbbb.'];
+
+  const things = [];   // static upright objects: { x, by, draw(c) }
+  const th = (px_, py_, fn) => { const sy = py_ + OFF - hAt(px_, py_); things.push({ x: px_, by: sy, draw: c => fn(c, px_, sy) }); };
+  // forest, cacti, dead trees, reeds
+  for (let y = 6; y < H - 6; y += 6) for (let x = 4; x < W - 8; x += 6) {
+    const jx = x + Math.floor(rnd(x, y, 21) * 4) - 2, jy = y + Math.floor(rnd(x, y, 22) * 3) - 1, bx = jx + 3, by = jy + 7;
+    if (!inB(bx, by)) continue; const i = I(bx, by);
+    if (!land[i] || cust[i] || toWater[i] < 4 || deck[i]) continue;
+    let dW = 99; for (const [wx, wy] of WP) dW = Math.min(dW, Math.hypot(bx - wx, by - wy)); if (dW < 11) continue;
+    let blk = false; for (let dy = -3; dy <= 3 && !blk; dy++) for (let dx = -4; dx <= 4; dx++) if (inB(bx + dx, by + dy) && road[I(bx + dx, by + dy)]) { blk = true; break; } if (blk) continue;
+    const e = hr[i] - 8, sw = inCircle(bx, by, 30, 126, 22), de = inCircle(bx, by, 170, 116, 27);
+    if (sw) { if (rnd(x, y, 31) > .45 || fbm(bx, by) > .55) continue; th(bx, by, (c, px_, sy) => { shadow(c, px_, sy, 2); c.draw(DEAD, { o: '#4b4236' }, px_ - 3, sy - 7); }); continue; }
+    if (de) { if (rnd(x, y, 32) > .3) continue; th(bx, by, (c, px_, sy) => { shadow(c, px_, sy, 2); c.draw(CACT, CACTP, px_ - 2, sy - 6); }); continue; }
+    if (e > 9) continue;
+    if (e > 2.5) { if (rnd(x, y, 33) > .55) continue; th(bx, by, (c, px_, sy) => { shadow(c, px_, sy, 3); c.draw(PINE, { ...PINEP, L: e > 5 ? '#e6ebf3' : '#4f8a52' }, px_ - 3, sy - 6); }); continue; }
+    if (vn(jx / 11 + 40, jy / 11 + 40, 77) < .58) continue;
+    th(bx, by, (c, px_, sy) => { shadow(c, px_, sy, 3); c.draw(TREE, TREEP, px_ - 3, sy - 7); });
+  }
+  for (let k = 0; k < 70; k++) { const x = 8 + Math.floor(rnd(k, 1, 7) * 40), y = 108 + Math.floor(rnd(k, 2, 7) * 34); if (!inB(x, y) || !land[I(x, y)] || road[I(x, y)] || !inCircle(x, y, 30, 126, 19)) continue; th(x, y, (c, px_, sy) => { c.px(px_, sy, '#7a9a5a'); c.px(px_, sy - 1, '#7a9a5a'); c.px(px_, sy - 2, '#93b06a'); if (k % 3 === 0) c.px(px_ + 1, sy - 2, '#93b06a'); }); }
+  for (let k = 0; k < 26; k++) { const x = Math.floor(rnd(k, 5, 9) * W), y = 14 + Math.floor(rnd(k, 6, 9) * 150); if (!inB(x, y) || !land[I(x, y)] || road[I(x, y)] || cust[I(x, y)] || hr[I(x, y)] > 7 || toWater[I(x, y)] < 3) continue; th(x, y, (c, px_, sy) => { c.px(px_, sy, '#c25858'); c.px(px_, sy + 1, '#e6dccb'); }); }
+
+  // ----- the dojo -----
+  const drawDojo = (c, x, b) => {
+    shadow(c, x, b + 1, 13);
+    for (let k = 0; k < 3; k++) { const hw = 12 - k; for (let dx = -hw; dx <= hw; dx++) c.px(x + dx, b - k, k === 2 ? (dx < 0 ? '#b9bdd0' : '#9096ad') : k === 1 ? (dx < 0 ? '#8a8fa6' : '#6f7488') : '#4b4f62'); }
+    for (let dx = -3; dx <= 3; dx++) { c.px(x + dx, b + 1, '#8a8fa6'); c.px(x + dx, b, '#c9cee0'); c.px(x + dx, b - 1, dx < 0 ? '#dfe3ee' : '#c9cee0'); }
+    const wallTop = b - 3, wallH = 6;
+    for (let yy = 0; yy < wallH; yy++) for (let xx = -8; xx <= 8; xx++) {
+      const Y = wallTop - yy, ax = Math.abs(xx); let col_;
+      if (ax <= 2) col_ = yy >= 5 ? '#3a2516' : yy === 0 ? '#ffd86b' : yy === 1 ? '#ffb347' : '#6a3a1a';
+      else if (ax === 3 || ax === 8) col_ = xx < 0 ? '#c2463f' : '#8e2f2a';
+      else col_ = (yy % 3 === 1 ? (xx < 0 ? '#c9ae78' : '#a58d5c') : (xx < 0 ? '#efe7d4' : '#cdbfa4'));
+      if (ax >= 4 && ax <= 7 && ax % 2 === 0 && yy > 0 && yy < 5) col_ = xx < 0 ? '#d8c9a6' : '#b4a583';
+      c.px(x + xx, Y, col_);
+    }
+    const roof = (cx, ry, hw, rows, tips) => {
+      for (let r = 0; r < rows; r++) { const span = hw + rows - 1 - r; for (let xx = -span; xx <= span; xx++) { const tip = tips && Math.abs(xx) >= span - 1 && r < 2 ? -1 : 0, t = (xx + span) / (2 * span); c.px(cx + xx, ry - r + tip, r === 0 ? '#2a1a14' : r % 2 ? (t < .45 ? '#4a5a7a' : '#34405a') : (t < .45 ? '#5d6f94' : '#3e4a66')); } }
+      for (let xx = -hw + 1; xx <= hw - 1; xx++) c.px(cx + xx, ry - rows, '#c79f4a');
+    };
+    const ry = wallTop - wallH; roof(x, ry, 8, 5, true);
+    for (let yy = 0; yy < 3; yy++) for (let xx = -4; xx <= 4; xx++) { const Y = ry - 6 - yy, ax = Math.abs(xx); c.px(x + xx, Y, ax === 4 ? (xx < 0 ? '#c2463f' : '#8e2f2a') : (ax <= 1 && yy === 1) ? '#c2463f' : (xx < 0 ? '#efe7d4' : '#cdbfa4')); }
+    roof(x, ry - 9, 4, 4, true);
+    for (let k = 0; k < 6; k++) c.px(x, ry - 14 - k, k % 3 === 1 ? '#ffe08a' : '#c79f4a'); c.px(x, ry - 20, '#fff3c4');
+    for (const s of [-1, 1]) { c.px(x + s * 12, ry - 1, '#c79f4a'); c.px(x + s * 12, ry + 1, '#2a1a10'); c.px(x + s * 12, ry + 2, '#ffb347'); }
+  };
+  const drawTorii = (c, x, b) => {
+    shadow(c, x, b + 1, 7);
+    for (const s of [-1, 1]) for (let k = 0; k < 11; k++) { c.px(x + s * 5 - 1, b - k, '#d9513f'); c.px(x + s * 5, b - k, '#8e2f2a'); }
+    for (const s of [-1, 1]) { c.px(x + s * 5 - 1, b + 0, '#5b5f74'); c.px(x + s * 5, b, '#4b4f62'); }
+    for (let dx = -8; dx <= 8; dx++) { c.px(x + dx, b - 11, '#2a1a24'); c.px(x + dx, b - 10, Math.abs(dx) > 6 ? '#2a1a24' : '#d9513f'); if (Math.abs(dx) >= 7) c.px(x + dx, b - 12, '#2a1a24'); }
+    for (let dx = -6; dx <= 6; dx++) c.px(x + dx, b - 7, dx < 0 ? '#d9513f' : '#8e2f2a');
+    c.px(x, b - 9, '#e8b84a'); c.px(x, b - 8, '#e8b84a');
+  };
+  const toro = (c, x, b) => { shadow(c, x, b + 1, 2); c.draw(['..c..', '.ccc.', '.cfc.', '.ccc.', '..d..', '.ddd.'], { c: '#a3a9bf', d: '#6f7488', f: '#ffb347' }, x - 2, b - 5); };
+  const canopy = (c, cx, cy, rx, ry, ramp, seed) => { for (let y = -ry; y <= ry; y++) for (let x = -rx; x <= rx; x++) { const e = (x / rx) ** 2 + (y / ry) ** 2 + (rnd(cx + x, cy + y, seed) - .5) * .25; if (e > 1) continue; const lightv = -(x / rx * .5 + y / ry * .8) + (rnd(cx + x, cy + y, seed + 1) - .5) * .5; c.px(cx + x, cy + y, lightv > .5 ? ramp[0] : lightv > 0 ? ramp[1] : lightv > -.5 ? ramp[2] : ramp[3]); } };
+  const sakura = (c, x, b) => { shadow(c, x, b + 1, 6); for (let k = 0; k < 6; k++) { c.px(x, b - k, '#4a3420'); if (k > 1) c.px(x + 1, b - k, '#2e2014'); } c.px(x - 1, b, '#4a3420'); c.px(x + 1, b, '#2e2014');
+    canopy(c, x - 4, b - 9, 5, 4, ['#f4cfdb', '#e3a9bd', '#c98098', '#a86078'], 61); canopy(c, x + 4, b - 8, 5, 4, ['#f4cfdb', '#e3a9bd', '#c98098', '#a86078'], 62); canopy(c, x, b - 12, 5, 4, ['#f9dfe7', '#ecb7c8', '#d390a8', '#b06a82'], 63); };
+  const bonsai = (c, x, b) => { shadow(c, x, b + 1, 4); for (let k = 0; k < 5; k++) { c.px(x + (k > 2 ? -1 : 0), b - k, '#4a3420'); } for (const [dx, dy, w] of [[-1, 6, 4], [2, 4, 4], [-2, 2, 3]]) { for (let xx = -w; xx <= w; xx++) { c.px(x + dx + xx, b - dy, xx < 0 ? '#3f6a37' : '#2a4a35'); c.px(x + dx + xx, b - dy - 1, xx < -1 ? '#6f9a4a' : '#45703d'); if (Math.abs(xx) < w - 1) c.px(x + dx + xx, b - dy - 2, '#6f9a4a'); } } };
+  const rock = (c, x, b, w = 3) => { for (let k = 0; k < w; k++) { c.px(x + k, b, '#4b4f62'); c.px(x + k, b - 1, k === 0 ? '#9096ad' : '#6f7488'); } for (let k = 1; k < w - 1; k++) c.px(x + k, b - 2, '#b9bdd0'); };
+  const dojoFlames = [];
+  // place the dojo objects
+  th(CUSTOM[0], CUSTOM[1] - 1, (c, px_, sy) => drawDojo(c, px_, sy));
+  th(247, 147, (c, px_, sy) => drawTorii(c, px_, sy));
+  [[CUSTOM[0] - 11, CUSTOM[1] + 2], [CUSTOM[0] + 11, CUSTOM[1] + 2]].forEach(([x, y]) => th(x, y, (c, px_, sy) => { toro(c, px_, sy); dojoFlames.push([px_, sy - 3]); }));
+  th(272, 146, (c, px_, sy) => sakura(c, px_, sy));
+  th(250, 153, (c, px_, sy) => bonsai(c, px_, sy));
+  th(268, 154, (c, px_, sy) => bonsai(c, px_, sy));
+  th(252, 142, (c, px_, sy) => rock(c, px_, sy, 4)); th(274, 152, (c, px_, sy) => rock(c, px_, sy, 3));
+  // skerries off the dojo island
+  [[240, 156], [281, 156], [237, 133]].forEach(([x, y]) => { if (inB(x, y) && !land[I(x, y)]) things.push({ x, by: y + OFF, draw: c => { rock(c, x, y + OFF, 3); c.blend(x - 1, y + OFF + 1, '#a9cfe3', .5); c.blend(x + 3, y + OFF + 1, '#a9cfe3', .5); } }); });
+
+  // ---------- composition ----------
+  const xy = ALLP.map(([x, y]) => [x, y + OFF - hAt(x, y)]);
+  function composeStatic(states) {
+    const buf = new Uint8ClampedArray(staticBase), c = makeC(buf);
+    const list = things.slice();
+    WP.forEach(([x, y], i) => {
+      const st = states[i], by = y + OFF - hAt(x, y);
+      list.push({ x, by, draw: cc => {
+        const roof = st === 'done' ? ['#e0b24a', '#a87d22'] : st === 'cur' ? ['#d9513f', '#8e2f2a'] : ['#c4584a', '#7e2f2a'];
+        const flag = st === 'done' ? '#ffd86b' : st === 'cur' ? '#ff9a5a' : '#e0a060';
+        shadow(cc, x + 1, by, 6);
+        cc.draw(CASTLE, { p: '#2a1a10', F: flag, R: roof[0], r: roof[1], o: '#5b5f74', s: '#a3a9bf', S: '#1a1d2c', D: '#3a2516' }, x - 5, by - 12);
+        if (st === 'done') cc.draw(FLAGS, { p: '#2a1a10', F: '#ffd86b' }, x + 6, by - 14);
+      } });
+    });
+    list.sort((a, b) => a.by - b.by).forEach(t => t.draw(c));
+    return buf;
+  }
+  function animate(buf, t) {
+    const c = makeC(buf);
+    for (let k = 0; k < sparkles.length; k++) { const i = sparkles[k], x = i % W, y = (i / W) | 0; if ((x * 7 + y * 13 + t * 5) % 97 === 0 && buf[i * 4 + 2] < 130) { const j = i * 4; buf[j] = 70; buf[j + 1] = 120; buf[j + 2] = 160; } }
+    const bob = Math.round(Math.sin(t / 4)); c.draw(BOAT, { w: '#e6ebf3', p: '#2a1a10', b: '#6b4a2a' }, 262, 94 + OFF + bob);
+    for (let dx = 0; dx < 9; dx++) c.blend(262 + dx, 94 + OFF + 7, '#a9cfe3', .5);
+    dojoFlames.forEach(([x, y], k) => { const f = (t + k * 2) % 3; c.px(x, y, f ? '#ffb347' : '#ffd86b'); c.px(x, y - 1, f === 2 ? '#ff7a3a' : '#ffb347'); c.blend(x - 2, y, '#ffb347', .25); c.blend(x + 2, y, '#ffb347', .25); });
+    for (let k = 0; k < 3; k++) { const gx = (t * (.6 + k * .2) + k * 120) % (W + 20) - 10, gy = 5 + k * 4 + Math.sin((t + k * 9) / 5) * 2, fl = (t + k * 3) % 4 < 2; c.px(gx, gy, '#e6ebf3'); c.px(gx - 1, gy + (fl ? -1 : 1), '#e6ebf3'); c.px(gx + 1, gy + (fl ? -1 : 1), '#e6ebf3'); }
+  }
+  return { W, H, GH, OFF, xy, composeStatic, animate, hAt, chain, spur, hub, widx, NAMES, WP, CUSTOM };
+}
+
+// ===================== the renderer =====================
+function renderOverworld34(host, { worlds, onPick, heroWorld = 0, heroFrames, onCustom }) {
+  const M = MODEL34, W = M.W, GH = M.GH;
+  if (host._ow34stop) host._ow34stop();
+  ensureStyle34();
+  host.innerHTML = ''; host.classList.add('ow34-frame');
+  const timers = new Set(); const every = (ms, fn) => { const id = setInterval(fn, ms); timers.add(id); return id; };
+  const stopT = id => { clearInterval(id); timers.delete(id); };
+  let ro = null;
+  const stop = () => { timers.forEach(clearInterval); timers.clear(); if (ro) { ro.disconnect(); ro = null; } };
+  host._ow34stop = stop;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = GH; host.appendChild(cv);
+  const ctx = cv.getContext('2d');
+  const STATE = i => worlds[i].done ? 'done' : worlds[i].current ? 'cur' : 'open';
+  const states = worlds.map((_, i) => STATE(i));
+  const frame = new ImageData(W, GH), baseBuf = M.composeStatic(states);
+  let t = 0; const tick = () => { frame.data.set(baseBuf); M.animate(frame.data, t++); ctx.putImageData(frame, 0, 0); }; tick(); every(160, tick);
+
+  // plaques + hotspots (all % of the frame)
+  const pct = ([x, y]) => [x / W * 100, y / GH * 100];
+  const plaques = [];
+  for (let i = 0; i < 19; i++) {
+    const [lx, ly] = pct(M.xy[i]), dojo = i === 18, nm = dojo ? 'Custom Dojo' : (worlds[i].name || M.NAMES[i]);
+    const p = document.createElement('div'); p.className = 'ow34-plaque ' + (dojo ? 'dojo' : states[i]);
+    p.textContent = nm + (!dojo && states[i] === 'done' ? ' ★' : ''); p.style.left = lx + '%'; p.style.top = ly + ((dojo ? 9 : 2) / GH * 100) + '%'; host.appendChild(p); plaques.push(p);
+    const hs = document.createElement('div'); hs.className = 'ow34-hot'; hs.title = nm; Object.assign(hs.style, { left: lx + '%', top: (M.xy[i][1] - 4) / GH * 100 + '%' }); hs.onclick = () => go(i); host.appendChild(hs);
+  }
+
+  // collision pass: try below the footing, then nudged sideways, then a second row, then above; clamp inside the frame
+  function layoutPlaques() {
+    const fw = host.clientWidth, fh = host.clientHeight; if (!fw || !fh) return;
+    const k = fw / W, placed = [], GAP = 2, order = plaques.map((_, i) => i).sort((a, b) => (b === 18) - (a === 18) || (plaques[b].classList.contains('cur') - plaques[a].classList.contains('cur')) || M.xy[a][1] - M.xy[b][1]);
+    const hit = (r) => placed.some(q => r[0] < q[2] + GAP && r[2] > q[0] - GAP && r[1] < q[3] + GAP && r[3] > q[1] - GAP);
+    for (const i of order) {
+      const p = plaques[i], w = p.offsetWidth, h = p.offsetHeight, ax = M.xy[i][0] * k, ay = M.xy[i][1] * k, base = i === 18 ? 9 * k : 2 * k;
+      const cands = []; for (const row of [0, 1, 2]) for (const dx of [0, -.28, .28, -.56, .56, -.84, .84]) cands.push([dx * w, base + row * (h + 1)]);
+      for (const dx of [0, -.4, .4, -.8, .8]) cands.push([dx * w, -h - 12 * k]);
+      let best = null;
+      for (const [dx, dy] of cands) {
+        let x0 = ax + dx - w / 2, y0 = ay + dy; x0 = Math.max(1, Math.min(fw - w - 1, x0)); y0 = Math.max(1, Math.min(fh - h - 1, y0));
+        const r = [x0, y0, x0 + w, y0 + h]; if (!hit(r)) { best = r; break; }
+      }
+      if (!best) { const x0 = Math.max(1, Math.min(fw - w - 1, ax - w / 2)), y0 = Math.max(1, Math.min(fh - h - 1, ay + base)); best = [x0, y0, x0 + w, y0 + h]; }
+      placed.push(best); p.style.left = (best[0] + w / 2) / fw * 100 + '%'; p.style.top = best[1] / fh * 100 + '%';
+    }
+  }
+  layoutPlaques();
+  if (typeof ResizeObserver !== 'undefined') { ro = new ResizeObserver(layoutPlaques); ro.observe(host); }
+
+  // hero sprites (placeholder ninja silhouette when no frames given)
+  const NJ = ['..oooo..', '.onnnno.', '.orrrrR.', '.oneeno.', '..onno..', '.onnnno.', 'osnggnso', '.onnnno.', '.on..no.', '.oo..oo.'];
+  const NJP = { o: '#07060d', n: '#2a2f45', r: '#b23a45', R: '#74222c', e: '#8fe3df', g: '#c79f4a', s: '#d9a983' };
+  const njUrl = (rows) => { const cc = document.createElement('canvas'); cc.width = 16; cc.height = 14; const g = cc.getContext('2d'); rows.forEach((r, y) => [...r].forEach((ch, x) => { if (NJP[ch]) { g.fillStyle = NJP[ch]; g.fillRect(x + 4, y + 2, 1, 1); } })); return cc.toDataURL(); };
+  const frames = {
+    idle: heroFrames && heroFrames.idle && heroFrames.idle.length ? heroFrames.idle : [njUrl(NJ)],
+    run: heroFrames && heroFrames.run && heroFrames.run.length ? heroFrames.run : [njUrl(NJ.map((r, y) => y === 8 ? '.on..no.' : y === 9 ? 'oo....oo' : r)), njUrl(NJ.map((r, y) => y === 8 ? '..onno..' : y === 9 ? '..oooo..' : r))],
+  };
+  const hero = new Image(); hero.className = 'ow34-ninja'; host.appendChild(hero);
+  let anim = null; const play = (list, fps) => { if (anim) stopT(anim); let k = 0; hero.src = list[0]; if (list.length > 1) anim = every(1000 / fps, () => { k = (k + 1) % list.length; hero.src = list[k]; }); };
+  const place = (x, y, flip) => { const sy = y + M.OFF - M.hAt(x, y); hero.style.left = x / W * 100 + '%'; hero.style.top = (sy - 1) / GH * 100 + '%'; hero.style.transform = `translate(-50%, -92%)${flip ? ' scaleX(-1)' : ''}`; };
+  const startAt = i => i === 18 ? { kind: 's', k: M.spur.length - 1 } : { kind: 'c', k: M.widx[i] };
+  let st = startAt(heroWorld), mover = null, at = heroWorld;
+  const pointOf = s => (s.kind === 'c' ? M.chain : M.spur)[s.k];
+  place(...pointOf(st)); play(frames.idle, 6);
+
+  function pathTo(from, target) {
+    const tgt = startAt(target), out = [];
+    const walk = (arr, kind, a, b) => { const dir = b >= a ? 1 : -1; for (let k = a + dir; dir > 0 ? k <= b : k >= b; k += dir) out.push({ p: arr[k], kind, k }); };
+    if (from.kind === 'c' && tgt.kind === 'c') walk(M.chain, 'c', from.k, tgt.k);
+    else if (from.kind === 'c') { walk(M.chain, 'c', from.k, M.hub); walk(M.spur, 's', 0, tgt.k); }
+    else if (tgt.kind === 's') walk(M.spur, 's', from.k, tgt.k);
+    else { walk(M.spur, 's', from.k, 0); walk(M.chain, 'c', M.hub, tgt.k); }
+    return out;
+  }
+  const arrive = i => { at = i; if (i === 18) onCustom && onCustom(); else onPick && onPick(i); };
+  function go(i) {
+    if (mover) { stopT(mover); mover = null; }
+    const path = pathTo(st, i);
+    if (!path.length) { place(...pointOf(st)); play(frames.idle, 6); return arrive(i); }
+    const step = Math.max(3, Math.ceil(path.length / 48)); let k = -1; // any trip takes at most ~0.8s
+    play(frames.run, 16);
+    mover = every(16, () => {
+      k += step;
+      if (k >= path.length - 1) { k = path.length - 1; const last = path[k]; st = { kind: last.kind, k: last.k }; stopT(mover); mover = null; place(...last.p); play(frames.idle, 6); arrive(i); return; }
+      const cur = path[k], nxt = path[Math.min(path.length - 1, k + 1)]; st = { kind: cur.kind, k: cur.k }; place(...cur.p, nxt.p[0] < cur.p[0]);
+    });
+  }
+  return { go, stop };
+}
+
+// ===================== demo =====================
+(function () {
+  const names = ['Query Swamp','Schema Woods','Index Caves','Pattern Peaks',"Architect's Keep",'Auth Fortress','Cloud Highlands','Event Harbour','Distributed Dunes','Pipeline Works','Runtime Ruins','Design Summit','Terraform Forge','Prompt Lab','Flow River','Agent Arena','Review Tower','Staff Spire'];
+  const worlds = names.map((name, i) => ({ week: i + 1, name, done: i < 5, current: i === 5 }));
+  const log = document.getElementById('log'), host = document.getElementById('host');
+  let api;
+  const make = () => { api = renderOverworld34(host, { worlds, heroWorld: 5, onPick: i => log.textContent = 'picked world ' + (i + 1) + ' (' + names[i] + ')', onCustom: () => log.textContent = 'opened Custom Dojo' }); window.api34 = api; };
+  make();
+  document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => api.go(+b.dataset.go));
+  document.getElementById('reset').onclick = make;
+})();
+</script>

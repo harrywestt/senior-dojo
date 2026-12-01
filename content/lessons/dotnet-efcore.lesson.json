@@ -1,0 +1,115 @@
+{
+  "oneLiner": "EF Core is a stock-taker with a clipboard: it writes down everything it touches and sends one query per question, so you decide what it fetches, what it tracks, and where the filtering happens.",
+  "onTheJob": [
+    {
+      "title": "The 200-query list page",
+      "story": "The 'Open orders' page was fine with 20 test orders. In production a tenant has 200, and the page takes four seconds. Nobody changed the code. The logs show one query for the orders, then the same two-line SELECT 200 times with a different id each time."
+    },
+    {
+      "title": "The read-only endpoint that eats memory",
+      "story": "The reporting endpoint only reads rows and never saves. It loads 50,000 order rows as normal tracked entities, so the context keeps a copy of each one just in case. Memory climbs on every request, the garbage collector starts to hurt, and the container gets restarted for going over its limit."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A round trip is the expensive part.** Every query is a trip over the network to Postgres and back. Say each one takes 2 ms. One query costs 2 ms, but 200 of them cost 400 ms, even if each is tiny. Most EF Core performance work is about making fewer, better trips.\n\n**DbContext is the stock-taker.** Picture someone in a shop with a clipboard. When you load a product, they write it down with its values as they were. If you change something, they notice the difference. When you call `SaveChanges`, they work out exactly what changed and send it all to the database in one transaction. That is a **unit of work**: collect the changes, then write them together, all or nothing.\n\nThe clipboard also has one line per row. Ask for product 7 twice and you get the same object back, not a second copy. That is an **identity map**: one row, one object, per context.\n\nThe **change tracker** is the clipboard itself. Each entry has a state:\n\n| You do | State | `SaveChanges` sends |\n|---|---|---|\n| Load a row (normal query) | Unchanged | nothing |\n| Change a property | Modified | UPDATE |\n| `db.Add(new ...)` | Added | INSERT |\n| `db.Remove(x)` | Deleted | DELETE |\n| Query with `AsNoTracking` | not on the clipboard | nothing |\n\nA tiny example. The table is:\n\n| Id | Name | Stock |\n|---|---|---|\n| 1 | Mug | 10 |\n| 2 | Plate | 4 |\n\nLoad the Mug, set `Stock = 9`, call `SaveChanges`. EF sends `UPDATE Products SET Stock = 9 WHERE Id = 1`. Only that column and only that row. The Plate was never touched, so nothing is sent for it. This is why tracking is useful for writes. It is also why it is wasted on reads: the stock-taker still copies down every row you load.\n\n**IQueryable vs IEnumerable.** Imagine 1,000,000 orders, of which 3 are open. `db.Orders.Where(o => o.Status == Open)` is an `IQueryable`. It is a recipe for a query, not data. Nothing has run yet. When you enumerate it (`ToListAsync`, `foreach`, `FirstAsync`, `CountAsync`), EF turns the recipe into SQL with a `WHERE`, and 3 rows come back.\n\nNow call `ToList()` first and filter afterwards. You now hold an `IEnumerable`, which is plain data in memory. `Where` now runs in C#. All 1,000,000 rows crossed the network, and your code threw 999,997 of them away.\n\n**N+1.** You run 1 query for the list of orders. Then, for each of N orders, you run 1 more query for something related, such as its lines. With 3 orders that is 4 queries. With 200 orders it is 201. The name is the count: 1 + N.\n\n**Joins multiply rows.** One order has 2 lines and 2 shipments. If you join both at once, the database returns every combination:\n\n| Order | Line | Shipment |\n|---|---|---|\n| 1 | A | S1 |\n| 1 | A | S2 |\n| 1 | B | S1 |\n| 1 | B | S2 |\n\nThat is 2 × 2 = 4 rows for one order, with the order's columns repeated on each. With 50 lines and 20 shipments it is 1,000 rows. This blow-up is called a **cartesian explosion**: every item in one list paired with every item in the other."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Tracking has a price.** For every tracked entity, EF keeps a snapshot of the original values so it can compare later. Load 50,000 rows and you pay for 50,000 entities plus 50,000 snapshots, then a comparison pass. For reads, say so explicitly:\n\n- `AsNoTracking()` on the query skips the clipboard.\n- If most of your API is read-only, set `QueryTrackingBehavior.NoTracking` as the context default and opt in with `AsTracking()` where you actually save.\n- With no tracking there is no identity map. The same customer on 10 orders comes back as 10 separate objects. That is usually fine. If it isn't, use `AsNoTrackingWithIdentityResolution()`.\n\n**Project to what the caller needs.** A **projection** is a `Select` that picks only the fields you want. A **DTO** (data transfer object) is a small class or record that carries just those fields to the caller. `Select(o => new OrderRow(o.Id, o.Customer.Name, o.Lines.Sum(...)))` becomes one SQL statement with a join and a subquery. It fetches three columns, not forty, and EF doesn't track the results because they aren't entities. This fixes over-fetching and N+1 in one move, and it is the default I reach for on read endpoints.\n\n**Where N+1 comes from.** There are three usual sources:\n\n- **Lazy loading.** With lazy-loading proxies on, touching `order.Customer` quietly fires a query. It looks like a property read, and in a loop it is N queries.\n- **An `await` inside a loop.** `foreach (var o in orders) await db.X.Where(x => x.OrderId == o.Id)...`. The same thing, written out by hand.\n- **`FindAsync` in a loop.** It checks the clipboard first, but misses go to the database one at a time.\n\nThe fixes, in order of preference: project with `Select`; `Include` the related data; or fetch in a batch with `Where(x => ids.Contains(x.Id))`, which becomes one `WHERE Id = ANY(...)`. I keep lazy loading off and let missing data fail loudly instead of becoming a hidden query.\n\n**Include, and when to split.** `Include` joins related rows into the same query so they load together. One collection `Include` is fine. Two sibling collections (lines and shipments) trigger the explosion from the basics. `AsSplitQuery()` fixes that by running one query per collection:\n\n| Single query | Split query |\n|---|---|\n| 1 trip, rows multiply | 1 + number of collections trips, no multiplication |\n| One consistent snapshot | Data can change between the queries |\n| Bad with 2+ big collections | Needs a stable `OrderBy` if you page |\n\nEF warns you when you include several collections without choosing. You can set `UseQuerySplittingBehavior` once on the context instead of per query.\n\n**Where evaluation happens.** Everything you add to an `IQueryable` before the first enumeration ends up in SQL. Anything after is C#. Modern EF throws an error when a `Where` can't be translated to SQL. It doesn't quietly pull the whole table down any more. A `Select` at the very end may run in C#, which is fine. `AsEnumerable()` is the deliberate switch from SQL to memory. Use it on purpose, after you've already filtered.\n\n**Global query filters.** A filter is a `WHERE` that EF adds to every query for an entity. You declare it once with `HasQueryFilter(o => o.TenantId == CurrentTenantId && !o.IsDeleted)`. That gives you multi-tenancy and soft delete (a row is marked deleted but kept) without repeating the clause. Details that matter:\n\n- `IgnoreQueryFilters()` switches them off for one query, such as an admin report or a restore screen. Make it stand out in code review.\n- Reference a property on the context (`CurrentTenantId`), not a captured variable. EF then parameterises it per context instance, so tenants never share a value.\n- If a live order points at a soft-deleted customer, the required join drops the order. EF logs a warning for these shapes. Read it.\n- EF Core 10 adds named filters, so you can switch off just the soft-delete filter and keep the tenant one.\n\n**Bulk operations.** `ExecuteUpdateAsync` and `ExecuteDeleteAsync` send one UPDATE or DELETE straight to the database. Nothing is loaded and `SaveChanges` isn't involved. That is right for 'cancel every open order older than 30 days'. The catches: it runs immediately, it skips anything you wrote inside `SaveChanges` (audit columns, domain events, interceptors), and any entity already on the clipboard is now stale.\n\n**Migrations.** EF keeps a snapshot of your model. `dotnet ef migrations add Name` compares the snapshot to your current classes and writes a migration: C# code with `Up` and `Down` steps. The workflow:\n\n- Read the generated code. A rename often comes out as drop-and-add, which loses data.\n- Generate SQL with `dotnet ef migrations script --idempotent` (safe to run twice) and review it.\n- Apply it from the pipeline, not on app startup. With several instances starting at once they race each other.\n- Never edit a migration that has already been applied anywhere. Add a new one.\n\n**Reading the SQL.** You can't fix what you can't see.\n\n- `query.ToQueryString()` shows the SQL for an `IQueryable` before it runs. It only works on a query, not on a list you already materialised.\n- Set the `Microsoft.EntityFrameworkCore.Database.Command` log category to Information in development. Every statement is then logged, and N+1 shows up as the same statement repeating.\n- `EnableSensitiveDataLogging` prints parameter values. Use it in development only.\n\n**One DbContext, one thing at a time.** A context isn't thread-safe. `Task.WhenAll(db.A.ToListAsync(), db.B.ToListAsync())` on the same context throws 'a second operation was started'. Either `await` them in turn, or create a context per task with `IDbContextFactory<T>`."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say 'fix the EF usage':**\n\n- Response time grows with the number of rows on the page.\n- The command log shows the same statement repeated with different parameters.\n- A read-only endpoint has no `AsNoTracking` and no `Select`.\n- Entities are returned straight from controllers, carrying every column and every navigation.\n- `ToList()` appears in the middle of a query chain.\n\n**The simple version is often enough.** For most list and detail endpoints, `AsNoTracking` plus a `Select` to a DTO is the whole answer. Use `Include` when you really need the entities, because you're about to modify them.\n\n**When EF is the wrong tool.** A report with window functions, several CTEs or a tuned query is easier to read and tune as SQL. Use `FromSql` or `Database.SqlQuery<T>` for that, or Dapper (a small library that maps raw SQL to objects). Keep EF for writes and for ordinary reads. Mixing the two is normal.\n\n**What seniors argue about:**\n\n- **Global filters vs explicit `Where`.** A filter can't be forgotten, which is the point for tenancy. But it is invisible at the call site, and people trip over it in migrations and admin tools. Many teams use the filter and add Postgres row-level security as a backstop.\n- **NoTracking by default.** Safer for memory, but a forgotten `AsTracking()` makes a save silently do nothing.\n- **Repositories over EF.** `DbContext` already is a unit of work. A thin repository that hides `IQueryable` often just blocks you from writing a good projection.\n- **Split vs single query.** Split is usually right for two or more collections. Single is right when you need one consistent snapshot."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A bookings platform has an 'Upcoming bookings' page for venue managers. It was built against a dev database with 15 bookings. A large venue now has 220 upcoming ones, and the page takes 3.8 seconds. The Lambda behind it isn't slow. It is waiting.\n\nThe engineer turns on `Database.Command` logging locally, seeds 220 bookings and loads the page. The log shows one query for bookings, then 220 near-identical `SELECT ... FROM Customers WHERE Id = @p0`, then 220 for the room. Lazy loading is on. The mapping code reads `booking.Customer.Name` and `booking.Room.Title` in a loop. That is 441 round trips.\n\nThe first fix is a `Select` into a `BookingRow` record, with `AsNoTracking`. One statement, two joins, five columns. The page drops to about 60 ms. They paste `ToQueryString()` output into the PR so the reviewer can see the SQL without running anything.\n\nA second ticket arrives: 'cancel all unpaid bookings older than 48 hours'. The old code loaded them, looped, set a status and called `SaveChanges`, which produced thousands of UPDATE statements. It becomes one `ExecuteUpdateAsync`. The team knows it skips the audit-column code in their `SaveChanges` override, so they set the `UpdatedAt` column inside the same call.\n\nLast, they notice every manager screen repeats `Where(b => b.VenueId == venueId && !b.IsDeleted)`. They move it into a global filter. The one admin screen that needs deleted bookings uses `IgnoreQueryFilters()`, and a code comment says why."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Calling `ToList()` too early.** Everything after it runs in C# on rows you already pulled over the network. Filter, sort, page and project first. Materialise last.\n- **Parallel queries on one `DbContext`.** `Task.WhenAll` over the same context throws. Await them one by one, or use `IDbContextFactory` to get a context per task.\n- **Include chains that explode rows.** Two or three collection includes multiply rows. Use `AsSplitQuery`, or better, project only what you need.\n- **Lazy loading left on.** Every navigation property read in a loop is a hidden query. Leave it off and load deliberately.\n- **Returning entities from endpoints.** You over-fetch, you leak columns, and you risk serialisation loops. Return DTOs.\n- **Forgetting that `ExecuteUpdate` skips `SaveChanges` logic.** Audit columns, domain events and interceptors don't run, and tracked entities go stale.\n- **`IgnoreQueryFilters()` used casually.** It removes the tenant boundary along with soft delete. Use a named filter (EF Core 10) so you only drop the one you mean.\n- **Applying migrations on app startup.** Several instances race, and a failed migration takes the app down with it. Run them from the pipeline.\n- **Never reading the SQL.** If you haven't looked at `ToQueryString()` or the command log, you're guessing."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrderService.cs",
+      "lang": "cs",
+      "caption": "before: tracked, client-side filter, N+1 on lines and on the lazy-loaded customer",
+      "source": "public async Task<List<OrderRow>> GetOpenOrdersAsync(Guid tenantId)\n{\n    var orders = await db.Orders.ToListAsync();\n    var open = orders.Where(o => o.TenantId == tenantId && o.Status == OrderStatus.Open);\n    var rows = new List<OrderRow>();\n    foreach (var o in open)\n    {\n        var total = await db.OrderLines\n            .Where(l => l.OrderId == o.Id)\n            .SumAsync(l => l.Quantity * l.UnitPrice);\n        rows.Add(new OrderRow(o.Id, o.Customer.Name, total)); // lazy load\n    }\n    return rows;\n}",
+      "bad": [
+        3,
+        4,
+        8,
+        9,
+        10,
+        11
+      ],
+      "good": []
+    },
+    {
+      "file": "OrderService.cs",
+      "lang": "cs",
+      "caption": "after: one query, no tracking, filtered and projected in SQL",
+      "source": "public async Task<List<OrderRow>> GetOpenOrdersAsync(Guid tenantId, CancellationToken ct)\n{\n    var query = db.Orders\n        .AsNoTracking()\n        .Where(o => o.TenantId == tenantId && o.Status == OrderStatus.Open)\n        .Select(o => new OrderRow(\n            o.Id,\n            o.Customer.Name,\n            o.Lines.Sum(l => l.Quantity * l.UnitPrice)));\n\n    logger.LogDebug(\"SQL: {Sql}\", query.ToQueryString());\n    return await query.ToListAsync(ct);\n}",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        11,
+        12
+      ]
+    },
+    {
+      "file": "before.sql",
+      "lang": "sql",
+      "caption": "before: the SQL EF sends (1 + 200 + 200 round trips)",
+      "source": "-- 1 query: every order, every tenant\nSELECT o.\"Id\", o.\"CustomerId\", o.\"Status\", o.\"TenantId\", o.\"CreatedAt\"\nFROM \"Orders\" AS o;\n-- then once per open order (x200):\nSELECT COALESCE(SUM(l.\"Quantity\" * l.\"UnitPrice\"), 0.0)\nFROM \"OrderLines\" AS l WHERE l.\"OrderId\" = @p0;\n-- and the lazy-loaded customer (x200):\nSELECT c.\"Id\", c.\"Name\", c.\"Email\" FROM \"Customers\" AS c\nWHERE c.\"Id\" = @p0 LIMIT 1;",
+      "bad": [
+        2,
+        3,
+        5,
+        6,
+        8,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "after.sql",
+      "lang": "sql",
+      "caption": "after: what ToQueryString() prints (one round trip)",
+      "source": "SELECT o.\"Id\", c.\"Name\", COALESCE((\n    SELECT SUM(l.\"Quantity\" * l.\"UnitPrice\")\n    FROM \"OrderLines\" AS l\n    WHERE o.\"Id\" = l.\"OrderId\"), 0.0) AS \"Total\"\nFROM \"Orders\" AS o\nINNER JOIN \"Customers\" AS c ON o.\"CustomerId\" = c.\"Id\"\nWHERE o.\"TenantId\" = @__tenantId AND o.\"Status\" = 0",
+      "bad": [],
+      "good": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ]
+    },
+    {
+      "file": "AppDbContext.cs",
+      "lang": "cs",
+      "caption": "after: a global filter for tenant and soft delete, one bulk UPDATE, a deliberate bypass",
+      "source": "// OnModelCreating: applied to every Order query automatically\nmodelBuilder.Entity<Order>()\n    .HasQueryFilter(o => o.TenantId == CurrentTenantId && !o.IsDeleted);\n\n// Bulk: one UPDATE statement, nothing loaded, tracker not involved\nvar cancelled = await db.Orders\n    .Where(o => o.Status == OrderStatus.Open && o.CreatedAt < cutoff)\n    .ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, OrderStatus.Cancelled), ct);\n\n// Admin report across tenants: deliberate, easy to spot in review\nvar total = await db.Orders.IgnoreQueryFilters().CountAsync(ct);",
+      "bad": [],
+      "good": [
+        3,
+        6,
+        7,
+        8,
+        11
+      ]
+    }
+  ],
+  "soundbite": "That's an N+1: one query for the list, then one more per row because something like a lazy-loaded navigation or an await inside a loop fetches related data row by row. I'd confirm it in the command log or with ToQueryString, then replace it with a single AsNoTracking query that projects to a DTO with Select, or use Include with AsSplitQuery if I need the entities."
+}

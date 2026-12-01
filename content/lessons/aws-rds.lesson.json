@@ -1,0 +1,92 @@
+{
+  "oneLiner": "RDS keeps your database alive when a machine dies, but it can't save you from your own migration, a Lambda stampede, or a replica that is half a second behind. Those you have to design for.",
+  "onTheJob": [
+    {
+      "title": "Restoring one customer's data after a bad migration",
+      "story": "A migration runs at 14:20 and rewrites booking slots for one tenant. Support notices at 14:25. The database is shared by 400 tenants, so you can't roll the whole thing back without wiping everyone else's afternoon. You need yesterday's 14:00 state for one tenant, and you've never timed a restore."
+    },
+    {
+      "title": "Lambdas exhausting database connections",
+      "story": "A Step Functions Map state fans out to 500 Lambda invocations after a nightly import. Each one opens its own connection, and the database hits its connection limit. Half the invocations fail with 'too many clients', and the API running on the same database starts returning 500s as well."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What RDS is.** RDS (Relational Database Service) is Postgres that AWS runs for you. You get a Postgres server and an address to connect to. AWS does the patching, the backups and the failover. You don't get the operating system. **Aurora** is AWS's own take. It still speaks Postgres, but the data sits on a shared storage layer kept in six copies across three availability zones (AZs: separate data centres in one region). Plain RDS gives each server its own disk.\n\n**Multi-AZ vs read replica.** Think of a library. Multi-AZ is a second building holding an identical copy of every book, updated as books arrive. Nobody is allowed in. If the main building burns down, AWS swaps the sign on the door and you carry on. That's high availability (HA): surviving a failure. A read replica is a reading room. It's a copy people can browse so the main desk isn't swamped. It's for scale, and it's always slightly behind.\n\n| | Multi-AZ standby | Read replica |\n|---|---|---|\n| Purpose | Survive a failure | Take read load |\n| Can you query it? | No (in the classic setup) | Yes |\n| Behind the primary? | No: the primary waits for the copy (synchronous) | Yes: the primary doesn't wait (asynchronous) |\n| Failover | Automatic | You promote it |\n\nIn Aurora, one set of readers does both jobs: they serve reads and are the failover targets.\n\n**Backups.** A snapshot is a photo of the whole database at one moment. Point-in-time recovery (PITR) adds the stream of every change since, Postgres's write-ahead log (WAL). With both you can rewind to any second inside your retention window.\n\n| Time | What happened |\n|---|---|\n| 02:00 | Automated snapshot taken |\n| 14:00 | Tenant 42's data is correct |\n| 14:20 | Bad migration runs |\n| 14:25 | You notice |\n\nRestoring to 14:00 means taking the 02:00 snapshot and replaying changes up to 14:00. The result is a **new** server with a new address. It never overwrites the original.\n\n**RPO and RTO.** Two questions for any disaster. **RPO** (recovery point objective): how much recent data can we afford to lose? **RTO** (recovery time objective): how long can we be down? Example: logs ship roughly every five minutes, so RPO is about five minutes. Restoring 500 GB might take an hour, so RTO is about an hour. A restore drill is how you replace those guesses with measured numbers.\n\n**Connections.** A connection is an open line between your app and Postgres. Each one is a separate server process with its own memory, so the server caps them (`max_connections`), typically a few hundred on a mid-size instance. A **pool** keeps a few connections open and lends them out, so the app doesn't open a new line per request.\n\n| Setup | Sum | Connections |\n|---|---|---|\n| 4 ECS tasks, pool of 20 | 4 × 20 | 80 |\n| 500 Lambda containers, 2 each | 500 × 2 | 1,000 |\n\nEvery Lambda container has its own pool, and none of them know about the others.\n\n**Replica lag.** The replica applies changes after the primary does.\n\n| Time | Where | What happens |\n|---|---|---|\n| 0.00s | primary | INSERT booking 77 |\n| 0.10s | replica | SELECT booking 77 returns no rows |\n| 0.80s | replica | booking 77 arrives |\n\n**Read-your-writes** means a user who just saved something sees it. A lagging replica breaks that.\n\n**Dead rows.** Postgres never edits a row in place. An UPDATE writes a new version and marks the old one dead.\n\n| Step | id | status | State |\n|---|---|---|---|\n| INSERT | 1 | pending | live |\n| UPDATE to paid | 1 | pending | dead |\n| | 1 | paid | live |\n\n**VACUUM** clears dead rows so the space can be reused. **Autovacuum** runs it in the background. When it falls behind, tables fill with dead space. That's **bloat**, and queries end up wading through junk."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**HA and failover.** On a Multi-AZ failover, the database's DNS name flips to the standby. That takes tens of seconds to a couple of minutes, and Aurora is usually faster. Your pooled connections point at a dead host until they fail and reconnect. So your app needs retries. In EF Core with Npgsql that's `EnableRetryOnFailure`. Multi-AZ protects you from hardware failure. It doesn't protect you from `DELETE FROM bookings`, because the standby faithfully copies your mistake.\n\n**Backups and drills.** Automated backups keep 1 to 35 days of PITR. Manual snapshots stay until you delete them. A restore builds a new instance, and a few things don't come along for free. You choose the parameter group, security groups and subnet group again. The first reads are slow while data loads lazily from storage. A drill means doing this on a calendar, timing it, and writing the number in the runbook.\n\nTo restore **one tenant** from a shared database:\n\n- Restore PITR to a side instance at the target time.\n- Export only that tenant's rows, table by table.\n- Diff them against production. The tenant has probably written new data since 14:00, so decide what wins.\n- Apply in one transaction, then verify.\n\n**Connections.** Npgsql keeps one pool per process per connection string, with `Maximum Pool Size` defaulting to 100. In a Lambda, make the data source static so warm invocations reuse it, and set the pool to 1 or 2. Then budget: the sum of all pools across all services must stay under `max_connections` with headroom.\n\n**RDS Proxy** sits between your app and the database. It accepts thousands of client connections and multiplexes them onto a few real ones. It also keeps client connections alive through a failover. The catch is **pinning**. If a session uses `SET`, certain prepared statements or advisory locks, the proxy has to dedicate one database connection to that client, and the benefit disappears. The proxy also costs money and adds a little latency.\n\n**Replica lag.** Watch the `ReplicaLag` metric. Fixes, in order of preference:\n\n- Return the data from the write itself (`INSERT ... RETURNING`).\n- After a write, read from the writer for a few seconds.\n- Pin screens like checkout and confirmation to the writer.\n\nWatch out for a frontend that calls `invalidateQueries` after a mutation. The refetch fires immediately, and if that endpoint reads from a replica, the user gets the old data back.\n\n**Parameter groups and vacuum.** A parameter group is a named set of Postgres settings attached to an instance. You can't edit the default one, so create your own. Dynamic parameters apply at once. Static ones need a reboot. Autovacuum fires when dead rows exceed 20% of the table by default. On a 50-million-row table that means 10 million dead rows first. Lower the threshold per table for hot tables. Long-running or `idle in transaction` sessions also block vacuum, because old row versions might still be visible to them.\n\n**Performance Insights.** It charts database load (average active sessions) broken down by wait event and by SQL statement. If the load line sits above your vCPU count, queries are queueing. Click the top statement and you usually have your culprit. AWS is folding this into CloudWatch Database Insights. The idea is the same.\n\n**Major upgrades and blue/green.** A major version jump (say 15 to 16) can change query plans and break extensions. An in-place upgrade means downtime, and your only way back is a snapshot. A **blue/green deployment** has AWS build a copy of production (green) and keep it in sync with logical replication, which streams row changes rather than raw disk blocks. You upgrade green, test it against real data, then switch over. The endpoints swap in about a minute. Two things to know: tables need primary keys for replication to work, and changes made after the switch don't flow back to blue, so rollback isn't free. Run `ANALYZE` afterwards, because planner statistics don't survive a major upgrade."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Aurora vs plain RDS.** Reach for Aurora when you need fast failover, many readers, or storage that grows by itself. Plain RDS is cheaper and more predictable for a modest database. Aurora bills for I/O unless you pick the I/O-Optimized configuration, so model both before choosing.\n\n**Read replicas.** The signal is reporting queries or dashboards hammering the primary. Before adding one, check the simpler options: an index, a cache, or a bigger instance. A replica brings lag bugs with it, and every read path now has to ask 'can this tolerate stale data?'.\n\n**Connection control.** Signals that you need it: Lambda, Step Functions fan-out, lots of short-lived clients, or painful failovers. The cheapest fixes come first:\n\n- Cap concurrency (reserved concurrency, SQS max concurrency, Map state limits).\n- Set small per-process pools.\n- Then add RDS Proxy, or run PgBouncer yourself on ECS.\n\n**Blue/green vs dump and restore.** For a small database where an hour of downtime is acceptable, dump and restore is simpler. Blue/green earns its keep when downtime must be minutes and you want to test on real data first.\n\n**What seniors argue about:**\n\n- RDS Proxy vs PgBouncer: managed convenience against cost and pinning limits.\n- Shared tables vs schema-per-tenant vs database-per-tenant. A shared database is cheap, but a one-tenant restore is a surgery. Isolation makes restores trivial and everything else heavier.\n- Whether staging needs Multi-AZ. Usually no, but then your failover drill has to run somewhere else."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B booking platform runs 400 tenants on one shared Postgres instance. A migration meant to normalise slot times rewrites rows for tenant 42 with the wrong timezone. Support notices five minutes later. Everyone else is fine, so a full rollback is out.\n\nThe on-call engineer restores PITR to 14:00 UTC the day before, into a new instance. Because nobody has timed a restore recently, they discover it takes 50 minutes, and the new instance has the default parameter group and the wrong security group. They fix both. They export tenant 42's `bookings`, `booking_items` and `payments` from the side copy and diff them against production. The diff shows 31 bookings the tenant created after 14:00. Those must survive, so the team loads the restored rows only for bookings that existed at 14:00 and leaves the newer ones alone. All of it runs in one transaction, and a row-count check runs before the commit.\n\nThe retro produces three changes. The runbook now has a measured RTO. Migrations touching tenant data get a pre-run snapshot. And a quarterly drill is on the calendar.\n\nThe same week, the nightly import fans out to 500 Lambdas and runs the database out of connections. The team caps the Map state at 50 concurrent, drops the Npgsql pool to 2, and puts RDS Proxy in front. They also stop reading the booking back from the replica right after inserting it. The insert now uses `RETURNING`, and the 'booking not found' errors disappear."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Reading from a replica right after a write.** The row may not be there yet. Return data from the write, or read from the writer for a short window.\n- **Every Lambda opening its own connections.** Default pools of 100, multiplied by hundreds of containers, will exhaust any instance. Use small pools, capped concurrency and a proxy.\n- **Thinking Multi-AZ is a backup.** It copies your bad `DELETE` to the standby in milliseconds. Only snapshots and PITR let you go back in time.\n- **Never testing a restore.** An untested backup is a hope. Time a restore and write the number down.\n- **Restoring over production.** A restore always creates a new instance. Plan for the new endpoint, parameter group and security groups, and for cold-start slowness.\n- **Ignoring pinning on RDS Proxy.** Session state quietly pins connections, and your multiplexing disappears.\n- **Leaving autovacuum on defaults for hot tables.** A 20% threshold on a huge table means millions of dead rows before it wakes up. Idle-in-transaction sessions make it worse.\n- **Skipping rehearsal on a major upgrade.** Test on a blue/green copy, then run `ANALYZE`. Remember that tables without primary keys can break replication, and that rollback after switchover isn't free."
+    }
+  ],
+  "code": [
+    {
+      "file": "BookingHandler.cs",
+      "lang": "cs",
+      "caption": "before: a default 100-connection pool per Lambda container, and a read from the replica straight after the write",
+      "source": "// Db:Writer = Host=prod.cluster-abc.eu-west-2.rds.amazonaws.com;Maximum Pool Size=100\n// Db:Reader = Host=prod.cluster-ro-abc.eu-west-2.rds.amazonaws.com;Maximum Pool Size=100\npublic sealed class BookingHandler(IConfiguration config)\n{\n    public async Task<BookingDto> Handle(CreateBooking cmd)\n    {\n        await using var write = new NpgsqlConnection(config[\"Db:Writer\"]);\n        var id = await write.ExecuteScalarAsync<Guid>(\n            \"insert into bookings (tenant_id, slot) values (@TenantId, @Slot) returning id\", cmd);\n\n        await using var read = new NpgsqlConnection(config[\"Db:Reader\"]);\n        return await read.QuerySingleAsync<BookingDto>(\n            \"select * from bookings where id = @id\", new { id });\n    }\n}",
+      "bad": [
+        1,
+        2,
+        11,
+        12,
+        13
+      ],
+      "good": []
+    },
+    {
+      "file": "BookingHandler.cs",
+      "lang": "cs",
+      "caption": "after: one shared data source, a tiny pool through the proxy, and the data comes back from the write",
+      "source": "// Db:Writer = Host=app-proxy.proxy-abc.eu-west-2.rds.amazonaws.com;Maximum Pool Size=2;Connection Idle Lifetime=30\n// Registered once: builder.Services.AddNpgsqlDataSource(config[\"Db:Writer\"]);\npublic sealed class BookingHandler(NpgsqlDataSource db)\n{\n    public async Task<BookingDto> Handle(CreateBooking cmd)\n    {\n        await using var conn = await db.OpenConnectionAsync();\n        return await conn.QuerySingleAsync<BookingDto>(\n            \"insert into bookings (tenant_id, slot) values (@TenantId, @Slot) \" +\n            \"returning id, tenant_id, slot\", cmd);\n    }\n}",
+      "bad": [],
+      "good": [
+        1,
+        7,
+        8,
+        9,
+        10
+      ]
+    },
+    {
+      "file": "restore-tenant.sh",
+      "lang": "bash",
+      "caption": "runbook step: restore to a side instance, then pull out one tenant's rows",
+      "source": "# Restore to a NEW instance, never over production. Times are UTC.\naws rds restore-db-instance-to-point-in-time \\\n  --source-db-instance-identifier prod-shared \\\n  --target-db-instance-identifier restore-t42-20261122 \\\n  --restore-time 2026-11-22T14:00:00Z \\\n  --db-parameter-group-name prod-pg16 \\\n  --db-subnet-group-name private-data \\\n  --vpc-security-group-ids sg-0abc123 \\\n  --no-publicly-accessible\n\naws rds wait db-instance-available --db-instance-identifier restore-t42-20261122\n\n# Export only tenant 42's rows from the restored copy\nfor t in bookings booking_items payments; do\n  psql \"$RESTORED_URL\" -c \"\\\\copy (select * from $t where tenant_id = 42) to '$t.csv' csv header\"\ndone",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        15,
+        16
+      ]
+    },
+    {
+      "file": "autovacuum-check.sql",
+      "lang": "sql",
+      "caption": "find the bloat, then make autovacuum wake up sooner on a hot table",
+      "source": "-- Which tables carry the most dead rows?\nselect relname, n_live_tup, n_dead_tup, last_autovacuum\nfrom pg_stat_user_tables\norder by n_dead_tup desc\nlimit 10;\n\n-- Hot, frequently updated table: vacuum at 2% dead rows, not 20%\nalter table bookings set (\n  autovacuum_vacuum_scale_factor = 0.02,\n  autovacuum_vacuum_threshold = 1000\n);",
+      "bad": [],
+      "good": [
+        8,
+        9,
+        10,
+        11
+      ]
+    }
+  ],
+  "soundbite": "I'd start by capping Lambda concurrency and shrinking each container's pool to one or two connections. Then I'd put RDS Proxy in front to multiplex them onto a few real database connections, and make sure the sum of all pools stays well under `max_connections`."
+}

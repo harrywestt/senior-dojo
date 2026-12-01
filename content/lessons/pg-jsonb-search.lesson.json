@@ -1,0 +1,138 @@
+{
+  "oneLiner": "Postgres already ships a document store, a search engine, a lock manager and a doorbell between connections; know what each one guarantees and where it stops, and you can skip a whole service.",
+  "onTheJob": [
+    {
+      "title": "Custom fields per customer",
+      "story": "Three customers want extra fields on every order: a PO number, a cost centre, a site code. Each wants something different, and sales promises a new one every fortnight. A nullable column per request means a migration each time and a table with 60 mostly empty columns."
+    },
+    {
+      "title": "A search box on the bookings list",
+      "story": "Support wants one search box over customer name, reference and notes. Your first version is `ILIKE '%smith%'`, and on 3 million rows it reads the whole table on every keystroke. Someone suggests Elasticsearch, which means a new service, a sync job and a bill."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Every feature in this lesson sits on a few small ideas. Here they are, each with a tiny example.\n\n**JSON vs JSONB.** Both store a JSON document in one column. `json` keeps your exact text, spaces and duplicate keys included. `jsonb` parses it once and stores a binary form. That form is faster to query and can be indexed. You almost always want `jsonb`.\n\n| you insert | `json` keeps | `jsonb` keeps |\n|---|---|---|\n| `{\"b\":1,  \"a\":2, \"a\":3}` | `{\"b\":1,  \"a\":2, \"a\":3}` | `{\"a\": 3, \"b\": 1}` |\n\nThe `jsonb` copy lost the spacing, the key order and the first `a`. That is the price of being queryable.\n\n**The four operators.** Say the column `meta` holds `{\"plan\":\"pro\",\"tags\":[\"vip\",\"eu\"]}`.\n\n| expression | result | meaning |\n|---|---|---|\n| `meta -> 'plan'` | `\"pro\"` (jsonb) | get a field, stay JSON |\n| `meta ->> 'plan'` | `pro` (text) | get a field as plain text |\n| `meta @> '{\"plan\":\"pro\"}'` | `true` | does the left side contain the right side? |\n| `meta ? 'tags'` | `true` | is this a top-level key? |\n\n**Index and GIN.** An index is a side structure that lets Postgres jump to matching rows instead of reading the whole table. The default kind, a B-tree, keeps values sorted. It suits `=`, `<` and `ORDER BY`. But a JSONB value or a document has many things inside it. For that there is GIN (a generalised inverted index). For each item inside the values, it lists which rows contain it. It works like the index at the back of a book.\n\n| row | tags |\n|---|---|\n| 1 | vip, eu |\n| 2 | eu |\n| 3 | uk |\n\nGIN stores this:\n\n| item | rows |\n|---|---|\n| vip | 1 |\n| eu | 1, 2 |\n| uk | 3 |\n\nAsking for `eu` is one lookup: rows 1 and 2.\n\n**Full-text search.** `LIKE '%cat%'` compares characters. It knows nothing about words. Full-text search first turns text into a `tsvector`: a list of normalised words (called lexemes) with their positions. Filler words like \"the\" are dropped, and words are cut to their stem, so \"sleeping\" becomes \"sleep\". A search is a `tsquery`. The operator `@@` means \"matches\".\n\n| text | `to_tsvector('english', text)` |\n|---|---|\n| The cats were sleeping | `'cat':2 'sleep':4` |\n\nSo `to_tsvector('english', 'The cats were sleeping') @@ to_tsquery('english', 'cat & sleep')` is `true`.\n\n**Advisory lock.** Normal locks guard rows or tables. An advisory lock guards nothing in particular. You pick a number, and Postgres makes sure only one connection holds that number at a time. What the number means is up to your code.\n\n| step | worker A | worker B |\n|---|---|---|\n| 1 | `pg_try_advisory_lock(7001)` returns true | |\n| 2 | | `pg_try_advisory_lock(7001)` returns false |\n\n**LISTEN/NOTIFY.** A doorbell between connections. One connection runs `LISTEN orders`. Another runs `NOTIFY orders, 'order 17'`. The first connection receives `order 17`, but only if it is connected at that moment. If nobody is listening, the message is gone.\n\n**Generated column.** A column Postgres fills in from other columns in the same row, so you never maintain it by hand. Define `total` as `price * qty` (stored):\n\n| price | qty | total |\n|---|---|---|\n| 10 | 3 | 30 |\n| 10 | 4 | 40 |\n\nChange `qty` from 3 to 4 and Postgres rewrites `total` from 30 to 40 for you."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**JSONB indexes: two GIN flavours.**\n\n- `jsonb_ops` is the default. It indexes every key and every value separately. It supports `@>`, `?`, `?|` and `?&`. It is bigger and slower to write.\n- `jsonb_path_ops` indexes each path together with its value. It supports only `@>` (plus the JSON-path operators `@@` and `@?`). It is smaller and faster for those.\n\nIf every query is \"contains this\", pick `jsonb_path_ops`. If you need \"has key X\", you need the default.\n\nOne trap: a GIN index does not help `meta ->> 'cost_centre' = 'CC-114'`. That is a plain text comparison on a computed value. Rewrite it as `meta @> '{\"cost_centre\":\"CC-114\"}'`, or put a B-tree on the expression (next part). In EF Core with Npgsql, `EF.Functions.JsonContains` generates `@>`.\n\n**Partial and expression indexes.** Two tricks that keep indexes small and sharp.\n\nAn expression index indexes the result of a function, not the raw column. `create index on users (lower(email))` makes `where lower(email) = 'a@b.com'` fast. The query must use the exact same expression. The same works for `((meta ->> 'cost_centre'))`. Bonus: Postgres gathers statistics on the expression, so its row estimates improve. It keeps no statistics for keys inside a raw JSONB value.\n\nA partial index only contains rows that match a `WHERE`. `create index on jobs (run_at) where status = 'pending'`. If 99% of jobs are done, the index covers 1% of the table and stays tiny. Your query has to include a condition that implies the index's `WHERE`, or Postgres won't use it.\n\n**Generated columns, put to work.** A stored generated column is the clean way to keep a `tsvector` in step with its source columns (see the code below). It also lets you promote a hot JSON key to a real column: `cost_centre text generated always as (meta ->> 'cost_centre') stored`. Then you can index or constrain it. Always write `stored`. Postgres 18 added virtual generated columns, which are computed on read and can't carry an index. The expression must be immutable (same input, same output, always), so write `to_tsvector('simple', ...)` with the config named. The one-argument form isn't allowed.\n\n**Full-text in practice.** Put a `tsvector` in a stored generated column, add a GIN index on it, and query with `@@`.\n\n- For user input, use `websearch_to_tsquery`. It accepts what people actually type (`smith london`, `\"exact phrase\"`, `-cancelled`) and never throws a syntax error.\n- `setweight` tags parts of the document A to D, so a hit in the name outranks a hit in the notes.\n- `ts_rank` turns the match and the weights into a score you can sort by. It costs CPU for every matching row, so narrow the match first (tenant, date range).\n- Use the `simple` config for names and codes. `english` stems words, which gives odd results on proper nouns.\n\n**Trigram for fuzzy matching.** Full-text knows words. It won't find \"smyth\" when you search \"smith\", and it won't match half a word like \"smi\". `pg_trgm` splits text into three-letter chunks (padded with spaces at the edges) and counts how many chunks two strings share. \"smith\" gives `smi`, `mit`, `ith` and a few edge chunks. With a `gin_trgm_ops` index it speeds up `ILIKE '%smi%'` and the similarity operator `%`.\n\nRule of thumb: full-text for prose (words, stems, ranking). Trigram for names, references, typos and partial matches. Plenty of search boxes use both.\n\n**Advisory locks have two lifetimes.**\n\n- Session-level (`pg_advisory_lock`) lasts until you unlock or the connection closes. It outlives transactions. With a connection pool, the connection goes back to the pool still holding the lock, and your unlock may run on a different connection and do nothing.\n- Transaction-level (`pg_advisory_xact_lock`) vanishes on commit or rollback. There is no unlock call to forget, so it is safe with pools.\n\nEach comes in a blocking form (wait in line) and a `try` form (returns true or false at once). For a singleton job, such as \"only one ECS task runs the nightly invoices\", use `try`. If you lose, skip. Don't queue.\n\nWhat it guarantees: while the holder's connection is alive, nobody else gets that number. What it doesn't: it knows nothing about your process. If the connection drops (network blip, failover), Postgres releases the lock but your code may still be mid-job. A second task can then start. Make the job idempotent (safe to run twice), or check ownership in your own data.\n\n**LISTEN/NOTIFY: four facts.**\n\n- The payload must stay under 8000 bytes by default. Send an id, not the data.\n- It is delivered when the sender's transaction commits. Roll back and nothing is sent.\n- It is not durable. Postgres stores nothing for absent listeners. Disconnect for five seconds and you miss five seconds.\n- A listener is tied to one open connection for as long as it listens. That rules out transaction-mode poolers like PgBouncer. It is also a poor fit for Lambda, which has no long-lived process.\n\nSo NOTIFY is a doorbell, not a mailbox. Write the real work to a table (an outbox), then ring the bell. The listener reads the table on every ring and on every reconnect."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**JSONB vs columns.** JSONB is right when:\n\n- the shape varies per row or per customer (custom fields)\n- you store a payload you don't control, such as a payment provider's webhook body, and mostly read it whole\n- you keep audit diffs: a before and after snapshot of a record\n- the data is sparse, so most rows would be NULL for most attributes\n\nColumns are right when you filter, join, sort or aggregate on the value constantly. They are also right when you need foreign keys, `NOT NULL`, `CHECK` constraints or real types, or when you want good planner statistics. One more cost: updating one key rewrites the whole JSONB value. A big document that changes often is expensive.\n\nSignals in a codebase. A table with dozens of nullable columns, or an entity-attribute-value table (one row per key and value, painful to query), points to JSONB. A JSONB column that every query digs the same three keys out of points to columns. Seniors argue about \"JSONB everywhere, the schema lives in the app\" versus \"the schema lives in the database\". The usual landing: real columns for what you rely on, JSONB for the long tail, and promote a key the day it gets hot.\n\n**Search.** The signal is `ILIKE '%x%'` on a big table. Often a trigram index alone is enough. Reach for Elasticsearch or OpenSearch when you need facets, per-language analysers, relevance tuning by a dedicated team, or search load that must not compete with your orders database. The argument: search inside Postgres is one fewer moving part and always consistent, but a heavy query can hurt your transactional traffic. A read replica softens that.\n\n**Advisory locks.** The signal is a scheduled task on three ECS tasks and customers getting three invoices. Simpler alternatives:\n\n- a unique constraint on a run record (`insert` for today's run fails if it exists)\n- `select ... for update skip locked` on a job row\n- one EventBridge schedule feeding one SQS message\n\nThe argument: a database lock is cheap and uses infrastructure you already have. But it ties correctness to a connection staying alive.\n\n**LISTEN/NOTIFY.** The signal is polling every second just to refresh a cache or push a UI update. Simpler: poll every 5 seconds. Often nobody can tell. If you need durability, use SQS or SNS. Seniors also warn that heavy NOTIFY traffic can serialise commits. It is fine at hundreds of notifications per second and painful at thousands."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B booking platform has four asks in one quarter.\n\n**Custom fields.** Each tenant wants its own order fields. The team adds `custom_fields jsonb` to `orders`. Writes and display are trivial. Then finance wants \"all orders for cost centre CC-114\" across tenants. The first version used `->>`, and it scanned 8 million rows. They add a `jsonb_path_ops` GIN index and switch the filter to `@>`. When \"cost centre\" turns out to appear in every report, they promote it to a stored generated column with a plain B-tree index.\n\n**Search.** Support's search box moves from `ILIKE` to a stored `tsvector` (name weighted A, notes weighted B) with a GIN index. Names with typos still miss, so they add `pg_trgm` on `customer_name` for a fallback \"did you mean\" query. No new service, and the data is never out of sync with the table.\n\n**Nightly reminders.** The reminder job runs on three ECS tasks. Each night, one wins `pg_try_advisory_xact_lock`, and the others log \"skipped\" and exit. Then a failover drops the winner's connection halfway through. The lock is released, a second task starts, and some customers get two reminders. The fix isn't a better lock. The job writes a `reminder_sent` row with a unique key per booking, so a second run can't send the same reminder twice.\n\n**Live dashboard.** A dashboard needs to update when bookings change. Triggers write each change into an outbox table and call `NOTIFY`. A listener on a dedicated connection wakes up, reads rows newer than the last id it saw, and pushes them to browsers. When the listener's connection drops during a deploy, nothing is lost. On reconnect it runs `LISTEN` first, then reads the outbox from where it left off.\n\nThe same shape appears twice. Postgres gives you a fast, simple primitive. The primitive has an edge. A little code of your own (an idempotency key, an outbox read) covers that edge."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Filtering JSONB with no index.** `->>` filters scan the whole table, and a GIN index does not serve them. Use `@>` with GIN, or a B-tree on the exact expression.\n- **Using NOTIFY as a durable queue.** A listener that is down, restarting or reconnecting misses messages silently. Use a table as the truth and NOTIFY only as a wake-up.\n- **Session-level advisory locks behind a pool.** The lock stays on a pooled connection, and the unlock may run on a different one. Prefer `pg_try_advisory_xact_lock`.\n- **Treating an advisory lock as proof of exclusivity.** A dropped connection frees the lock while your code still runs. Make the work idempotent.\n- **Lock key collisions.** Advisory lock numbers are shared across the whole database. Keep a registry of keys, or hash a descriptive name.\n- **LISTEN through a transaction-mode pooler.** LISTEN needs a session. Give listeners a direct, dedicated connection.\n- **NULL in a tsvector concatenation.** `a || b` is NULL if either side is NULL, so the whole search vector goes empty. Wrap each part in `coalesce`.\n- **Config mismatch in full-text.** Build the vector with `simple` and query with `english`, and stems won't line up. Use the same config on both sides.\n- **Index the query can't use.** An expression index needs the identical expression in the query. A partial index needs a query condition that implies its `WHERE`.\n- **JSONB as a dumping ground.** Once you need joins, constraints and reports on a key, it should be a column. Promote it early.\n- **Huge JSONB documents updated often.** Each update rewrites the whole value. Split out the hot parts."
+    }
+  ],
+  "code": [
+    {
+      "file": "orders.sql",
+      "lang": "sql",
+      "caption": "before: filtering a JSONB field with ->>, nothing for the index to serve",
+      "source": "-- orders.custom_fields is jsonb, no index on it\nselect id, reference\nfrom orders\nwhere custom_fields ->> 'cost_centre' = 'CC-114'\norder by created_at desc\nlimit 50;",
+      "bad": [
+        4
+      ],
+      "good": []
+    },
+    {
+      "file": "orders.sql",
+      "lang": "sql",
+      "caption": "after: containment (@>) plus a GIN index built for it",
+      "source": "-- containment (@>) is what a GIN index can serve\ncreate index orders_custom_fields_gin\n    on orders using gin (custom_fields jsonb_path_ops);\n\nselect id, reference\nfrom orders\nwhere custom_fields @> '{\"cost_centre\": \"CC-114\"}'\norder by created_at desc\nlimit 50;",
+      "bad": [],
+      "good": [
+        2,
+        3,
+        7
+      ]
+    },
+    {
+      "file": "bookings-search.sql",
+      "lang": "sql",
+      "caption": "before: leading-wildcard ILIKE reads every row",
+      "source": "select id, customer_name\nfrom bookings\nwhere customer_name ilike '%smith%'\n   or notes ilike '%smith%'\norder by created_at desc\nlimit 20;",
+      "bad": [
+        3,
+        4
+      ],
+      "good": []
+    },
+    {
+      "file": "bookings-search.sql",
+      "lang": "sql",
+      "caption": "after: stored tsvector, GIN index, ranked websearch query",
+      "source": "alter table bookings\n    add column search tsvector generated always as (\n        setweight(to_tsvector('simple', coalesce(customer_name, '')), 'A') ||\n        setweight(to_tsvector('simple', coalesce(notes, '')), 'B')\n    ) stored;\n\ncreate index bookings_search_gin on bookings using gin (search);\n\nselect id, customer_name, ts_rank(search, q) as rank\nfrom bookings, websearch_to_tsquery('simple', 'smith london') as q\nwhere search @@ q\norder by rank desc\nlimit 20;",
+      "bad": [],
+      "good": [
+        2,
+        3,
+        4,
+        5,
+        7,
+        11
+      ]
+    },
+    {
+      "file": "NightlyInvoiceJob.cs",
+      "lang": "cs",
+      "caption": "before: session lock that blocks, and may unlock on the wrong pooled connection",
+      "source": "await using var conn = await dataSource.OpenConnectionAsync(ct);\nawait new NpgsqlCommand(\"select pg_advisory_lock(7001)\", conn)\n    .ExecuteNonQueryAsync(ct);               // waits in line, then runs the job again\nawait RunNightlyInvoicesAsync(ct);\nawait new NpgsqlCommand(\"select pg_advisory_unlock(7001)\", conn)\n    .ExecuteNonQueryAsync(ct);               // skipped if the job throws",
+      "bad": [
+        2,
+        3,
+        5,
+        6
+      ],
+      "good": []
+    },
+    {
+      "file": "NightlyInvoiceJob.cs",
+      "lang": "cs",
+      "caption": "after: transaction-level try-lock, skip if someone else has it",
+      "source": "await using var conn = await dataSource.OpenConnectionAsync(ct);\nawait using var tx = await conn.BeginTransactionAsync(ct);\n\nawait using var cmd = new NpgsqlCommand(\n    \"select pg_try_advisory_xact_lock(7001)\", conn, tx);   // 7001 = nightly invoices\nvar gotIt = (bool)(await cmd.ExecuteScalarAsync(ct))!;\nif (!gotIt) return;                      // another task is running it: skip\n\nawait RunNightlyInvoicesAsync(conn, tx, ct);\nawait tx.CommitAsync(ct);                // lock released here, or on rollback or crash",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        7,
+        10
+      ]
+    },
+    {
+      "file": "OrderListener.cs",
+      "lang": "cs",
+      "caption": "before: the payload is the work, so a dropped connection loses orders",
+      "source": "await using var conn = new NpgsqlConnection(cs);\nawait conn.OpenAsync(ct);\nconn.Notification += (_, e) =>\n    _ = HandleAsync(JsonSerializer.Deserialize<OrderPlaced>(e.Payload)!);\nawait using (var cmd = new NpgsqlCommand(\"LISTEN order_placed\", conn))\n    await cmd.ExecuteNonQueryAsync(ct);\nwhile (true) await conn.WaitAsync(ct);   // connection drops? those orders are gone",
+      "bad": [
+        3,
+        4,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "OrderListener.cs",
+      "lang": "cs",
+      "caption": "after: NOTIFY is the doorbell, the outbox table is the truth, reconnect resyncs",
+      "source": "while (!ct.IsCancellationRequested)\n{\n    try\n    {\n        await using var conn = new NpgsqlConnection(listenCs);   // dedicated, no pooler\n        await conn.OpenAsync(ct);\n        await using (var cmd = new NpgsqlCommand(\"LISTEN order_placed\", conn))\n            await cmd.ExecuteNonQueryAsync(ct);                  // listen first, then catch up\n        while (true)\n        {\n            await DrainOutboxAsync(ct);   // read unprocessed rows from the table\n            await conn.WaitAsync(ct);     // sleep until the doorbell rings\n        }\n    }\n    catch (NpgsqlException) { await Task.Delay(TimeSpan.FromSeconds(2), ct); }\n}",
+      "bad": [],
+      "good": [
+        7,
+        8,
+        11,
+        12,
+        15
+      ]
+    }
+  ],
+  "soundbite": "I'd use JSONB for data that's sparse, varies per tenant, or that I mostly store and read whole: custom fields, third-party payloads, audit diffs. Once I'm filtering, joining or constraining on a key all the time, it earns a real column, and a stored generated column is an easy way to promote it."
+}

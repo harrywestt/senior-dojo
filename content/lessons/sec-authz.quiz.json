@@ -1,0 +1,128 @@
+{
+  "monster": {
+    "name": "The Skeleton Key Fiend",
+    "taunt": "Your lock checks I live in the building. It never asks which flat is mine."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "situation": "Incident",
+      "prompt": "After a deploy, staff at every customer see the bookings of whichever tenant hit the API first after the restart. Restarting the service hands the bug to a different tenant. Click the line that causes it.",
+      "code": {
+        "file": "Data/AppDbContext.cs",
+        "lang": "cs",
+        "source": "public sealed class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext tenant)\n    : DbContext(options)\n{\n    public DbSet<Booking> Bookings => Set<Booking>();\n    private Guid CurrentTenantId => tenant.TenantId;\n\n    protected override void OnModelCreating(ModelBuilder modelBuilder)\n    {\n        var tenantId = tenant.TenantId;\n        modelBuilder.Entity<Booking>()\n            .HasQueryFilter(b => b.TenantId == tenantId);\n    }\n}"
+      },
+      "answerLine": 9,
+      "explanation": "EF Core builds the model once and caches it for every later context. Line 9 copies the first request's tenant ID into a local variable. The filter lambda captures that variable, so its value is fixed into the cached model for good. EF only treats a value as a per-query parameter when the filter reads a member of the DbContext, such as CurrentTenantId on line 5. Write the filter as b.TenantId == CurrentTenantId. Then add a test that runs two contexts with different tenants against one model."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A pen test found that a manager could edit another customer's Risk by changing the ID in PUT /risks/{id}. This handler protects that endpoint. What's the fix?",
+      "code": {
+        "file": "Auth/EditRiskHandler.cs",
+        "lang": "cs",
+        "source": "public sealed class EditRiskHandler\n    : AuthorizationHandler<EditRiskRequirement, Risk>\n{\n    protected override Task HandleRequirementAsync(\n        AuthorizationHandlerContext context, EditRiskRequirement req, Risk risk)\n    {\n        if (context.User.HasClaim(\"permissions\", \"risks:manage\"))\n            context.Succeed(req);\n        else if (risk.OwnerId == context.User.FindFirstValue(\"sub\"))\n            context.Succeed(req);\n        return Task.CompletedTask;\n    }\n}"
+      },
+      "options": [
+        "Call context.Fail() in a final else branch so the default is an explicit deny",
+        "Require risk.TenantId to match the caller's org claim before either branch can succeed",
+        "Swap the permission claim check for User.IsInRole(\"Admin\") so fewer people hold the power",
+        "Switch Risk IDs from ints to GUIDs so neighbouring IDs can't be guessed"
+      ],
+      "answer": 1,
+      "explanation": "risks:manage means 'can manage risks in my own organisation'. The handler reads it as 'can manage any risk anywhere'. The handler checks the role but not who the resource belongs to. Make the tenant match a gate that must pass before either branch runs. Then add a test where a manager from tenant A tries to edit a risk from tenant B and is refused. Keep the EF filter and RLS as well, so one missed check doesn't expose data on its own.",
+      "tempting": "If no handler calls Succeed, the request is already denied, so Fail() changes nothing here. The hole is the manage branch, which succeeds whatever tenant the risk belongs to. GUIDs only make IDs harder to guess. An ID that leaks in a log or an email still works."
+    },
+    {
+      "type": "multi",
+      "situation": "Code review",
+      "prompt": "This Lambda sends invoice reminders from an SQS queue. It runs with no HTTP request, so the tenant context is empty. Someone added IgnoreQueryFilters() to stop it throwing. Which changes would you require before merging? Select all that apply.",
+      "code": {
+        "file": "Reminders/ReminderFunction.cs",
+        "lang": "cs",
+        "source": "public async Task Handle(SQSEvent evt, ILambdaContext ctx)\n{\n    foreach (var record in evt.Records)\n    {\n        var msg = JsonSerializer.Deserialize<ReminderDue>(record.Body)!;\n        await using var scope = services.CreateAsyncScope();\n        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();\n        var invoice = await db.Invoices\n            .IgnoreQueryFilters()\n            .SingleAsync(i => i.Id == msg.InvoiceId);\n        await notifier.SendReminder(invoice);\n    }\n}"
+      },
+      "options": [
+        "Give the Lambda a service token with an admin role so the authorisation policies pass",
+        "Add TenantId to the ReminderDue message and set the scoped tenant context before resolving the DbContext",
+        "Connect as the table owner so Postgres RLS can't block the job",
+        "Remove IgnoreQueryFilters() once the tenant context is set, so a wrong InvoiceId finds nothing",
+        "Set app.tenant_id on the connection for each message so RLS checks this job too"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "A background job needs a tenant just as much as a web request. It just can't get one from a token. So the tenant has to travel with the message. Set it in the new scope before anything resolves the DbContext. Then the EF filter and RLS protect the job the same way they protect a request. A corrupted or replayed message then finds nothing, instead of emailing another customer's invoice to the wrong person. An admin token or the table-owner role do the opposite. They switch the safety layers off for exactly the code nobody watches."
+    },
+    {
+      "type": "match",
+      "situation": "Design choice",
+      "prompt": "Match each requirement in a B2B bookings platform to the authorisation approach that fits it best.",
+      "pairs": [
+        {
+          "left": "Only staff in the Finance group may issue refunds",
+          "right": "RBAC: a role or permission check in a policy"
+        },
+        {
+          "left": "Refunds over £5,000 need an approver in the same region, during business hours",
+          "right": "ABAC: a rule over user, resource and environment attributes"
+        },
+        {
+          "left": "Anyone a venue folder is shared with can view bookings in all its subfolders",
+          "right": "ReBAC: relationship tuples in OpenFGA, Zanzibar-style"
+        },
+        {
+          "left": "No query, report or raw SQL may ever return another customer's rows",
+          "right": "Postgres row-level security keyed on a session tenant setting"
+        }
+      ],
+      "explanation": "RBAC (role-based access) is right when the question is just 'what job does this person do?'. ABAC (attribute-based access) is for rules that depend on facts about the user, the resource or the moment: amount, region, time of day. ReBAC (relationship-based access) is for permissions that follow a graph, such as sharing and inheritance. You don't want to recalculate those in SQL on every request. Google's Zanzibar paper is the model for this, and OpenFGA is an open-source version of it. RLS is different. It isn't a way to make app decisions. It's the database's last line of defence, so it catches code paths you forgot."
+    },
+    {
+      "type": "order",
+      "situation": "Predict",
+      "prompt": "A user calls PUT /risks/42 in a pooled multi-tenant API. Put these in the order they happen.",
+      "items": [
+        "JWT bearer middleware validates the Auth0 token's signature, issuer and audience",
+        "Tenant middleware copies the org_id claim into the scoped ITenantContext",
+        "The endpoint policy checks the caller holds the risks:edit permission",
+        "EF Core translates the Risk lookup with WHERE tenant_id = @tenant appended",
+        "Postgres RLS filters the rows again using current_setting('app.tenant_id')",
+        "The resource-based handler compares the loaded Risk's owner with the caller's sub"
+      ],
+      "explanation": "Authentication comes first. It proves who the caller is. Next, the token's org claim becomes the tenant context for the request. A cheap policy then rejects callers without the permission before you touch the database. The load goes through two independent filters, EF's in the app and RLS in the database. So a risk from another tenant comes back as nothing, which means a 404, never a 403. Only then can the resource handler check ownership, because it needs the loaded row to do it."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "You have 400 small customers on one shared Postgres. A new enterprise customer needs EU-only data, its own encryption key, and no noisy neighbours. What do you propose?",
+      "options": [
+        "Move every customer to its own database and AWS account so all tenants are treated the same",
+        "Keep everyone pooled and rely on RLS, since it already guarantees the enterprise's data is isolated",
+        "Move all 400 to a schema per tenant in the shared cluster, then put the enterprise in a schema too",
+        "Keep the 400 pooled with RLS and put the enterprise in a dedicated silo: its own EU RDS and KMS key"
+      ],
+      "answer": 3,
+      "explanation": "Tenancy models are a spectrum. Pool means shared tables with a tenant_id column. Bridge means a schema or database per tenant on shared infrastructure. Silo means dedicated infrastructure. Most SaaS products end up mixing them. Pooling is cheap and easy to run for the long tail of small customers. A silo is the only option that really meets residency, separate keys and no noisy neighbours, and one large contract can pay for it. The cost is a deployment pipeline that can provision a stack per tenant. Your tenant context then has to route to the right database, not just filter rows.",
+      "tempting": "RLS isolates rows, but it doesn't touch the other requirements. The enterprise still shares CPU, IO, the encryption key and the region with everyone else. Siloing all 400 small customers would multiply your running costs and migrations by 400 for no gain."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Write a resource-based authorisation handler: a user can edit a Risk only if the Risk is in the same tenant (org_id claim) AND they own it (sub claim) or hold the risks:manage permission. Register it as a policy. Write xUnit tests that cover: an owner in the same tenant (allowed), a manager in the same tenant (allowed), a non-owner without the permission (denied), and the IDOR case, where a manager or the 'owner' sub from another tenant tries to edit (denied). Bonus: a test where the org_id claim is missing.",
+    "starter": "using System.Security.Claims;\nusing Microsoft.AspNetCore.Authorization;\nusing Xunit;\n\npublic sealed record Risk(Guid Id, Guid TenantId, string OwnerId, string Title);\n\npublic sealed class EditRiskRequirement : IAuthorizationRequirement;\n\npublic sealed class EditRiskHandler : AuthorizationHandler<EditRiskRequirement, Risk>\n{\n    protected override Task HandleRequirementAsync(\n        AuthorizationHandlerContext context, EditRiskRequirement requirement, Risk risk)\n    {\n        // TODO\n        return Task.CompletedTask;\n    }\n}\n\n// Program.cs — register the policy and handler\n// builder.Services.AddAuthorizationBuilder()\n//     .AddPolicy(\"risks:edit\", ...);\n\npublic class EditRiskHandlerTests\n{\n    private static readonly Guid TenantA = Guid.NewGuid();\n    private static readonly Guid TenantB = Guid.NewGuid();\n\n    private static ClaimsPrincipal User(Guid? tenantId, string sub, params string[] permissions)\n    {\n        var claims = new List<Claim> { new(\"sub\", sub) };\n        if (tenantId is { } t) claims.Add(new(\"org_id\", t.ToString()));\n        claims.AddRange(permissions.Select(p => new Claim(\"permissions\", p)));\n        return new ClaimsPrincipal(new ClaimsIdentity(claims, \"test\"));\n    }\n\n    private static async Task<bool> CanEdit(ClaimsPrincipal user, Risk risk)\n    {\n        var requirement = new EditRiskRequirement();\n        var context = new AuthorizationHandlerContext([requirement], user, risk);\n        await new EditRiskHandler().HandleAsync(context);\n        return context.HasSucceeded;\n    }\n\n    // TODO: tests\n}",
+    "rubric": [
+      "Tenant match is a hard gate checked before ownership or permission, so no branch can succeed across tenants (5)",
+      "Owner OR risks:manage logic is correct and reads sub, org_id and permissions claims safely (3)",
+      "A missing or unparseable org_id claim denies access rather than throwing or allowing (2)",
+      "Policy registered via AddAuthorizationBuilder/AddPolicy and handler registered in DI; usage via IAuthorizationService.AuthorizeAsync(user, risk, \"risks:edit\") shown or described (3)",
+      "Happy-path tests: same-tenant owner allowed, same-tenant manager allowed, same-tenant non-owner denied (3)",
+      "IDOR tests: other-tenant manager denied AND other-tenant user with a matching sub denied (4)"
+    ],
+    "max": 20
+  }
+}

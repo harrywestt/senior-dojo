@@ -1,0 +1,132 @@
+{
+  "monster": {
+    "name": "The Wristband Forger",
+    "taunt": "One gold band with 'ALL AREAS' scrawled on it, and nobody at the gate ever checks the small print."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A colleague opens a PR for a new ETL Lambda. It only needs to read CSVs under imports/orders/ in one bucket. What do you ask for before approving?",
+      "code": {
+        "file": "iam_etl.tf",
+        "lang": "hcl",
+        "source": "data \"aws_iam_policy_document\" \"etl\" {\n  statement {\n    effect    = \"Allow\"\n    actions   = [\"s3:*\"]\n    resources = [\"*\"]\n  }\n}\n\nresource \"aws_iam_role_policy\" \"etl\" {\n  role   = aws_iam_role.etl_lambda.id\n  policy = data.aws_iam_policy_document.etl.json\n}"
+      },
+      "options": [
+        "Approve it. Only this function can assume the execution role, so the blast radius is already small.",
+        "Keep s3:* but set resources to the bucket ARN, so it can't touch any other bucket.",
+        "Keep the statement, and add an explicit Deny on s3:DeleteObject and s3:PutBucketPolicy.",
+        "Use s3:GetObject on bucket/imports/orders/*, plus s3:ListBucket on the bucket with an s3:prefix condition."
+      ],
+      "answer": 3,
+      "explanation": "Least privilege means naming the exact actions and the exact resources. Reading needs s3:GetObject on the object ARNs (bucket/imports/orders/*). Listing is a bucket-level action, so it goes on the bucket ARN, and the s3:prefix condition limits it to that folder. If the function's code is compromised, or it has a bug, it can now read one prefix and nothing more.",
+      "tempting": "Narrowing to the bucket ARN feels like the fix, but s3:* still allows deleting objects and rewriting the bucket policy. It also breaks the function: object actions like GetObject need bucket/* in the resource, not the bare bucket ARN."
+    },
+    {
+      "type": "spot",
+      "prompt": "Incident: a workflow in a different repository in your GitHub organisation assumed your production deploy role and ran terraform apply. The OIDC provider is set up correctly. Click the line that lets this happen.",
+      "code": {
+        "file": "github_oidc.tf",
+        "lang": "hcl",
+        "source": "data \"aws_iam_policy_document\" \"gha_deploy_trust\" {\n  statement {\n    actions = [\"sts:AssumeRoleWithWebIdentity\"]\n    principals {\n      type        = \"Federated\"\n      identifiers = [aws_iam_openid_connect_provider.github.arn]\n    }\n    condition {\n      test     = \"StringLike\"\n      variable = \"token.actions.githubusercontent.com:sub\"\n      values   = [\"repo:acme-saas/*\"]\n    }\n  }\n}"
+      },
+      "answerLine": 11,
+      "explanation": "The trust policy decides who is allowed to put on this role. GitHub's OIDC token carries a 'sub' (subject) claim such as repo:acme-saas/billing-api:environment:production. A wildcard after the organisation name means every repo in the org, on any branch, matches. Pin the subject to one repo plus one environment or branch, e.g. repo:acme-saas/billing-api:environment:production, and use StringEquals. Also check the aud claim is sts.amazonaws.com."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A Lambda role has report_writer attached as its policy and dev_boundary set as its permissions boundary. There is no bucket policy and no SCP involved. The function calls PutObject, then DeleteObject, on acme-reports/2026/11/old.csv. What happens?",
+      "code": {
+        "file": "report_role.tf",
+        "lang": "hcl",
+        "source": "data \"aws_iam_policy_document\" \"report_writer\" {\n  statement {\n    actions   = [\"s3:*\"]\n    resources = [\"arn:aws:s3:::acme-reports/*\"]\n  }\n}\n\ndata \"aws_iam_policy_document\" \"dev_boundary\" {\n  statement {\n    actions   = [\"s3:GetObject\", \"s3:PutObject\"]\n    resources = [\"arn:aws:s3:::acme-reports/*\"]\n  }\n}"
+      },
+      "options": [
+        "Both succeed. The policy grants s3:*, and nothing explicitly denies DeleteObject.",
+        "Both fail. A boundary replaces the role's policies, and a boundary can't grant anything on its own.",
+        "Put succeeds. Delete is refused, because the action has to be allowed by both the policy and the boundary.",
+        "Put succeeds. Delete is refused with an explicit deny that comes from the boundary."
+      ],
+      "answer": 2,
+      "explanation": "A permissions boundary is a ceiling. It never grants anything itself. For a call to go through, it must be allowed by the identity policy AND fall inside the boundary. PutObject passes both checks. DeleteObject passes the policy but isn't listed in the boundary, so it is refused. That refusal is an implicit deny: nothing allowed it. SCPs (service control policies, set at the AWS Organizations level) work the same way, one level up.",
+      "tempting": "'Nothing explicitly denies it' is the right instinct for a single policy. But a boundary that leaves an action out denies it just as firmly as a Deny statement would. The only difference is the wording in the error message."
+    },
+    {
+      "type": "order",
+      "prompt": "A Lambda in account A (111111111111) must read a bucket in account B (222222222222) by assuming a role. Put these steps in the order they should be done or will happen.",
+      "items": [
+        "In account B, create reader role with a trust policy naming account A's Lambda execution role ARN as principal",
+        "In account B, attach a policy to reader role allowing s3:GetObject on the one bucket prefix",
+        "In account A, grant the Lambda execution role sts:AssumeRole on account B's reader role ARN",
+        "At runtime, the Lambda calls STS AssumeRole and receives temporary credentials",
+        "The Lambda calls s3:GetObject in account B using the temporary credentials",
+        "The session expires and the SDK assumes the role again for fresh credentials"
+      ],
+      "explanation": "Cross-account access needs both sides to agree. Account B says who may wear its wristband (the trust policy) and what that band opens (the permissions policy). Account A says its Lambda is allowed to ask for that band (sts:AssumeRole on the role ARN). Only then can STS hand out short-lived credentials. Those credentials expire on their own, which is the point: there's no long-lived key that could leak."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the IAM mechanism you'd reach for.",
+      "pairs": [
+        {
+          "left": "No one in any workload account, admins included, may stop CloudTrail",
+          "right": "Service control policy (SCP) on the organisational unit"
+        },
+        {
+          "left": "Developers may create roles for their own Lambdas without granting more than they hold",
+          "right": "Permissions boundary required on any role they create"
+        },
+        {
+          "left": "Only one specific S3 bucket's events may invoke the import Lambda",
+          "right": "Resource-based policy on the Lambda with an aws:SourceArn condition"
+        },
+        {
+          "left": "Your ECS service's application code needs to receive messages from one SQS queue",
+          "right": "ECS task role (not the task execution role)"
+        }
+      ],
+      "explanation": "An SCP caps every principal in an account, including admins, so it suits org-wide guardrails. A permissions boundary lets you delegate role creation without people escalating their own access. A resource-based policy lives on the thing being called, and aws:SourceArn stops another bucket (or another account) from invoking your function: this is the 'confused deputy' problem. On ECS, the execution role is what the ECS agent uses to pull images and write logs. Your application code uses the task role."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're removing the long-lived AWS access keys that a GitHub Actions deploy pipeline uses and moving to OIDC. Which steps belong in the migration? Select all that apply.",
+      "code": {
+        "file": ".github/workflows/deploy.yml",
+        "lang": "yaml",
+        "source": "permissions:\n  id-token: write\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n        with:\n          role-to-assume: arn:aws:iam::222222222222:role/gha-deploy-prod\n          aws-region: eu-west-2"
+      },
+      "options": [
+        "Register GitHub's OIDC provider (token.actions.githubusercontent.com) in the AWS account",
+        "Pin the role's trust policy sub claim to this repo and the production environment",
+        "Grant id-token: write in the workflow, so the job can request an OIDC token",
+        "Keep the old access keys in GitHub secrets as a fallback in case OIDC breaks",
+        "Deactivate the CI IAM user's keys after a clean deploy, then delete the keys and the user",
+        "Raise the role's maximum session duration to 12 hours so long deploys never fail"
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "explanation": "OIDC (OpenID Connect) swaps a stored secret for a short-lived token that GitHub signs for each run. AWS has to trust that token issuer. The role has to trust only your repo and environment. The workflow has to be allowed to request a token. Then the old keys have to actually go, or nothing has been fixed. Deactivate them first so you can roll back quickly, then delete them. Keeping them 'as a fallback' leaves the exact risk you set out to remove. The default one-hour session covers almost every deploy; a 12-hour session just widens the window if a token leaks."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Write a least-privilege IAM policy as a Terraform aws_iam_policy_document for an ETL Lambda. It reads objects under one S3 prefix, reads one Secrets Manager secret, connects to one RDS Postgres instance as one database user via IAM auth, and writes logs to its own CloudWatch log group. Put a one-line comment above each statement saying why it's needed. Bonus: add the role's trust policy for lambda.amazonaws.com.",
+    "starter": "variable \"bucket_name\"    { type = string } # \"acme-etl-landing\"\nvariable \"prefix\"         { type = string } # \"imports/orders/\"\nvariable \"secret_arn\"     { type = string }\nvariable \"db_resource_id\" { type = string } # e.g. \"db-ABCDEFGHIJKL0123\"\nvariable \"db_user\"        { type = string } # \"etl_reader\"\nvariable \"function_name\"  { type = string }\n\ndata \"aws_caller_identity\" \"current\" {}\ndata \"aws_region\" \"current\" {}\n\ndata \"aws_iam_policy_document\" \"etl\" {\n  # TODO: S3 read on one prefix\n  # TODO: read one secret\n  # TODO: RDS IAM auth for one db user\n  # TODO: CloudWatch Logs for this function only\n}\n\nresource \"aws_iam_policy\" \"etl\" {\n  name   = \"${var.function_name}-least-privilege\"\n  policy = data.aws_iam_policy_document.etl.json\n}",
+    "rubric": [
+      "s3:GetObject scoped to arn:aws:s3:::bucket/prefix* only, with no s3:* (3)",
+      "s3:ListBucket, if used, on the bucket ARN with an s3:prefix condition limited to the prefix (2)",
+      "secretsmanager:GetSecretValue on the single secret ARN; kms:Decrypt, if added, scoped with a kms:ViaService condition (3)",
+      "rds-db:connect on arn:aws:rds-db:<region>:<account>:dbuser:<db_resource_id>/<db_user>, not on the RDS instance ARN (4)",
+      "logs:CreateLogStream and logs:PutLogEvents scoped to the /aws/lambda/<function_name> log group ARN (3)",
+      "No wildcard actions, and no Resource \"*\" anywhere it can be avoided (2)",
+      "Each statement has a short justification, and/or a trust policy for lambda.amazonaws.com with an aws:SourceAccount condition (3)"
+    ],
+    "max": 20
+  }
+}

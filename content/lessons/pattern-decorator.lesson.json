@@ -1,0 +1,84 @@
+{
+  "oneLiner": "A decorator is a class that implements the same interface as the thing it wraps, so you can add caching, timing or retries at wiring time without touching the original class or its callers.",
+  "onTheJob": [
+    {
+      "title": "The controls page is slow and everyone wants a cache",
+      "story": "The controls library is read about thirty times per page load, and it barely changes. Someone suggests injecting `IMemoryCache` into `ControlRepository`. That repository has fourteen callers and a wall of tests, and each of those tests now needs a cache set up just to check business logic. You want the cache without opening that class."
+    },
+    {
+      "title": "Support asks what we sent to the payment provider",
+      "story": "The provider returns the odd 502, and support wants to know what was sent, what came back and how long it took. Three HTTP clients log in three different ways, and a fourth was added last month with no logging at all. You need one place that sees every outgoing call."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What an interface is.** An interface is a promise about what you can call, with nothing about how it's done.\n\n```cs\npublic interface IControlRepository\n{\n    Task<Control?> GetByCodeAsync(string code, CancellationToken ct);\n}\n```\n\nA caller holding an `IControlRepository` knows it can ask for a control by code. It has no idea whether the answer comes from Postgres, a dictionary or a test fake. That ignorance is what makes everything below possible.\n\n**Wrapping.** Think of a coffee shop. An espresso costs £2.00. Milk is something that is also a coffee, holds another coffee, asks it for its price and adds 50p. Syrup does the same, adding 30p.\n\n| What you order | Built as | Price |\n|---|---|---|\n| Espresso | `Espresso` | £2.00 |\n| Espresso with milk | `Milk(Espresso)` | £2.00 + £0.50 = £2.50 |\n| Espresso, milk and syrup | `Syrup(Milk(Espresso))` | £2.50 + £0.30 = £2.80 |\n\nThe till only sees \"a coffee\". Every layer is itself a coffee, so layers stack. Wrapping an object in another object that has the same interface, to add behaviour, is the **decorator pattern**.\n\n**Cross-cutting concerns.** Take a repository method, \"get control by code\". Everyone also wants it cached, timed, retried, logged and permission-checked. None of that is the repository's job, and the same needs turn up in dozens of other classes. That's why they're called **cross-cutting concerns**: they cut across the codebase instead of sitting in one place.\n\nPut them inside the repository and one method ends up doing three jobs (see the first code block). Put each in its own decorator and you get three small classes that each do one thing.\n\n**Order.** Layers run outside in, and results come back inside out. So the order changes what each layer sees. Here is a timing layer and a cache layer around a repository, on a cache hit:\n\n| Chain (outer → inner) | What the timer records on a hit |\n|---|---|\n| Timing → Cache → Repository | 0.1 ms. It measures what the caller feels. |\n| Cache → Timing → Repository | Nothing. The cache answers before the timer is reached. |\n\n**Composition over inheritance.** You could instead subclass: `CachedRepository : Repository`, `TimedRepository : Repository`, then `CachedTimedRepository`... Three behaviours means seven combinations, all fixed at compile time. Wrapping means holding the inner object as a field (that's **composition**, building from parts you hold) and picking the layers and their order when the app starts. \"Has a\" beats \"is a\" for adding behaviour.\n\n**The DI container.** The dependency injection (DI) container is the part of ASP.NET Core that builds your objects and hands them out. You register \"when someone asks for `IControlRepository`, build this class\". Decorating just means registering \"build this class, then wrap it in that one\"."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The shape.** A decorator follows three rules. It implements the same interface as the thing it wraps. It takes an inner instance of that interface in its constructor. Every method does its extra work, then calls `inner` (or skips it, as a cache hit does). The caching decorator in the code below is the whole pattern.\n\n**What it's good for.** Anything that wraps a call: caching, retries, logging, metrics, authorisation. Each one runs before the call, after it, or instead of it.\n\n**Order is a design decision.** The outermost layer sees the call first and the result last. Three rules of thumb:\n\n- Timing goes outermost, so it measures what the caller experiences.\n- Authorisation goes outside the cache. Otherwise a cached answer slips past the permission check.\n- Retry wraps the raw call, and only for calls that are safe to repeat.\n\n**Registering them.** Scrutor is a small library that adds `Decorate` to the .NET DI container. Each `Decorate` call wraps whatever is registered at that moment, so the last one is the outermost. Without Scrutor you build the chain by hand in a factory lambda. Both are in the wiring code block below.\n\n**The same idea elsewhere in .NET.** MediatR is a library that sends a request object to a handler. A **pipeline behaviour** is a decorator around every handler at once. One generic class covers all requests:\n\n```cs\npublic sealed class TimingBehaviour<TRequest, TResponse>(ILogger<TimingBehaviour<TRequest, TResponse>> log)\n    : IPipelineBehavior<TRequest, TResponse> where TRequest : notnull\n{\n    public async Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken ct)\n    {\n        var sw = Stopwatch.StartNew();\n        try { return await next(); }\n        finally { log.LogInformation(\"{Request} took {Ms}ms\", typeof(TRequest).Name, sw.ElapsedMilliseconds); }\n    }\n}\n// c.AddOpenBehavior(typeof(TimingBehaviour<,>));  first registered = outermost\n```\n\nFor outgoing HTTP, the decorator is a `DelegatingHandler`. It wraps `HttpClient`'s send step, and `base.SendAsync` is \"call inner\":\n\n```cs\npublic sealed class LoggingHandler(ILogger<LoggingHandler> log) : DelegatingHandler\n{\n    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)\n    {\n        var sw = Stopwatch.StartNew();\n        var res = await base.SendAsync(req, ct);\n        log.LogInformation(\"{Method} {Uri} -> {Status} in {Ms}ms\", req.Method, req.RequestUri, (int)res.StatusCode, sw.ElapsedMilliseconds);\n        return res;\n    }\n}\n// services.AddHttpClient<PaymentsClient>().AddHttpMessageHandler<LoggingHandler>();\n```\n\n**Decorator vs Proxy vs Middleware.** They look alike: each wraps something and passes the call on.\n\n- A **decorator** adds behaviour to an object behind an interface. You usually receive the inner object.\n- A **proxy** controls access to the object: lazy loading, a stand-in for a remote service, a permission gate. It often creates or owns the inner object itself. The shape is the same, but the intent is different. Libraries like Castle DynamicProxy generate proxies at runtime for every method.\n- **Middleware** is the same wrap-and-call-`next` idea, but around an HTTP request instead of an object. ASP.NET Core's pipeline is middleware. It isn't tied to a typed interface, so it suits things that apply to every request, like auth or correlation IDs."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use it:**\n\n- The same stopwatch, try/catch or cache lines are pasted into many methods.\n- A class's constructor has grown `IMemoryCache`, `ILogger` and a retry policy, and none of them are about the domain.\n- Tests for business logic have to set up a cache just to run.\n- You want different behaviour per environment: no cache locally, extra logging in staging.\n\n**When something simpler is enough:**\n\n- One method in one place. Write the cache lookup inline. A decorator would be more code than the problem.\n- The framework already does it. For HTTP retries and timeouts, `Microsoft.Extensions.Http.Resilience` (built on Polly, a resilience library) beats a hand-rolled retry decorator. For caching, `HybridCache` handles the case where fifty requests miss at once and only one should load. ASP.NET output caching covers whole responses.\n- The interface is huge. A decorator must forward every method, so a 15-method interface means 15 forwarding methods. Narrow interfaces first.\n\n**What seniors argue about:**\n\n- **Hidden behaviour.** Someone reading `ControlRepository` can't see that it's cached. The answer is naming (`CachingControlRepository`) and one obvious place where the chain is wired.\n- **Pipeline behaviours versus explicit calls.** Behaviours are tidy, but a validation step that runs \"somewhere in the pipeline\" is harder to follow than a visible call.\n- **How many layers is too many.** Two or three is fine. Six and nobody can say what runs when."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B compliance product has a controls library: roughly two thousand rows per tenant, read on every page and almost never changed. Postgres is coping, but the settings page makes thirty reads per load and p95 is creeping up.\n\nThe team adds a `CachingControlRepository` and a `TimingControlRepository`. Neither touches `ControlRepository`, and none of the fourteen callers change. The first version of the cache keyed on `control:{code}` alone. Codes like `AC-1` exist in every tenant, and tenants can override the text. In staging, tenant B briefly saw tenant A's wording, because the EF Core query filter scoped the database read per tenant but the cache key knew nothing about tenants.\n\nThe fix is one line: the tenant ID goes into the key. The team also writes the two-tenant test shown below. It would have caught the bug before staging.\n\nWiring puts Timing outermost, so the metric reflects what callers feel, hits included. Cache hits show up at around 0.1 ms and misses at around 8 ms. On the dashboard they can see the hit rate by comparing the two bands. A line at startup logs the chain, `Timing → Caching → ControlRepository`, so whoever debugs this at 2am doesn't have to read the DI setup.\n\nThe payments client gets the same treatment with a `LoggingHandler`. Support now has one log shape for every outgoing call."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Cache key missing the tenant.** The same applies to anything else that changes the answer: the user's permissions, locale, an \"include archived\" flag. Test with two tenants and assert the inner repository was called for both.\n- **Cache outside authorisation.** A cached answer bypasses the permission check for whoever asks second. Authorisation goes outside the cache, or the key must include the permissions.\n- **Chains that are hard to debug.** Every layer adds a forwarding frame to stack traces and another place to step through. Keep to one concern per decorator, name them plainly, keep the layers few, and log the chain at startup.\n- **Retrying calls that aren't safe to repeat.** A retry decorator around a payment charge can charge twice. Retry only idempotent calls (ones where doing it twice has the same effect as once), or use an idempotency key.\n- **Mismatched lifetimes.** A singleton decorator wrapping a scoped repository holds a stale `DbContext` for the life of the app. The decorator's lifetime must not outlive the inner's. Scrutor preserves the original registration's lifetime.\n- **Reads cached, writes forgotten.** If the interface has `Save` or `Delete` too, the caching decorator must invalidate on them. Otherwise users read stale data for the whole TTL (time to live, how long an entry is kept).\n- **Wrong order, silently.** Nothing fails to compile. Retry outside timing records one long call, and cache outside timing never measures hits. Put the order under a test or a startup log."
+    }
+  ],
+  "code": [
+    {
+      "file": "ControlRepository.cs",
+      "lang": "cs",
+      "caption": "before: caching and timing baked into the repository. The key ignores the tenant, so one tenant's cached control can be served to another.",
+      "source": "public sealed class ControlRepository(AppDbContext db, IMemoryCache cache) : IControlRepository\n{\n    public async Task<Control?> GetByCodeAsync(string code, CancellationToken ct)\n    {\n        if (cache.TryGetValue($\"control:{code}\", out Control? hit))\n            return hit;\n\n        var sw = Stopwatch.StartNew();\n        var control = await db.Controls.FirstOrDefaultAsync(c => c.Code == code, ct);\n        Console.WriteLine($\"GetByCodeAsync took {sw.ElapsedMilliseconds}ms\");\n        cache.Set($\"control:{code}\", control, TimeSpan.FromMinutes(5));\n        return control;\n    }\n}",
+      "bad": [
+        5,
+        8,
+        10,
+        11
+      ],
+      "good": []
+    },
+    {
+      "file": "CachingControlRepository.cs",
+      "lang": "cs",
+      "caption": "after: a decorator. Same interface, wraps an inner repository, tenant in the key, TTL in one place.",
+      "source": "public sealed class CachingControlRepository(\n    IControlRepository inner, IMemoryCache cache, ITenantContext tenant) : IControlRepository\n{\n    private static readonly TimeSpan Ttl = TimeSpan.FromMinutes(5);\n\n    public async Task<Control?> GetByCodeAsync(string code, CancellationToken ct)\n    {\n        var key = $\"control:{tenant.TenantId}:{code}\";\n        return await cache.GetOrCreateAsync(key, entry =>\n        {\n            entry.AbsoluteExpirationRelativeToNow = Ttl;\n            return inner.GetByCodeAsync(code, ct);\n        });\n    }\n}",
+      "bad": [],
+      "good": [
+        8,
+        12
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after: wiring. Two ways to build Timing → Caching → ControlRepository. Use one, not both.",
+      "source": "builder.Services.AddMemoryCache();\nbuilder.Services.AddScoped<IControlRepository, ControlRepository>();\n\n// Scrutor: each Decorate wraps what's registered so far. Last = outermost.\nbuilder.Services.Decorate<IControlRepository, CachingControlRepository>();\nbuilder.Services.Decorate<IControlRepository, TimingControlRepository>();\n\n// Or without Scrutor: build the chain by hand.\nbuilder.Services.AddScoped<ControlRepository>();\nbuilder.Services.AddScoped<IControlRepository>(sp =>\n    new TimingControlRepository(\n        new CachingControlRepository(\n            sp.GetRequiredService<ControlRepository>(),\n            sp.GetRequiredService<IMemoryCache>(),\n            sp.GetRequiredService<ITenantContext>()),\n        sp.GetRequiredService<ILogger<TimingControlRepository>>()));",
+      "bad": [],
+      "good": [
+        5,
+        6
+      ]
+    },
+    {
+      "file": "CachingControlRepositoryTests.cs",
+      "lang": "cs",
+      "caption": "after: a test proving the cache hit, and that a different tenant is a miss.",
+      "source": "[Fact]\npublic async Task Second_call_for_same_tenant_hits_cache_other_tenant_misses()\n{\n    var inner = new CountingControlRepository();\n    var tenant = new FakeTenantContext(\"acme\");\n    var sut = new CachingControlRepository(inner, new MemoryCache(new MemoryCacheOptions()), tenant);\n\n    await sut.GetByCodeAsync(\"AC-1\", default);\n    await sut.GetByCodeAsync(\"AC-1\", default);\n    Assert.Equal(1, inner.Calls);\n\n    tenant.TenantId = \"globex\";\n    await sut.GetByCodeAsync(\"AC-1\", default);\n    Assert.Equal(2, inner.Calls);\n}",
+      "bad": [],
+      "good": [
+        10,
+        14
+      ]
+    }
+  ],
+  "soundbite": "I'd write a caching decorator and a timing decorator that each implement the repository interface and wrap an inner one, then register them in DI as Timing → Caching → the real repository. The repository and its callers don't change, and I'd put the tenant in the cache key and prove the hit with a counting fake in a test."
+}

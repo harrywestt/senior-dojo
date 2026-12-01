@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Points Failure",
+    "taunt": "Four trains, one track, and you've already dropped the column the last one is still reading."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "The pipeline runs this migration and then starts a rolling ECS deploy. For about four minutes, a share of requests fail with 'column treatment_notes does not exist'. What should change so the next schema split doesn't do this?",
+      "code": {
+        "file": "Migrations/20261120_SplitRiskTreatments.cs",
+        "lang": "cs",
+        "source": "public partial class SplitRiskTreatments : Migration\n{\n    protected override void Up(MigrationBuilder mb)\n    {\n        mb.CreateTable(\"risk_treatments\", t => new {\n            id = t.Column<Guid>(nullable: false),\n            risk_id = t.Column<Guid>(nullable: false),\n            notes = t.Column<string>(nullable: true)\n        }, constraints: t => t.PrimaryKey(\"pk_risk_treatments\", x => x.id));\n        mb.Sql(\"INSERT INTO risk_treatments (id, risk_id, notes) SELECT gen_random_uuid(), id, treatment_notes FROM risks;\");\n        mb.DropColumn(name: \"treatment_notes\", table: \"risks\");\n    }\n}"
+      },
+      "options": [
+        "Run the migration after the ECS deploy finishes, so the new code is live before the schema changes",
+        "Switch ECS to blue/green so every task flips at once and there's no mixed-version window",
+        "Ship the table and backfill now, and drop the old column in a later release once no running code reads it",
+        "Wrap the whole migration in an explicit transaction so the schema changes atomically"
+      ],
+      "answer": 2,
+      "explanation": "During a rolling deploy, old and new tasks serve traffic side by side. The schema has to work for both versions at once. So you add the new structure first, move the code over, and remove the old structure only when nothing reads it. (That's expand/contract.) It also keeps rollback possible. The old image still works against the expanded schema.",
+      "tempting": "Migrating after the deploy just flips the failure: the new tasks start up and find no risk_treatments table. Blue/green narrows the window but doesn't close it, and once the column is gone you can't roll back to the old image. Postgres DDL is already transactional, so the transaction option changes nothing."
+    },
+    {
+      "type": "spot",
+      "prompt": "This backfill job reports success, but roughly half the risks have no RiskTreatment row. It's safe to rerun, but each run still leaves gaps. Click the line that causes it.",
+      "code": {
+        "file": "Jobs/BackfillRiskTreatments.cs",
+        "lang": "cs",
+        "source": "const int batchSize = 1000; var page = 0;\nwhile (true)\n{\n    var batch = await db.Risks\n        .Where(r => !r.TreatmentBackfilled)\n        .OrderBy(r => r.Id)\n        .Skip(page * batchSize)\n        .Take(batchSize)\n        .ToListAsync(ct);\n    if (batch.Count == 0) break;\n    foreach (var r in batch) { db.RiskTreatments.Add(RiskTreatment.From(r)); r.TreatmentBackfilled = true; }\n    await db.SaveChangesAsync(ct);\n    page++;\n}"
+      },
+      "answerLine": 7,
+      "explanation": "Each batch marks its rows as backfilled, so those rows drop out of the filter. The next query is already looking at a smaller set. Skipping page * batchSize then jumps over a full batch of rows that haven't been touched. When the filter itself shrinks the set, don't use an offset. Always take the first batchSize rows that still match, or use keyset paging (WHERE Id > lastId). That version is also resumable after a crash."
+    },
+    {
+      "type": "order",
+      "prompt": "You're splitting treatment data out of Risks into a new RiskTreatments table with zero downtime. Put these releases in the order they should go out.",
+      "items": [
+        "Create the risk_treatments table and its foreign key; no code reads or writes it yet",
+        "Deploy code that writes treatments to both the old column and the new table",
+        "Backfill existing rows in batches and verify counts match",
+        "Turn on the flag that reads treatments from the new table, ramping tenant by tenant",
+        "Deploy code that stops writing the old treatment_notes column",
+        "Drop treatment_notes from risks in a migration with its own approval"
+      ],
+      "explanation": "Expand first: the new table is harmless to old code. Dual writes come before the backfill, so no new row slips through the gap while the backfill runs. Reads switch only after the data is complete and verified, and a flag makes that switch instant to reverse. Stopping the old writes, then dropping the column, is the contract. Do that only when no deployed version, and no rollback target, still needs the column. Every step before the drop can be rolled back. The drop is the point of no return."
+    },
+    {
+      "type": "multi",
+      "prompt": "The PR adds RiskTreatments, dual writes and the read flag. Which checks earn a place in the pipeline before this reaches prod? Select all that apply.",
+      "options": [
+        "Unit test with the EF InMemory provider proving the foreign key rejects orphaned treatments",
+        "Integration tests against real Postgres in Testcontainers, with every migration applied from empty",
+        "Apply the migration to a restored, prod-sized snapshot and time it while watching for long locks",
+        "Run the previous release's API tests against the new schema to prove the old version still works",
+        "Raise the coverage gate to 100% for this PR",
+        "Run the read-path tests with the flag both off and on"
+      ],
+      "answers": [
+        1,
+        3,
+        2,
+        5
+      ],
+      "explanation": "The InMemory provider isn't a relational database. It doesn't enforce foreign keys, so that test passes while proving nothing. Use real Postgres. A prod-sized dry run catches the migration that takes ten seconds locally but holds a table lock for ten minutes in prod. Running the old version's tests against the new schema is how you prove the expand step is backward compatible, which is what makes rollback safe. Both flag states will run in production, so test both. A coverage number doesn't tell you any of this."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each release worry to the tool that handles it.",
+      "pairs": [
+        {
+          "left": "The new read path shows wrong treatments for one tenant at 2pm; it needs to be off in seconds, no deploy",
+          "right": "Feature flag kill switch"
+        },
+        {
+          "left": "Before anyone approves, you need to know whether apply will replace the RDS instance",
+          "right": "terraform plan saved as an artefact and reviewed on the PR"
+        },
+        {
+          "left": "The migration must run once, before new tasks start, not from every container on boot",
+          "right": "Separate pipeline step running an EF Core migration bundle"
+        },
+        {
+          "left": "Prod must run exactly what passed staging, not a fresh rebuild",
+          "right": "Build once, promote the same image by digest"
+        }
+      ],
+      "explanation": "Each tool removes a different way the release can surprise you. A flag separates turning the feature on from deploying the code, so turning it off is just a config change. A reviewed plan exposes destroy-and-recreate before it happens. A dedicated migration step stops ten containers racing to migrate at startup. Promoting by digest means 'tested' and 'shipped' are the same bytes. A tag like :latest can be moved to point at a different image. A digest can't."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "While tidying Terraform for the release, someone renamed the RDS resource. The plan now says aws_db_instance.main will be destroyed and aws_db_instance.risks will be created. What do you ask for?",
+      "code": {
+        "file": "infra/rds.tf",
+        "lang": "hcl",
+        "source": "# previously: resource \"aws_db_instance\" \"main\" {\nresource \"aws_db_instance\" \"risks\" {\n  identifier          = \"risks-prod\"\n  engine              = \"postgres\"\n  engine_version      = \"17.2\"\n  instance_class      = \"db.r6g.large\"\n  allocated_storage   = 200\n  deletion_protection = true\n}"
+      },
+      "options": [
+        "Apply it: deletion_protection blocks the destroy, so the worst case is a failed apply",
+        "Add lifecycle { prevent_destroy = true } to the resource and apply",
+        "Run terraform state rm on the old address and import the instance under the new one",
+        "Add a moved block from aws_db_instance.main to aws_db_instance.risks and re-plan until it shows no changes"
+      ],
+      "answer": 3,
+      "explanation": "Terraform tracks resources by their address in code, not by what they are in AWS. Rename the block and Terraform thinks one database has gone and another has appeared. A moved block tells Terraform it's the same resource with a new name. It's plain code, reviewed on the PR, and the proof is a plan with zero changes. Never accept a plan that destroys a stateful resource you didn't intend to replace.",
+      "tempting": "State rm plus import does work. But it's manual surgery on shared state, done outside the PR, and nobody reviews it. One typo and you're making it worse. Applying 'because deletion_protection will save us' leaves you with a half-applied plan in the middle of a release. prevent_destroy just makes the plan error out. It doesn't fix the rename."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Ship 'split Risks into Risks + RiskTreatments tables' to production. Today, treatment data lives in columns on risks (treatment_notes, treatment_owner_id, treatment_due). The API runs on ECS behind an ALB. Postgres is on RDS. CI/CD builds a Docker image and deploys with Terraform. Write a release plan covering: the migration plan (which releases, what each one contains), feature flag strategy, tests at each layer, pipeline changes, Terraform changes, and rollout and rollback, including the signals you'd watch and the point of no return. Aim for something you could hand to a colleague to execute.",
+    "starter": "## Releases (expand / migrate / contract)\nR1:\nR2:\nR3:\nR4:\n\n## Backfill\n- approach:\n- verification:\n\n## Feature flags\n- flags and their states per release:\n- ramp plan:\n- kill switch:\n- removal:\n\n## Tests per layer\n- unit:\n- integration:\n- compatibility (old code / new schema):\n- migration dry run:\n\n## Pipeline changes\n\n## Terraform changes\n\n## Rollout\n- signals and thresholds:\n\n## Rollback (per release)\n- point of no return:\n",
+    "rubric": [
+      "Expand/contract over at least three releases; no column is dropped while any running version or rollback target still reads it (8)",
+      "Backfill is batched, idempotent and resumable (keyset or 'still unbackfilled' paging), with a verification query comparing old and new data (5)",
+      "Flag strategy: dual write before backfill, read switch behind a per-tenant flag ramp, a tested kill switch, and a plan to remove the flag (6)",
+      "Tests per layer: unit, Testcontainers integration on real Postgres, old-version tests against new schema, prod-sized migration dry run, both flag states (7)",
+      "Pipeline: build once and promote by digest, migration as its own gated step before deploy, manual approval on the contract (drop) migration (5)",
+      "Terraform: states what changes (often little or nothing), plan reviewed for replacements, snapshot before the contract step, moved blocks for any renames (3)",
+      "Rollout and rollback: concrete signals with thresholds per stage, a rollback action for each release, and the irreversible step named explicitly (6)"
+    ],
+    "max": 40
+  }
+}

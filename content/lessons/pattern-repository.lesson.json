@@ -1,0 +1,67 @@
+{
+  "oneLiner": "A repository is for loading and saving whole aggregates; EF Core already gives you the unit of work, so keep small repositories per aggregate for writes, name your shared filters as specifications, and let reads project straight into DTOs.",
+  "onTheJob": [
+    {
+      "title": "The PR that wraps DbSet in an interface",
+      "story": "A new IOrderRepository lands in review with GetAll, GetById, Update and Delete. Every method is one line forwarding to DbSet<Order>, and the services still call SaveChangesAsync themselves. Half the team says 'that's pointless', the other half says 'that's how we do clean architecture', and nobody can state the rule that settles it."
+    },
+    {
+      "title": "Three copies of 'overdue'",
+      "story": "The invoice screen, the reminder job and the finance export each have their own LINQ for 'overdue orders'. Someone adds the soft-delete check to one of them. On Monday the reminder job chases a customer for an order that was cancelled last week, and support spends the morning apologising."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Five ideas sit under this lesson. Here is each one on a tiny example.\n\n**Aggregate: things that must change together.** An order has lines. A line with no order is meaningless, and the order's total must always match its lines. So you treat the order and its lines as one lump and only ever save the lump. That lump is an *aggregate*. The order is its *root*, the only door in.\n\n| You do | Result |\n|---|---|\n| Update a line's quantity straight in the table | Order total is now wrong |\n| Call `order.ChangeQuantity(lineId, 3)` | Line and total change together |\n\n**Repository: a clerk who hands you whole aggregates.** Picture a warehouse. You ask the stock clerk for goods, not shelf coordinates. A repository is that clerk. It behaves like a collection: you ask for an aggregate, add one, or remove one. How it is stored is the clerk's business.\n\n| You say | The clerk does |\n|---|---|\n| `GetAsync(orderId)` | Finds the order, with its lines, and hands you the whole thing |\n| `Add(order)` | Takes it in |\n\n**Unit of work: collect the changes, commit once.** Shipping an order changes the order's status and takes stock off two products. Those writes must all land or none must. (A *transaction* is a group of writes that succeed or fail as one.) A unit of work watches what you change in memory, then writes the lot in one transaction.\n\n| Step | In memory | In the database |\n|---|---|---|\n| `order.Status = Shipped` | tracked | nothing yet |\n| Stock A: 10 → 9 | tracked | nothing yet |\n| Stock B: 4 → 3 | tracked | nothing yet |\n| `SaveChangesAsync()` | | 3 updates, one commit |\n\nIf the second update fails, the first is rolled back. EF Core's `DbContext` does exactly this: the change tracker is the watching, `SaveChangesAsync` is the commit. Keep that in mind, because it is the heart of the debate.\n\n**Specification: a named filter you can reuse.** Take these orders, and the rule 'overdue on 23 Nov means Sent, not deleted, due before 23 Nov'.\n\n| id | status | due | deleted |\n|---|---|---|---|\n| 1 | Sent | 10 Nov | false |\n| 2 | Sent | 28 Nov | false |\n| 3 | Paid | 05 Nov | false |\n| 4 | Sent | 02 Nov | true |\n\nOnly order 1 matches. Order 2 isn't due yet, 3 is paid, 4 is deleted. Put that rule in one class called `OverdueOrdersSpec` and every caller gets the same answer.\n\n**Projection: read only what the screen needs.** An orders list needs an id, a customer name and a total. The full order has twenty columns plus lines. A *projection* selects just those three values into a small plain object, a *DTO* (data transfer object: a dumb container for data crossing a boundary).\n\n| Approach | What you get |\n|---|---|\n| Load the aggregate | Order, 12 lines, customer, all tracked |\n| Project | `OrderRow(1, 'Acme', 240.00)` |\n\n**IQueryable: a query that hasn't run yet.** `db.Orders.Where(...)` doesn't touch the database. It is a recipe. You can keep adding `.Where` or `.Include`, and it only runs when you call `ToListAsync()`. Hold that thought. It is why returning one from a method is risky."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Start with the write path. A customer pays an invoice. The handler needs the order, calls `order.MarkPaid(...)`, and saves.\n\n**Repository: collection-like access to aggregates.** `IOrderRepository` has only what the order use cases need: `GetAsync(id)`, `Add(order)`, maybe `ListAsync(spec)`. `GetAsync` returns the whole aggregate with its lines already loaded. Callers never write `Include`. The repository never returns `IQueryable` and never calls `SaveChangesAsync` itself.\n\n**Unit of work: the DbContext already is one.** The handler loads the order through the repository, calls the domain method, then calls `SaveChangesAsync` once at the end. Order and payment record commit together. Some teams wrap that call in an `IUnitOfWork` so handlers don't reference EF. That is fine as a thin wrapper. Don't rebuild change tracking on top of change tracking.\n\n**Generic repository versus aggregate-specific.** A generic `IRepository<T>` with `GetAll`, `GetById`, `Update` and `Delete` is `DbSet<T>` under a new name. It knows nothing about your aggregates, it invites one repository per table, and it usually leaks `IQueryable`. An aggregate-specific `IOrderRepository` has methods shaped by the business. There is one per aggregate root, so there is no `OrderLineRepository`. Lines are reached through the order.\n\n**Specification pattern.** When the same filter keeps appearing, give it a class. With Ardalis.Specification you inherit `Specification<Order>` and describe `Where`, `Include` and ordering in the constructor. The repository applies it with `WithSpecification`. Each business rule gets one name, one place to change and one place to test.\n\nOne caveat. A spec can also be evaluated against an in-memory list, which makes quick tests. But in-memory LINQ and Postgres disagree on case sensitivity, nulls and dates. Test the important ones against a real database.\n\n**Read side: skip the repository.** A list screen or a report cuts across aggregates and needs a few columns. Pushing it through `IOrderRepository` means loading whole orders to show three fields. In a query handler, use the `DbContext` directly: `db.Orders.Where(...).Select(o => new OrderRow(...))`. Repositories are for the write side, where you need the aggregate's rules."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use repositories and specs:**\n\n- Your domain objects enforce real rules (an order can't be paid twice, lines can't change after shipping), so the aggregate boundary matters.\n- The same filter is copied across services, jobs and endpoints.\n- Loading an aggregate needs a careful set of `Include`s that people keep getting wrong.\n- You want EF types kept out of the domain or application layer.\n\n**Signals that say don't:**\n\n- The service is mostly CRUD with no rules to protect. An `OrdersRepository` there is a pass-through that adds a file and removes nothing.\n- You only want to fake the database in tests. A real Postgres in a container (Testcontainers) gives you honest tests, and mocks of repositories hide SQL translation bugs.\n- The code is a read model. Project straight from `DbContext`.\n\n**The simpler alternative that is often enough.** If your only pain is the copied filter, write an extension method: `IQueryable<Order> Overdue(this IQueryable<Order> q, DateTimeOffset cutoff)`. For soft delete, an EF global query filter handles it everywhere. That is a spec in spirit with far less ceremony.\n\n**What seniors argue about.** The 'remove them' camp says `DbContext` is already a repository and a unit of work, and wrapping it adds indirection with no benefit. They are right about generic repositories. The 'keep them' camp says repositories mark the aggregate boundary and give query logic a home. They are right about the write side of a rich domain.\n\nA rule you can defend: **writes go through one repository per aggregate root, with no IQueryable out. Reads use DbContext and project to DTOs. Shared filters become specs, or extension methods if that is enough.** Delete anything that is a one-line forwarder."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking and invoicing product had `IRepository<T>` over everything: orders, order lines, payments, customers. Each had its own repository class, and each method returned `IQueryable<T>`. Services composed filters on top.\n\nThe symptoms arrived together. Three places defined 'overdue', and one forgot the soft-delete check, so cancelled orders triggered reminder emails. A handler marked a payment as received by updating a `Payment` row through its repository. It forgot to touch the order, so the order stayed 'Sent' and was chased anyway. One endpoint returned an `IQueryable` that the controller enumerated after the scoped `DbContext` was disposed, and it threw only under load.\n\nThe fix was not 'delete all repositories'. The team did three things.\n\n- Created `IOrderRepository` for the order aggregate, with lines and payments inside it. `Order.RecordPayment(...)` became the only way to add a payment, so the status and the payment change together. The handler calls `SaveChangesAsync` once.\n- Wrote `OverdueOrdersSpec` and used it from the invoice endpoint and the reminder job. The soft-delete rule lives there once.\n- Moved the dashboard and the finance export to query handlers that project into DTOs from `DbContext`. They don't touch aggregates at all.\n\nThe generic repository and the per-table classes were deleted. The result had fewer files than before, and the 'overdue' rule had exactly one definition."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **IQueryable leaking from repositories.** The caller can add `Include`, `Where` and `OrderBy`, so the real query is built somewhere you can't see. It runs later, maybe after the context is gone. Tests pass against in-memory lists while the SQL fails. Return `List<T>`, a single aggregate, or a DTO.\n- **Repository per table rather than per aggregate.** `OrderLineRepository` lets anyone change a line and skip the order's rules. It also means one use case needs five repositories to do one commit.\n- **Generic `GetAll()`.** It loads a whole table because someone called it on a table that grew.\n- **Calling `SaveChangesAsync` inside every repository method.** You lose the atomic commit. Half a use case can be saved while the rest throws.\n- **Using aggregate repositories for list screens.** You load and track whole graphs to display three columns. Project instead.\n- **A spec per one-off query.** Specs are for rules with a business name that are reused. A single-use filter can just sit in the handler.\n- **Trusting mocked repositories.** A mock returning a list proves your LINQ works on lists, not that Postgres can translate it."
+    }
+  ],
+  "code": [
+    {
+      "file": "InvoiceService.cs",
+      "lang": "cs",
+      "caption": "before: generic repository leaks IQueryable, and 'overdue' is copied with a drifting rule",
+      "source": "public interface IRepository<T> { IQueryable<T> Query(); Task SaveAsync(); }\n\npublic class InvoiceService(IRepository<Order> orders)\n{\n    public Task<List<Order>> OverdueAsync(DateTimeOffset now) =>\n        orders.Query()\n            .Where(o => o.Status == OrderStatus.Sent && o.DueDate < now && !o.IsDeleted)\n            .ToListAsync();\n}\n\npublic class ReminderJob(IRepository<Order> orders)\n{\n    public Task<List<Order>> ChaseAsync(DateTimeOffset now) =>\n        orders.Query()\n            .Where(o => o.Status == OrderStatus.Sent && o.DueDate < now.AddDays(-3))\n            .ToListAsync(); // IsDeleted forgotten\n}",
+      "bad": [
+        1,
+        7,
+        15
+      ],
+      "good": []
+    },
+    {
+      "file": "OverdueOrdersSpec.cs",
+      "lang": "cs",
+      "caption": "after: one named rule, one aggregate-specific repository, no IQueryable out",
+      "source": "public sealed class OverdueOrdersSpec : Specification<Order>\n{\n    public OverdueOrdersSpec(DateTimeOffset cutoff) =>\n        Query.Where(o => o.Status == OrderStatus.Sent\n                      && !o.IsDeleted\n                      && o.DueDate < cutoff);\n}\n\npublic interface IOrderRepository\n{\n    Task<List<Order>> ListAsync(ISpecification<Order> spec, CancellationToken ct);\n}\n\npublic sealed class OrderRepository(AppDbContext db) : IOrderRepository\n{\n    public Task<List<Order>> ListAsync(ISpecification<Order> spec, CancellationToken ct) =>\n        db.Orders.WithSpecification(spec).ToListAsync(ct);\n}",
+      "bad": [],
+      "good": [
+        1,
+        3,
+        4,
+        5,
+        6,
+        9,
+        14,
+        17
+      ]
+    }
+  ],
+  "soundbite": "I wouldn't remove them wholesale or keep them wholesale. I'd keep a small repository per aggregate for writes, because it guards the aggregate boundary and gives shared query rules a home, and let the read side use DbContext with projections, since DbContext is already the unit of work. The things to delete are the generic IRepository<T> and the per-table repositories, because those add a layer and protect nothing."
+}

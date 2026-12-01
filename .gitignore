@@ -1,0 +1,15 @@
+# personal state: your own progress, coins and streak
+progress/
+
+# generated at runtime
+sandbox/*.db
+content/.system-prompt.txt
+site/server.log
+journal/*.log
+
+# local-only word list for scripts/check-content.mjs
+.banned-words
+
+node_modules/
+.DS_Store
+Thumbs.db

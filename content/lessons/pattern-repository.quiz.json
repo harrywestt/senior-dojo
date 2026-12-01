@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Stockroom Mimic",
+    "taunt": "Ask me for one order and I'll hand you the whole warehouse, plus the keys to every shelf."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A colleague's PR adds this repository and an invoicing query that uses it. What's the real problem?",
+      "code": {
+        "file": "Orders/OrderRepository.cs",
+        "lang": "cs",
+        "source": "public sealed class OrderRepository(ShopDbContext db) : IOrderRepository\n{\n    public IQueryable<Order> Query() => db.Orders;\n}\n\n// InvoiceService.cs\nvar overdue = await _orders.Query()\n    .Where(o => o.Status == OrderStatus.Invoiced && o.DueDate < today)\n    .Include(o => o.Lines)\n    .ToListAsync(ct);"
+      },
+      "options": [
+        "Nothing serious: IQueryable keeps queries composable and translated to SQL",
+        "Include must come before Where, or EF Core silently drops the lines",
+        "The repository hides nothing, so EF-specific query logic spreads into every caller",
+        "Query() should return IEnumerable<Order> so callers can't misuse EF"
+      ],
+      "answer": 2,
+      "explanation": "Returning IQueryable leaks the database through the repository. Every service now writes its own filters, includes and EF calls, so the 'overdue' rule will be copied and drift. The repository is just DbContext with extra ceremony. Either expose intention-revealing methods or specifications, or drop the repository and use DbContext honestly.",
+      "tempting": "Composability is real, which is why this looks fine. But a repository's job is to own how aggregates are loaded. Once callers compose arbitrary queries, it owns nothing. Switching to IEnumerable would be worse: the filter would run in memory after loading every order."
+    },
+    {
+      "type": "spot",
+      "prompt": "Incident: some orders exist in Postgres with no stock reservation, even though the handler threw when stock ran out. Click the line that causes it.",
+      "code": {
+        "file": "Data/EfRepository.cs",
+        "lang": "cs",
+        "source": "public sealed class EfRepository<T>(ShopDbContext db) : IRepository<T> where T : class\n{\n    public async Task AddAsync(T entity, CancellationToken ct)\n    {\n        db.Set<T>().Add(entity);\n        await db.SaveChangesAsync(ct);\n    }\n}\n\n// PlaceOrderHandler.cs\nawait _orders.AddAsync(order, ct);\nawait _reservations.AddAsync(reservation, ct); // throws: stock gone"
+      },
+      "answerLine": 6,
+      "explanation": "Each AddAsync commits on its own. So the order is saved before the reservation is even attempted, and nothing can roll it back. DbContext already tracks every change and commits them together in SaveChangesAsync. (That's the Unit of Work.) Repositories should only add or attach. The handler calls SaveChangesAsync once, at the end, so it's all or nothing."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're deciding whether a new billing service keeps repositories. Which are good reasons to keep an aggregate-specific IInvoiceRepository? Select all that apply.",
+      "options": [
+        "Loading an Invoice always needs its Lines and Adjustments, and a forgotten Include has already caused a bug",
+        "It would let us swap EF Core for another ORM later without touching services",
+        "The domain project mustn't reference EF Core, and an architecture test enforces that",
+        "Every table should have a repository so the codebase stays consistent",
+        "The billing dashboard needs paged, sorted invoice lists",
+        "Loading for change needs a split query and a row-version check, repeated in five handlers"
+      ],
+      "answers": [
+        0,
+        2,
+        5
+      ],
+      "explanation": "A repository earns its keep when it owns real loading rules for an aggregate: the includes, a concurrency token, a split query. It also earns its keep when it enforces a layering boundary you actually police. 'Swap the ORM later' almost never happens, and the abstraction leaks anyway. A repository per table is the anti-pattern: aggregates, not tables, are the unit. Dashboards are the read side. Project straight to DTOs with Select and skip the repository."
+    },
+    {
+      "type": "order",
+      "prompt": "The 'active customer' filter is copied into six services, and two copies forget the IsDeleted check. Put these steps in the order you should do them.",
+      "items": [
+        "Find every copy of the filter and list how each one differs",
+        "Agree with the domain owner which version is the correct business rule",
+        "Write an ActiveCustomersSpec specification holding that one predicate",
+        "Add tests that run the specification against a real Postgres instance",
+        "Replace the inline filters with the specification, one service at a time"
+      ],
+      "explanation": "You can't pick a rule until you've seen every copy and how they differ. The differences may be bugs, or they may be real business rules. Settle the rule with whoever owns it before you encode it. Then put it in one place, a specification. Test it against real Postgres, because EF translation and NULL handling only prove themselves there. Only then swap callers over, one at a time, so any behaviour change is small and traceable."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to how you'd access the data.",
+      "pairs": [
+        {
+          "left": "Admin grid showing 50 orders with customer name and total",
+          "right": "Project straight to a DTO with Select, no repository"
+        },
+        {
+          "left": "Placing an order changes the Order, its lines and a stock reservation",
+          "right": "One DbContext, one SaveChangesAsync at the end of the handler"
+        },
+        {
+          "left": "The overdue-invoice filter is needed by the reminder job and the dashboard",
+          "right": "A specification reused by both queries"
+        },
+        {
+          "left": "Cancelling a Booking must load it with its Slots and enforce its rules",
+          "right": "Aggregate-specific repository method like GetForChangeAsync"
+        }
+      ],
+      "explanation": "Reads want flat, cheap rows, so project to DTOs with no tracking and no aggregate. Writes that span several entities need one Unit of Work, and DbContext already is one. A predicate that's shared and must stay identical belongs in a specification. Changing an aggregate under its rules is where a focused repository method pays off: it loads the whole aggregate the same way every time."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The Notifications table has 4 million rows. What happens when this runs?",
+      "code": {
+        "file": "Notifications/NotificationSender.cs",
+        "lang": "cs",
+        "source": "public interface IRepository<T>\n{\n    Task<List<T>> GetAllAsync(CancellationToken ct);\n}\n\n// NotificationSender.cs\nvar pending = (await _notifications.GetAllAsync(ct))\n    .Where(n => n.Status == NotificationStatus.Pending)\n    .Take(100)\n    .ToList();"
+      },
+      "options": [
+        "EF Core turns the Where and Take into SQL and fetches 100 rows",
+        "All 4 million rows are loaded and change-tracked, then filtered and trimmed in C#",
+        "It throws at runtime because LINQ to Objects can't compare the enum",
+        "Postgres streams rows, so it stops reading once 100 pending rows are found"
+      ],
+      "answer": 1,
+      "explanation": "GetAllAsync returns a materialised List. By the time Where runs, the query has already gone to the database as SELECT * with no filter. The Where and Take are plain in-memory LINQ over 4 million tracked entities. This is the classic generic-repository trap: a one-size method can't express the query, so callers filter after the fact. Push the filter into SQL with a specification or a dedicated method.",
+      "tempting": "It reads like an EF query, and with IQueryable it would be one. But awaiting GetAllAsync ends the query. Everything after the closing bracket is LINQ to Objects."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Your team proposes: 'Remove repositories and use DbContext directly in services.' The codebase has a generic IRepository<T>, about 30 per-table repositories, and query filters copied across services. Argue the case FOR removing them, then the case AGAINST. Finish with the rule you'd adopt for this codebase (when a repository is allowed, how reads are done, where shared query logic lives, who calls SaveChangesAsync) and why.",
+    "starter": "## Case for removing repositories\n- \n\n## Case for keeping them\n- \n\n## The rule I'd adopt\n- Writes:\n- Reads:\n- Shared query logic:\n- Committing changes:\n\n## Why this rule fits this codebase\n- \n",
+    "rubric": [
+      "Case for removal names concrete costs: generic repo hides little, IQueryable leaks, DbContext already is a Unit of Work (4)",
+      "Case for keeping names concrete benefits: consistent aggregate loading, domain kept free of EF, one place for includes/concurrency (4)",
+      "Rule distinguishes write side (aggregate-specific repositories or DbContext) from read side (project to DTOs with Select) (4)",
+      "Shared predicates go into specifications (e.g. Ardalis.Specification) or named methods, not copied filters or exposed IQueryable (3)",
+      "One SaveChangesAsync per use case at the handler level; repositories never commit (3)",
+      "Justification ties the rule to the codebase's actual problems and includes a migration path, not dogma (2)"
+    ],
+    "max": 20
+  }
+}

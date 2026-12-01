@@ -1,0 +1,133 @@
+{
+  "monster": {
+    "name": "The Single-Point Sprawl",
+    "taunt": "You zoned the whole city on one fault line, planner. One tremor and every street goes dark."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Availability zone eu-west-2a goes dark for 40 minutes. The ALB spans public subnets in 2a and 2b. Given this service definition, what do customers see?",
+      "code": {
+        "file": "infra/ecs.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_ecs_service\" \"api\" {\n  name            = \"orders-api\"\n  cluster         = aws_ecs_cluster.main.id\n  task_definition = aws_ecs_task_definition.api.arn\n  desired_count   = 4\n  launch_type     = \"FARGATE\"\n\n  network_configuration {\n    subnets         = [aws_subnet.private_a.id]\n    security_groups = [aws_security_group.api.id]\n  }\n}"
+      },
+      "options": [
+        "Nothing visible: Fargate reschedules the four tasks into 2b on its own",
+        "A full API outage: all four tasks sit in 2a, and ECS can only place tasks in the subnets it's given",
+        "Half capacity: the ALB spans two AZs, so it keeps serving from half the tasks",
+        "A short blip while RDS fails over, then everything recovers"
+      ],
+      "answer": 1,
+      "explanation": "ECS places tasks only in the subnets you list. Here that's one subnet, in one AZ. When 2a dies, all four tasks die with it, and the replacements also try to start in 2a, which is down. The ALB being in two AZs doesn't help, because it has nothing healthy to send traffic to. List private subnets from at least two AZs, and ECS spreads the tasks across them for you.",
+      "tempting": "Fargate does replace failed tasks automatically, which makes 'it moves them to 2b' feel right. But it can only replace them inside the subnets you gave it. A service that's resilient everywhere except its network config is still a single-AZ service."
+    },
+    {
+      "type": "spot",
+      "prompt": "A CI pipeline's long-lived access key leaked in a public repo. Within an hour, someone deleted your RDS snapshots and made a copy of the database. Click the line that made that possible.",
+      "code": {
+        "file": "infra/iam-ci.tf",
+        "lang": "hcl",
+        "source": "data \"aws_iam_policy_document\" \"ci_deploy\" {\n  statement {\n    actions   = [\"ecs:UpdateService\", \"ecs:RegisterTaskDefinition\"]\n    resources = [\"*\"]\n  }\n  statement {\n    actions   = [\"iam:PassRole\"]\n    resources = [aws_iam_role.api_task.arn]\n  }\n  statement {\n    actions   = [\"rds:*\"] # migration step only needs to look up the endpoint\n    resources = [\"*\"]\n  }\n}"
+      },
+      "answerLine": 11,
+      "explanation": "The comment says the pipeline only needs to read the database endpoint, but the policy grants every RDS action. That includes deleting snapshots and sharing or copying them. Anyone holding that key gets all of it. Grant only the action the pipeline actually uses, rds:DescribeDBInstances, which is read-only. Better still, pass the endpoint in as a Terraform output so CI needs no RDS access at all. The ECS wildcard on line 4 looks alarming, but RegisterTaskDefinition can't be scoped to a resource, and it can't touch your data. PassRole is already pinned to one role. The real fix behind all this is to stop using long-lived keys and give CI short-lived credentials through OIDC (the pipeline proves who it is and gets a temporary role)."
+    },
+    {
+      "type": "multi",
+      "prompt": "Your RDS Postgres is a Multi-AZ instance. At 14:02 the primary's host fails, and RDS fails over to the standby. The API is configured as below. What will you actually observe? Select all that apply.",
+      "code": {
+        "file": "src/Orders.Api/Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddDbContext<OrdersDb>(options =>\n    options.UseNpgsql(\n        builder.Configuration.GetConnectionString(\"Orders\"),\n        npgsql => npgsql.EnableRetryOnFailure(\n            maxRetryCount: 5,\n            maxRetryDelay: TimeSpan.FromSeconds(10),\n            errorCodesToAdd: null)));\n\n// appsettings: \"Host=orders.abc123.eu-west-2.rds.amazonaws.com;Database=orders;...\""
+      },
+      "options": [
+        "Writes fail for roughly one to two minutes while the standby is promoted",
+        "The same RDS hostname now resolves to the new primary, so no config change is needed",
+        "Recently committed transactions are lost, because replication to the standby is asynchronous",
+        "Some in-flight requests still fail, e.g. ones that opened their own transaction when the connection dropped",
+        "A cross-region read replica is promoted to primary automatically",
+        "You must redeploy with the new instance's address in the connection string"
+      ],
+      "answers": [
+        0,
+        1,
+        3
+      ],
+      "explanation": "A Multi-AZ instance keeps a standby in another AZ and copies writes to it synchronously. That means a commit isn't confirmed until the standby has it too, so committed data survives the failover. During the switch, writes fail for a minute or two. RDS then repoints the same DNS name at the new primary. Every open connection in the pool breaks. EF Core's retry setting (an execution strategy) re-runs simple operations for you. It can't safely re-run a transaction you opened yourself, so those requests fail unless you wrap them in the strategy. Cross-region replicas are never promoted for you, and the hostname stays the same, which is the whole reason you connect by hostname and never by IP."
+    },
+    {
+      "type": "order",
+      "prompt": "Someone finds a live AWS access key for your deploy user in a public GitHub gist. Put the response steps in the order you should do them.",
+      "items": [
+        "Deactivate the access key so it stops working immediately, but keep it so you can still investigate",
+        "Search CloudTrail (AWS's log of every API call) for everything that key did since it was exposed",
+        "Remove whatever the attacker created or changed: new users, keys, roles, instances, policy edits",
+        "Delete the key and remove it from the gist, repo history and any secret store it was copied into",
+        "Replace the deploy user with an OIDC role, so CI gets short-lived credentials and no long-lived key exists"
+      ],
+      "explanation": "Stop the bleeding first. Deactivating cuts the key off instantly, and the key ID still shows up in logs so you can trace it. Next, find out what the key did. You can't clean up something you haven't found, and attackers often leave a back door such as a fresh IAM user. Then remove what they left behind. Delete the key only after the investigation. The last step is the real fix: if no long-lived key exists, there's nothing left to leak."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each workload in the new SaaS to where it should run.",
+      "pairs": [
+        {
+          "left": "Next.js app with server-side rendering and API routes, steady traffic all day",
+          "right": "ECS Fargate service behind an ALB, tasks spread over two AZs"
+        },
+        {
+          "left": "Public marketing site: plain HTML, CSS and images, rebuilt on each release",
+          "right": "Private S3 bucket served through CloudFront with origin access control"
+        },
+        {
+          "left": "Month-end tenant export that runs 40 minutes and has three dependent steps",
+          "right": "Step Functions running ECS tasks for each step"
+        },
+        {
+          "left": "Make a thumbnail each time a tenant uploads an image, a few seconds per job",
+          "right": "Lambda consuming an SQS queue fed by S3 upload events"
+        }
+      ],
+      "explanation": "Steady, long-lived web traffic suits containers. Lambda's per-request pricing and cold starts give you nothing there. Static files belong on a CDN (a network of edge caches near users), with the bucket kept private. Origin access control means only CloudFront can read it. A 40-minute job breaks Lambda's 15-minute limit, and the dependent steps need something to track progress and retries, which is Step Functions' job. Short, bursty, event-driven work is exactly what Lambda is for. Putting SQS in front gives you buffering, retries and a dead-letter queue (where failed messages go so you can inspect them) for free."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A pull request adds file downloads for the multi-tenant app. Every tenant's files share one bucket under tenant-prefixed keys. What's the blocking issue?",
+      "code": {
+        "file": "src/Files.Api/Endpoints.cs",
+        "lang": "cs",
+        "source": "app.MapGet(\"/files/download-url\", async (string key, IAmazonS3 s3, ClaimsPrincipal user) =>\n{\n    var tenantId = user.FindFirstValue(\"https://acme.app/tenant_id\");\n    if (tenantId is null) return Results.Forbid();\n\n    var url = await s3.GetPreSignedURLAsync(new GetPreSignedUrlRequest\n    {\n        BucketName = \"acme-tenant-files\",\n        Key = key,\n        Expires = DateTime.UtcNow.AddMinutes(5)\n    });\n    return Results.Ok(new { url });\n}).RequireAuthorization();"
+      },
+      "options": [
+        "Five minutes is too long; presigned URLs should expire in under 60 seconds",
+        "Downloads should go through CloudFront signed URLs rather than S3 presigned URLs",
+        "The task role can read the whole bucket; it needs one bucket per tenant instead",
+        "The caller supplies the key and it's never checked against tenantId, so any tenant can fetch any file"
+      ],
+      "answer": 3,
+      "explanation": "The code reads tenantId, checks it exists, and then ignores it. Any logged-in user from any tenant can ask for any key, and the API signs it with its own wide permissions. That's a cross-tenant data leak, the worst bug a B2B SaaS can ship. The fix: accept a file ID, look it up in Postgres filtered by the caller's tenant, and build the key on the server, e.g. $\"{tenantId}/{file.Id}\". Never sign a raw path the client sent you.",
+      "tempting": "Bucket-per-tenant sounds like proper isolation. But it doesn't fix this bug, because the API's role would still need access to every bucket. It also runs into the per-account bucket limit and multiplies your Terraform. The boundary that matters here is your own authorisation check, not where the bytes are stored."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "You're planning the city before the citizens arrive. In Mermaid, draw the production AWS architecture for a multi-tenant B2B SaaS with: a Next.js frontend, a .NET API, Postgres, tenant file storage, async background jobs, and a public static marketing site. Show the VPC, at least two AZs, public vs private subnets, and how each piece is reached. Then, in the %% comments at the bottom, answer in 2-3 sentences each: what is the blast radius (what breaks, for whom, for how long) if (1) one AZ dies, (2) RDS fails over, (3) an IAM access key leaks? Finish by naming your design's weakest point.",
+    "starter": "flowchart LR\n  browser([Tenant user's browser])\n  visitor([Marketing site visitor])\n\n  subgraph aws[AWS account - eu-west-2]\n    subgraph vpc[VPC]\n      subgraph azA[AZ a]\n        pubA[Public subnet a]\n        privA[Private subnet a]\n      end\n      subgraph azB[AZ b]\n        pubB[Public subnet b]\n        privB[Private subnet b]\n      end\n    end\n  end\n\n  browser --> pubA\n\n%% Blast radius\n%% 1. One AZ dies:\n%% 2. RDS fails over:\n%% 3. IAM access key leaks:\n%% Weakest point:",
+    "rubric": [
+      "VPC spans two or more AZs; only the load balancer sits in public subnets; API, workers and database are in private subnets (6)",
+      "Next.js and the .NET API run as ECS Fargate services (or a justified alternative) across two or more AZs behind an ALB (5)",
+      "RDS Postgres is Multi-AZ in private subnets, and its security group only accepts traffic from the API and worker security groups (5)",
+      "Tenant files are in a private S3 bucket with tenant-prefixed keys, reached through presigned URLs issued by the API after a tenant check (4)",
+      "Async jobs go through SQS with a dead-letter queue to a Lambda or ECS worker; Step Functions for long or multi-step jobs (4)",
+      "Static site is served from a private S3 bucket through CloudFront with origin access control, kept separate from the app (4)",
+      "IAM: a separate task role per service with least privilege; no long-lived keys, with CI using OIDC (4)",
+      "AZ loss blast radius is correct: reduced capacity, no outage, because tasks and the database standby live in the surviving AZ (3)",
+      "RDS failover blast radius is correct: one to two minutes of failed writes, connections dropped and retried, no committed data lost, hostname unchanged (3)",
+      "Leaked key blast radius is tied to that key's permissions, with a sensible weakest point named (e.g. single region, one shared database, broad CI role) (2)"
+    ],
+    "max": 40
+  }
+}

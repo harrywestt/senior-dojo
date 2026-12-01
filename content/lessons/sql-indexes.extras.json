@@ -1,0 +1,8 @@
+[
+  {
+    "kind": "simpler",
+    "markdown": "Picture a shelf of books in the order they arrived. To find every Orwell, you walk every shelf. Now imagine a card catalogue: a separate list sorted by author, where each card says which shelf to visit. You check the card, then go straight to the books. An index is that catalogue for one column.\n\nHere's the `orders` table with an index on `customer_id`:\n\n```sql\nCREATE INDEX idx_orders_customer ON orders (customer_id);\n\nSELECT id, total FROM orders WHERE customer_id = 7;\n```\n\nThe database doesn't read all four rows. It finds 7 in the sorted index, follows two pointers, and fetches only those rows:\n\n| id | total |\n|---|---|\n| 1 | 20 |\n| 3 | 12 |\n\nThe answer is the same as a full scan. The work is different. Four rows hides that difference. Four million rows makes it obvious.",
+    "at": "2026-11-23T14:23:11.108Z",
+    "page": "sec:The basics, from scratch:0"
+  }
+]

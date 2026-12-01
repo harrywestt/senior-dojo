@@ -1,0 +1,82 @@
+{
+  "oneLiner": "Put the business rules on the object that owns them, make that object the only door in, and keep each door as small as the rule it protects.",
+  "onTheJob": [
+    {
+      "title": "The cancel rule lives in three places",
+      "story": "Support asks why a shipped order got cancelled. You grep and find the 'can cancel' check in the API controller, the admin tool and a refund Lambda, and the admin tool's copy is missing the shipped check. Every fix is a one-line patch somewhere different, and you can never be sure you've found them all."
+    },
+    {
+      "title": "The Order that loads the world",
+      "story": "Someone added a Customer navigation property to Order 'for convenience'. Now the orders list screen pulls in customers, their addresses and their saved payment methods, and the query takes four seconds. In review someone asks whether Order and Customer should be one unit, and nobody has a rule for deciding."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "A ship has one captain. The crew do the work, but orders go through the captain, who refuses anything that would sink the ship. Keep that picture in mind. Now the terms.\n\n**Invariant.** A rule that must be true every time you save. Example: an order's total can't exceed £10,000. If that is ever false in the database, you have a bug, not a edge case.\n\n**Entity.** A thing with an identity that lasts while its details change. Two customers can share a name:\n\n| id | name |\n|---|---|\n| 101 | Sam Lee |\n| 102 | Sam Lee |\n\nSame name, still two different people. The `id` is what makes each of them *them*. Change Sam's name or address and it's still customer 101.\n\n**Value object.** A thing with no identity. It *is* its values. Two £5 notes are interchangeable:\n\n| a | b | a == b? |\n|---|---|---|\n| 5 GBP | 5 GBP | yes |\n| 5 GBP | 5 USD | no |\n\nYou never edit a value object. You replace it with a new one. That's what **immutable** means: it can't change after it's created. In C#, a `record` gives you this for free: equality by value, and `with` to make a changed copy.\n\n**Aggregate.** A small cluster of objects that you load, change and save as one unit. The **aggregate root** is the one object outsiders may talk to. That's the captain. An `Order` (the root) with its `OrderLine`s is the classic example. Outsiders call methods on `Order`. They never touch a line directly.\n\nWhy bother? Because of the invariant. Rule: total ≤ £10,000. Watch it with a captain:\n\n| Call | Total would be | Outcome |\n|---|---|---|\n| `order.AddLine(£6,000)` | £6,000 | accepted |\n| `order.AddLine(£5,000)` | £11,000 | rejected, nothing changes |\n\nIf anyone could write `order.Lines.Add(...)` directly, the second call would sneak through. The root is the only door, so the rule lives in exactly one place. That's why an aggregate is called a **consistency boundary**: inside it, the rules are true after every change.\n\n**Transaction.** A group of database writes that all succeed or all fail together. The guideline we'll lean on: one command changes one aggregate, in one transaction. The next section shows why."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Rich versus anaemic.** An **anaemic** model is classes with nothing but getters and setters, while services hold all the logic. Anyone can set `Status = \"Cancelled\"` and skip the rules. A **rich** model puts the behaviour on the object: `order.Cancel(reason)`. The object guards its own state. Anaemic isn't a crime in a simple CRUD screen. It becomes one when the rules multiply.\n\n**Private setters, encapsulated collections.** Make setters `private`. Keep the list private too and expose it read-only:\n\n```cs\nprivate readonly List<OrderLine> _lines = [];\npublic IReadOnlyList<OrderLine> Lines => _lines;\n```\n\nNow the only way to add a line is a method on the root. EF Core can still fill the private field through its **backing field** (the hidden field behind a property) by convention.\n\n**Size aggregates around invariants.** Ask one question: what must be true at the same instant? Order lines and the order total must be, so they share an aggregate. 'Customer's lifetime spend' doesn't need to be exact the moment an order is placed. It can catch up a second later, so it's a different aggregate. Start small. Merge only when a real rule forces you.\n\n**Reference other aggregates by id.**\n\n```cs\npublic Guid CustomerId { get; }    // yes\npublic Customer Customer { get; }  // no: drags the whole customer in\n```\n\nAn object reference makes the other aggregate part of your load, your change tracking and your locking. An id keeps the boundary visible. If you need the customer, you load it on purpose.\n\n**One aggregate per transaction.** If a command seems to need two aggregates changed together, change one and tell the other afterwards. That is **eventual consistency**: the second change lands a moment later, not in the same write. It's a guideline, not a law. Break it knowingly, not by accident.\n\n**Domain events.** An aggregate records that something happened, in the past tense: `OrderCancelled`. It adds the event to a list on itself. After `SaveChanges`, infrastructure publishes them and handlers react: refund the card, email the customer. To avoid losing events if the process dies between save and publish, many teams use an **outbox**: write the events into a table in the same transaction, and a background job sends them.\n\n**Factories.** A static method or class that builds an aggregate already valid, e.g. `Order.Place(customerId, lines)`. No half-built objects ever exist.\n\n**Domain services.** A stateless class for a rule that spans aggregates or belongs to none of them, like `PricingPolicy` that needs the order and the customer's discount tier. Use it for the leftovers. If every rule ends up there, you're back to anaemic.\n\n**Value objects in C#.** Use `record` for `Money`, `RiskScore`, `Address`. Validate in the constructor so an invalid one can't exist. In EF Core, map them with `ComplexProperty` or `OwnsOne` so they live in the same row."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use it:**\n\n- The same `if (order.Status == ...)` check appears in several places, and they've drifted apart.\n- Bugs where something was saved in an impossible state, like closed with open actions, or shipped and cancelled.\n- Public setters everywhere, and a code review can't tell who is allowed to change what.\n- A change to one rule means a hunt across controllers, jobs and Lambdas.\n\n**The simpler alternative that's often enough.** A plain CRUD service with validation attributes, or a **transaction script** (one function per use case that does the work top to bottom). For a lookup table or a settings page, an aggregate is ceremony. Don't build a captain for a rowing boat.\n\n**What seniors argue about:**\n\n- *How rich?* Some keep EF entities as the domain model. Others split them into separate persistence models. The first is less code, the second is purer. Most teams are fine with the first.\n- *How big?* Almost everyone starts too big. If a screen loads an aggregate just to show a list, that's a read-side job: query a flat projection (a slim, read-only shape) instead.\n- *In-process events or an outbox?* In-process is simple but can lose events on a crash. The outbox costs a table and a worker, but is safe when a refund or an email depends on the event."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking platform lets customers cancel an order. The rule: you can cancel until it ships, and a paid order must be refunded. Over two years that rule got copied into the public API, the back-office admin tool, a nightly 'abandoned order' job and the refund Lambda. The admin copy forgot the shipped check, and one weekend support cancelled forty dispatched orders.\n\nThe fix wasn't a big rewrite. The team added `Order.Cancel(reason)` as a method on the aggregate root, holding the rule once. It throws a `DomainException` if the order is shipped or already cancelled, and it raises `OrderCancelled`. Then they moved the callers over one at a time, each a small pull request.\n\nThe trick was the last step. Once all four callers used `Cancel`, they made the `Status` setter `private`. The compiler then listed every remaining place that still poked the field. Two were found that grep had missed.\n\nThe refund stopped being a call inside the cancel code. It became a handler for `OrderCancelled`, running after the save, through an outbox, so a Lambda crash can't leave an order cancelled but unrefunded. Order and Payment stayed separate aggregates and refer to each other by id.\n\nThe result: the next rule change ('no cancelling within an hour of dispatch') was one edit in one file."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Huge aggregates that load the world.** `Customer` containing every order, every address and every invoice. Every command loads and locks all of it. If two users touch different orders, they still collide on one customer. Shrink it to what one invariant needs.\n- **Public setters.** One `order.Status = ...` in a controller undoes everything. Private setters, methods named after business actions.\n- **Exposing the mutable list.** `public List<OrderLine> Lines { get; }` lets callers do `.Add()` and bypass the root. Return `IReadOnlyList`.\n- **Navigation properties to other aggregates.** They quietly widen the aggregate. Use ids.\n- **Changing several aggregates in one transaction because it's easy.** It works until two of them become hot rows, or live in different services.\n- **Domain services that swallow all the logic.** If the entities are empty shells again, you've rebuilt the anaemic model with extra steps.\n- **Value objects with a public parameterless constructor or mutable properties.** If it can be edited in place, it isn't a value object.\n- **Publishing events before the save succeeds.** Handlers act on something that then rolls back."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "before: anaemic Order, rule lives in the controller (and its copies)",
+      "source": "public class Order // just a bag of public setters\n{\n    public Guid Id { get; set; }\n    public string Status { get; set; } = \"Placed\";\n    public List<OrderLine> Lines { get; set; } = [];\n}\n\n[HttpPost(\"{id:guid}/cancel\")]\npublic async Task<IActionResult> Cancel(Guid id)\n{\n    var order = await db.Orders.FindAsync(id);\n    if (order!.Status == \"Shipped\") return Conflict();\n    order.Status = \"Cancelled\";\n    await db.SaveChangesAsync();\n    return NoContent();\n}",
+      "bad": [
+        4,
+        5,
+        12,
+        13
+      ],
+      "good": []
+    },
+    {
+      "file": "Order.cs",
+      "lang": "cs",
+      "caption": "after: the root owns the rule, hides its state and raises an event",
+      "source": "public sealed class Order : AggregateRoot\n{\n    private readonly List<OrderLine> _lines = [];\n    public Guid Id { get; } = Guid.NewGuid();\n    public OrderStatus Status { get; private set; } = OrderStatus.Placed;\n    public IReadOnlyList<OrderLine> Lines => _lines;\n\n    public void Cancel(string reason)\n    {\n        if (Status is OrderStatus.Shipped or OrderStatus.Cancelled)\n            throw new DomainException($\"Cannot cancel a {Status} order.\");\n        Status = OrderStatus.Cancelled;\n        Raise(new OrderCancelled(Id, reason));\n    }\n}",
+      "bad": [],
+      "good": [
+        3,
+        5,
+        6,
+        8,
+        10,
+        11,
+        12,
+        13
+      ]
+    },
+    {
+      "file": "Money.cs",
+      "lang": "cs",
+      "caption": "value object: a record, equal by value, changed only by making a new copy",
+      "source": "public sealed record Money(decimal Amount, string Currency)\n{\n    public static Money Zero(string currency) => new(0m, currency);\n    public Money Add(Money other) =>\n        Currency == other.Currency\n            ? this with { Amount = Amount + other.Amount }\n            : throw new DomainException(\"Currency mismatch.\");\n}",
+      "bad": [],
+      "good": [
+        1,
+        4,
+        5,
+        6,
+        7
+      ]
+    }
+  ],
+  "soundbite": "I'd put the cancellation rule in one place: a Cancel method on the Order aggregate root, which checks the state, changes it and raises an OrderCancelled event. Then I'd move each of the four services over to call it, make the status setter private so the compiler finds any stragglers, and let things like refunds react to the event instead of repeating the rule."
+}

@@ -1,0 +1,131 @@
+{
+  "monster": {
+    "name": "The Desk Dodger",
+    "taunt": "Your bag scanner asked for my boarding pass, and passport control never even saw me."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "After a 'tidy-up' PR, every protected endpoint returns 401 Unauthorized, even with a valid Auth0 token. Click the line that runs too early.",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "var builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddAuthentication().AddJwtBearer();\nbuilder.Services.AddAuthorization();\nvar app = builder.Build();\n\napp.UseExceptionHandler(\"/error\");\napp.UseHsts();\napp.UseRouting();\napp.UseAuthorization();\napp.UseAuthentication();\napp.MapControllers().RequireAuthorization();\napp.Run();"
+      },
+      "answerLine": 9,
+      "explanation": "Middleware runs in the order you register it. Here authorisation runs before anyone has read the token, so HttpContext.User is still anonymous. The policy fails and returns a 401 every time. It's like checking someone's visa before they've shown their passport. Authentication says who you are. Authorisation decides what you may do, so it needs that answer first. Swap lines 9 and 10."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Some API clients get 403 Forbidden, but only when they forget the X-Tenant-Id header. The users and tokens are valid. What's the right fix?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "app.UseRouting();\napp.UseAuthentication();\napp.Use(async (ctx, next) =>\n{\n    if (ctx.Request.Headers.TryGetValue(\"X-Tenant-Id\", out var id))\n        ctx.Items[\"TenantId\"] = id.ToString();\n    await next(ctx);\n});\napp.UseAuthorization(); // \"SameTenant\" compares the user's tenant claim with Items[\"TenantId\"]\napp.MapControllers().RequireAuthorization(\"SameTenant\");"
+      },
+      "options": [
+        "Swap the order so UseAuthorization runs before the tenant middleware.",
+        "Make the SameTenant policy succeed when TenantId is null, so these requests get through.",
+        "Return 400 from the tenant middleware when the header is missing, without calling next.",
+        "Wrap await next(ctx) in try/catch and turn any failure into a 400."
+      ],
+      "answer": 2,
+      "explanation": "The tenant desk sees no header and waves the request through anyway. The next desk, authorisation, then compares the user's tenant with nothing and refuses. So the client gets a misleading 403 that looks like a security problem. The missing header is really a bad request. The desk that owns the check should stop the request there with a clear 400 and never call next. That's short-circuiting: a handler ends the chain itself instead of passing the request on.",
+      "tempting": "Letting the policy pass on a null tenant does make the 403s go away. But the policy can no longer prove the user belongs to the tenant whose data they're touching. You've traded a confusing error for a cross-tenant data leak."
+    },
+    {
+      "type": "order",
+      "prompt": "You're rebuilding Program.cs for a public API that's called from a browser SPA. Put the pipeline registrations in the order they should be added.",
+      "items": [
+        "app.UseExceptionHandler()",
+        "app.UseHsts()",
+        "app.UseRouting()",
+        "app.UseCors()",
+        "app.UseAuthentication()",
+        "app.UseAuthorization()",
+        "app.MapControllers()"
+      ],
+      "explanation": "The exception handler goes first because it's the outermost layer. It can only catch errors from middleware registered after it. HSTS tells the browser to use HTTPS from now on, and it applies to every response, so it goes near the top. Routing works out which endpoint the request is for. CORS needs that endpoint's policy, and it must answer browser preflight requests before auth rejects them for having no token. (A preflight is the OPTIONS request a browser sends first to ask whether a cross-origin call is allowed.) Authentication sets the user, and authorisation then checks what that user may do. Endpoints come last."
+    },
+    {
+      "type": "multi",
+      "situation": "Code review",
+      "prompt": "A colleague adds this as the first custom middleware, registered after UseExceptionHandler. A controller action throws before writing anything to the response. Which of these happen? Select all that apply.",
+      "code": {
+        "file": "RequestLoggingMiddleware.cs",
+        "lang": "cs",
+        "source": "public sealed class RequestLoggingMiddleware(RequestDelegate next, ILogger<RequestLoggingMiddleware> log)\n{\n    public async Task InvokeAsync(HttpContext ctx)\n    {\n        var sw = Stopwatch.StartNew();\n        try { await next(ctx); }\n        catch (Exception ex) { log.LogError(ex, \"Request failed\"); }\n\n        log.LogInformation(\"{Path} -> {Status} in {Ms}ms\",\n            ctx.Request.Path, ctx.Response.StatusCode, sw.ElapsedMilliseconds);\n    }\n}"
+      },
+      "options": [
+        "Kestrel still sees the exception and returns a 500 by itself.",
+        "The client gets a 200 with an empty body.",
+        "The exception is rethrown after logging, so behaviour doesn't change.",
+        "UseExceptionHandler never sees the error, so no ProblemDetails 500 is returned.",
+        "The access log records 200, so error-rate dashboards stay green."
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "The catch block swallows the exception: it handles it and never rethrows. That ends the failure at this middleware. A response's status code is 200 unless something changes it, and nothing did. So the client gets an empty 200, and the outer exception handler never gets a chance to produce a proper 500 with a ProblemDetails body. The log line reads that same 200, so monitoring stays green too. The fix is try/finally, or log in the catch and then `throw;`. Logging middleware should observe failures, not decide them."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each piece of work to the tool you'd actually reach for.",
+      "pairs": [
+        {
+          "left": "Expenses over £10k need manager, then finance, then CFO sign-off; any of them can reject",
+          "right": "An approval chain: each handler approves, rejects or passes the request up"
+        },
+        {
+          "left": "Reject any API request from a suspended tenant before a controller runs",
+          "right": "ASP.NET Core middleware that short-circuits with a 403"
+        },
+        {
+          "left": "Call the API with the user's Auth0 access token without exposing it to browser JavaScript",
+          "right": "A Next.js BFF proxy route that attaches the token server-side"
+        },
+        {
+          "left": "Pick a discount from one of three fixed rules based on the customer's plan",
+          "right": "A plain switch expression, with no chain at all"
+        }
+      ],
+      "explanation": "The expense flow is chain of responsibility in its classic form. Each approver decides whether to handle the request or pass it on, and you can add or reorder approvers without touching the others. A suspended tenant should be stopped at the earliest desk, so a short-circuiting middleware fits. The BFF proxy is also a link in a chain: browser, Next.js server, then API. It's the only link that holds the token. (BFF means 'backend for frontend': a small server that sits between your UI and your APIs.) The discount is a trap. Exactly one rule applies and it's picked by plan, so nothing gets passed along. A switch is clearer than a chain."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "You've built a minimal Use/Run pipeline for the exercise. What does this print?",
+      "code": {
+        "file": "PipelineDemo.cs",
+        "lang": "cs",
+        "source": "var app = new Pipeline();\napp.Use(async (ctx, next) => { Console.Write(\"A1 \"); await next(ctx); Console.Write(\"A2 \"); });\napp.Use(async (ctx, next) =>\n{\n    Console.Write(\"B1 \");\n    if (ctx.TenantId is null) { ctx.Status = 400; return; }\n    await next(ctx);\n    Console.Write(\"B2 \");\n});\napp.Use(async (ctx, next) => { Console.Write(\"C1 \"); await next(ctx); Console.Write(\"C2 \"); });\napp.Run(ctx => { Console.Write(\"H \"); return Task.CompletedTask; });\n\nawait app.Build()(new Ctx { TenantId = null });"
+      },
+      "options": [
+        "A1 B1 C1 H C2 B2 A2",
+        "A1 B1",
+        "A1 B1 A2",
+        "A1 B1 B2 A2"
+      ],
+      "answer": 2,
+      "explanation": "Each middleware wraps the next one, like layers of an onion. B returns early, so C and the handler never run, and neither does B's own code after the return. But A's await finishes when B returns, so A's code after next still runs on the way back out. That's how outer logging middleware still gets to record the 400.",
+      "tempting": "'A1 B1' assumes a short-circuit stops the whole pipeline. It only stops the request travelling inward. Every layer that already called next still finishes its 'after' code."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Finish the minimal pipeline below. It doesn't use ASP.NET. Use adds middleware that receives (ctx, next), Run sets the final handler, and Build composes them so the first Use runs first. Then register three middleware. Logging goes outermost: it records the path and final status even if something throws, and it must not swallow the exception. Tenant resolution reads X-Tenant-Id; if the header is missing it sets Status 400 and doesn't call next. Auth reads Authorization; if it's missing it sets 401, and it must run after tenant resolution. Send two requests, one valid and one without X-Tenant-Id. Print each request's Status and Log, and show that the second never reaches auth or the handler.",
+    "starter": "using System;\nusing System.Collections.Generic;\nusing System.Threading.Tasks;\n\npublic sealed class Ctx\n{\n    public string Path { get; init; } = \"/orders\";\n    public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);\n    public string? TenantId { get; set; }\n    public string? User { get; set; }\n    public int Status { get; set; } = 200;\n    public List<string> Log { get; } = new();\n}\n\npublic delegate Task RequestDelegate(Ctx ctx);\n\npublic sealed class Pipeline\n{\n    private readonly List<Func<RequestDelegate, RequestDelegate>> _components = new();\n    private RequestDelegate _terminal = ctx => { ctx.Status = 404; return Task.CompletedTask; };\n\n    public Pipeline Use(Func<Ctx, RequestDelegate, Task> middleware)\n    {\n        // TODO: adapt middleware into a Func<RequestDelegate, RequestDelegate> and store it\n        return this;\n    }\n\n    public void Run(RequestDelegate terminal)\n    {\n        // TODO: store the terminal handler\n    }\n\n    public RequestDelegate Build()\n    {\n        // TODO: compose so the first registered middleware is the outermost\n        throw new NotImplementedException();\n    }\n}\n\npublic static class Program\n{\n    public static async Task Main()\n    {\n        var app = new Pipeline();\n\n        // TODO: logging middleware (outermost; try/finally; never swallow)\n        // TODO: tenant middleware: X-Tenant-Id missing -> Status = 400, do not call next\n        // TODO: auth middleware: Authorization missing -> Status = 401, do not call next\n        // app.Run(ctx => { ctx.Log.Add($\"handled for tenant {ctx.TenantId}\"); return Task.CompletedTask; });\n\n        // var pipeline = app.Build();\n        // TODO: send one request with both headers and one without X-Tenant-Id; print Status and Log\n    }\n}",
+    "rubric": [
+      "Use/Build compose correctly: first registered runs outermost and each component receives the next delegate (5)",
+      "Run sets the terminal handler, and it's only reached when every middleware calls next (2)",
+      "Tenant middleware returns 400 on a missing X-Tenant-Id without calling next (4)",
+      "Auth middleware is registered after tenant resolution and returns 401 without calling next (3)",
+      "Logging is outermost and uses try/finally (or log-and-rethrow), so status is recorded and exceptions aren't swallowed (4)",
+      "Demo runs both requests and the log proves the tenant-less request never reached auth or the handler (2)"
+    ],
+    "max": 20
+  }
+}

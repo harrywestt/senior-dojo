@@ -1,0 +1,131 @@
+{
+  "monster": {
+    "name": "The Brick-Shuffler",
+    "taunt": "Pull one brick from the middle of your list and watch me rebuild every model after it."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A teammate removes \"emails\" from the list, which was [\"orders\", \"emails\", \"refunds\", \"sms\"]. Changing an SQS queue's name forces a replacement. What does the plan do?",
+      "code": {
+        "file": "queues.tf",
+        "lang": "hcl",
+        "source": "variable \"queue_names\" {\n  type = list(string)\n}\n\nresource \"aws_sqs_queue\" \"this\" {\n  count = length(var.queue_names)\n  name  = var.queue_names[count.index]\n\n  message_retention_seconds = 345600\n}"
+      },
+      "options": [
+        "Destroys only the emails queue; the others keep their addresses",
+        "Updates the names of refunds and sms in place, with no downtime",
+        "Fails to plan because count can't shrink once the resources exist",
+        "Replaces [1] and [2] under new names and destroys [3], so refunds and sms lose in-flight messages"
+      ],
+      "answer": 3,
+      "explanation": "count tracks resources by position, not by name. Remove the second item and every later item shifts up one slot. Slot [1] used to be emails and is now refunds. Slot [2] used to be refunds and is now sms. Slot [3] has nothing left in it. Each rename forces a replacement, so two healthy queues are destroyed and recreated, and the last slot is deleted. The fix is for_each over a map, or over toset(), keyed by name. Then each queue's address is its name, not its position.",
+      "tempting": "Destroying only emails is what you meant to happen, and it's what for_each would do. With count, Terraform has no idea which name used to sit at which index. It only sees that each slot's name has changed."
+    },
+    {
+      "type": "spot",
+      "prompt": "queues.yaml sets retention_seconds: 1209600 for the orders queue. Yet the plan shows 345600 for every queue, and there's no error anywhere. Click the line that causes it.",
+      "code": {
+        "file": "locals.tf",
+        "lang": "hcl",
+        "source": "locals {\n  raw = yamldecode(file(\"${path.module}/queues.yaml\"))\n\n  queues = {\n    for name, q in local.raw.queues : name => {\n      fifo      = try(q.fifo, false)\n      retention = try(q.retention_secs, 345600)\n      dlq       = try(q.dlq, true)\n    }\n  }\n}"
+      },
+      "answerLine": 7,
+      "explanation": "The YAML key is retention_seconds, but the code reads retention_secs. That attribute doesn't exist, so the lookup fails. try() swallows the failure and quietly returns the 4-day default. try() can't tell 'this field is optional' apart from 'I misspelled the field'. A safer approach is to declare the input as a typed variable, e.g. map(object({ retention_seconds = optional(number, 345600) }))). The default is still handled by optional(). But an unknown or misspelt key now fails loudly at plan time instead of being quietly replaced."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each requirement in the queue module to the mechanism you'd reach for.",
+      "pairs": [
+        {
+          "left": "Reject a queue name containing spaces or over 80 characters, using only the input itself",
+          "right": "validation block on the variable"
+        },
+        {
+          "left": "Refuse to create the queue if the KMS key found via a data source is in another region",
+          "right": "precondition in the resource's lifecycle block"
+        },
+        {
+          "left": "After reading an existing DLQ, guarantee it is FIFO before any other resource relies on it",
+          "right": "postcondition on the data source"
+        },
+        {
+          "left": "Keep a webhook signing secret out of plan output, including any outputs built from it",
+          "right": "sensitive = true on the variable"
+        }
+      ],
+      "explanation": "A validation block checks a variable when it comes in, before Terraform plans anything. A precondition runs just before a resource is planned. It can look at other resources and data sources, so it suits checks that span more than one input. A postcondition checks what came back from a resource or data source. Anything that depends on that object only sees it once the check has passed. sensitive = true carries forward automatically. Any local or output built from a sensitive value is also sensitive. An output that uses it must be marked sensitive too, or plan stops with an error."
+    },
+    {
+      "type": "order",
+      "prompt": "You're moving a live module from count to for_each keyed by queue name, without recreating any queue. Put the steps in order.",
+      "items": [
+        "Build a map in locals keyed by queue name",
+        "Switch the resource from count to for_each over that map",
+        "Add moved blocks from each numeric index to its name key",
+        "Run plan and confirm it shows moves, not destroy and create",
+        "Apply in every environment that uses the module",
+        "Delete the moved blocks once every state has been migrated"
+      ],
+      "explanation": "You need the keys before the resource can use them. You need the new addresses before a moved block can point at them. A moved block tells Terraform that aws_sqs_queue.this[0] is now aws_sqs_queue.this[\"orders\"]. Terraform then rewrites the state instead of destroying and recreating the queue. Plan is your proof: it should show only moves. Leave the moved blocks in until every state, in every environment, has been applied. Delete them sooner and any state that hasn't caught up will destroy and recreate those queues."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "This pull request adds a security group for queue workers. Which review comment should you leave?",
+      "code": {
+        "file": "sg.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_security_group\" \"worker\" {\n  name   = \"queue-worker\"\n  vpc_id = var.vpc_id\n\n  dynamic \"egress\" {\n    for_each = [{ port = 443, cidr = \"0.0.0.0/0\" }]\n    content {\n      from_port   = egress.value.port\n      to_port     = egress.value.port\n      protocol    = \"tcp\"\n      cidr_blocks = [egress.value.cidr]\n    }\n  }\n}"
+      },
+      "options": [
+        "Move the rule list into a variable so callers can add more rules later",
+        "Give each rule its own security group with for_each on the resource",
+        "Write a plain egress block; looping over a hard-coded one-item list adds nothing",
+        "Nest a second dynamic block keyed by protocol so UDP rules fit later"
+      ],
+      "answer": 2,
+      "explanation": "A dynamic block exists to repeat a nested block when the number of copies comes from data. Here the data is a literal list with one item in it. So the loop adds indirection and nothing else: the reader has to work through egress.value.port just to learn the port is 443. A plain egress block says the same thing in fewer lines. Reach for dynamic only when the number of blocks genuinely varies.",
+      "tempting": "Making it a variable feels like good design. But no caller needs it yet. You'd be adding inputs, and a dynamic block to go with them, for a need nobody has. That's how modules end up unreadable."
+    },
+    {
+      "type": "multi",
+      "prompt": "Predict the values of these locals. Select all that apply.",
+      "code": {
+        "file": "locals.tf",
+        "lang": "hcl",
+        "source": "locals {\n  queues = {\n    orders  = { team = \"checkout\", fifo = true }\n    emails  = { team = \"comms\", fifo = false }\n    refunds = { team = \"checkout\", fifo = true }\n    sms     = { team = \"comms\", fifo = false }\n  }\n\n  by_team    = { for name, q in local.queues : q.team => name... }\n  fifo_names = [for name, q in local.queues : name if q.fifo]\n}"
+      },
+      "options": [
+        "by_team.checkout is [\"orders\", \"refunds\"]",
+        "fifo_names is [\"orders\", \"refunds\"], because a for over a map walks its keys in lexical order",
+        "Without the ..., by_team keeps only the last queue it sees for each team",
+        "by_team.comms is the single string \"sms\"",
+        "Without the ..., plan fails with a duplicate key error",
+        "fifo_names is a set, so its order isn't guaranteed"
+      ],
+      "answers": [
+        0,
+        1,
+        4
+      ],
+      "explanation": "The ... after the value switches on grouping mode. Each key collects a list of every value that maps to it. Without it, two queues sharing a team means two identical keys, and Terraform raises an error instead of quietly picking one. A for expression in square brackets always produces a list, never a set. Terraform walks map keys in lexical order: emails, orders, refunds, sms. The if keeps only the FIFO queues, so the result is [\"orders\", \"refunds\"]."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Write variables.tf and locals.tf for a queue module. Input: a map of queue definitions keyed by name, each with fifo (bool, default false), retention_seconds (number, default 345600) and dlq (bool, default true). Validate that every name is 1-75 characters of letters, digits, hyphens or underscores, and that retention is between 60 and 1209600 seconds. In locals, produce a flattened list with one entry per main queue plus one per DLQ. Each entry needs: key, name (with a .fifo suffix where FIFO), fifo, retention_seconds and is_dlq. Then turn that list into a map that for_each can use. The code should be terraform fmt clean.",
+    "starter": "# variables.tf\nvariable \"queues\" {\n  description = \"Queue definitions keyed by base name\"\n  type = map(object({\n    # TODO: fifo, retention_seconds, dlq with optional() defaults\n  }))\n\n  # TODO: validation on names\n  # TODO: validation on retention\n}\n\n# locals.tf\nlocals {\n  # TODO: flattened list of main queues + DLQs\n  queue_list = []\n\n  # TODO: map for for_each, keyed by a stable key\n  queues_for_each = {}\n}",
+    "rubric": [
+      "Type is map(object(...)) using optional() with sensible defaults, not any or try() (3)",
+      "Name validation uses alltrue() over the keys with a regex and a clear error_message (3)",
+      "Retention validation checks the 60-1209600 bounds for every queue and gives a clear error_message (3)",
+      "flatten() over a nested for produces main queues plus a DLQ entry only where dlq is true (4)",
+      "FIFO names get the .fifo suffix, and each DLQ matches its parent's FIFO setting (2)",
+      "The for_each map is keyed by a stable string (e.g. orders, orders-dlq), never by list index (3)",
+      "Idiomatic and fmt clean: aligned =, no needless dynamic blocks or copy-paste (2)"
+    ],
+    "max": 20
+  }
+}

@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Ledger Wraith",
+    "taunt": "Every change you ever made is written in my ledger, and you'll replay every one of them before you see your balance."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "A product owner on a CRUD-heavy controls app says: 'Compliance needs the full history of every change: who, what, when.' The domain has few rules beyond validation. What do you build?",
+      "options": [
+        "Event-source the Control aggregate so history is the source of truth",
+        "Full CQRS with separate read and write databases, synced over SQS",
+        "Keep the CRUD model and write an append-only audit table in the same transaction as each change",
+        "Turn on Postgres logical replication and keep the WAL as the history"
+      ],
+      "answer": 2,
+      "explanation": "The ask is for a record of what changed. That's an audit log. You can get one by writing an append-only audit row (who, when, before/after) in the same transaction as the change, for example from an EF Core SaveChanges interceptor. That gives compliance their history and leaves the current-state model you already query easily. Event sourcing pays off when the events are the business itself, meaning rich behaviour, rules that depend on history, or a need to rebuild new views of the past. It costs you projections, event versioning and harder GDPR erasure.",
+      "tempting": "Event sourcing sounds like the textbook answer to 'full history', but here it means paying every cost of an event store to get what an audit table gives you, on a domain with no behaviour to model."
+    },
+    {
+      "type": "spot",
+      "prompt": "An auditor complains that a control's 'Approved at' date changes every time someone opens it. The state is rebuilt from events on every load. Click the line that causes it.",
+      "code": {
+        "file": "Controls/ControlState.cs",
+        "lang": "cs",
+        "source": "public sealed record ControlState(Guid Id, ControlStatus Status, DateTimeOffset? ApprovedAt)\n{\n    public static ControlState Empty => new(Guid.Empty, ControlStatus.Draft, null);\n\n    public ControlState Apply(IControlEvent e) => e switch\n    {\n        ControlCreated c => this with { Id = c.ControlId, Status = ControlStatus.Draft },\n        ControlApproved => this with { Status = ControlStatus.Approved, ApprovedAt = DateTimeOffset.UtcNow },\n        ControlRetired => this with { Status = ControlStatus.Retired },\n        _ => this\n    };\n\n    public static ControlState Fold(IEnumerable<IControlEvent> history) => history.Aggregate(Empty, (s, e) => s.Apply(e));\n}"
+      },
+      "answerLine": 8,
+      "explanation": "Line 8 sets ApprovedAt from the clock at replay time, not from the event. Every load folds the history again, so every load produces a new 'approval' time. Apply must be a pure function of the current state and the event: the same events must always give the same state. Anything that came from the outside world (time, the user, a price) has to be captured in the event when the command runs, e.g. ControlApproved(ApprovedBy, ApprovedAt). Apply then copies it."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review: a teammate's first cut of the Control event stream. Which events will cause you pain later? Select all that apply.",
+      "code": {
+        "file": "Controls/ControlEvents.cs",
+        "lang": "cs",
+        "source": "public interface IControlEvent { Guid ControlId { get; } }\n\npublic sealed record ControlCreated(Guid ControlId, string Title, string OwnerId) : IControlEvent;\npublic sealed record ControlUpdated(Guid ControlId, Dictionary<string, object?> Changes) : IControlEvent;\npublic sealed record ControlRowSaved(Guid ControlId, ControlDto Row) : IControlEvent;\npublic sealed record ControlOwnerReassigned(Guid ControlId, string FromOwnerId, string ToOwnerId, string Reason) : IControlEvent;\npublic sealed record ControlEvidenceAttached(Guid ControlId, Guid EvidenceId, DateTimeOffset AttachedAt) : IControlEvent;\npublic sealed record ControlStatusSet(Guid ControlId, int Status) : IControlEvent;"
+      },
+      "options": [
+        "ControlUpdated: a bag of field changes",
+        "ControlRowSaved: a snapshot of the whole DTO",
+        "ControlOwnerReassigned with from, to and reason",
+        "ControlEvidenceAttached with the time it happened",
+        "ControlStatusSet carrying a raw int",
+        "ControlCreated with title and owner"
+      ],
+      "answers": [
+        0,
+        1,
+        4
+      ],
+      "explanation": "Good events record a business fact in past tense, using the domain's words. 'Owner reassigned because X' tells you why something happened. 'ControlUpdated' with a dictionary, or 'RowSaved' with the whole DTO, only records that a row changed. Projections then have to work out the meaning by diffing, and every schema change breaks them. ControlRowSaved also ties your permanent history to a DTO that will change. ControlStatusSet with an int hides intent, because approved, rejected and retired are different facts with different rules. And it breaks old events silently if someone reorders the enum. Split it into ControlApproved, ControlRetired and so on."
+    },
+    {
+      "type": "order",
+      "prompt": "A user clicks 'Approve' on a control in an event-sourced system with snapshots. Put the server-side steps in the order they happen.",
+      "items": [
+        "Load the latest snapshot for the control's stream",
+        "Load the events recorded after the snapshot's version",
+        "Fold those events onto the snapshot to rebuild current state",
+        "Check invariants, e.g. the control has evidence and isn't retired",
+        "Append ControlApproved with the expected stream version, rejecting on conflict",
+        "Projections pick up the new event and update the 'controls by status' read model"
+      ],
+      "explanation": "A snapshot is just a cached fold, so you start from it and replay only the events after it. Rules are checked against the rebuilt state, which is the only reliable current state you have. The append carries the version you loaded, so a concurrent approve or retire is rejected rather than silently interleaved. That's optimistic concurrency. Read models update afterwards, which is why they're eventually consistent: for a moment the list page can lag the truth."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each production situation on an event-sourced system to the technique you'd reach for.",
+      "pairs": [
+        {
+          "left": "ControlApproved gained a required ApprovedBy field; three years of old events don't have it",
+          "right": "Upcaster that converts v1 events to v2 when they're read"
+        },
+        {
+          "left": "A customer invokes their right to erasure, but events are immutable and appear in backups",
+          "right": "Crypto-shredding: encrypt personal data per subject, then delete the key"
+        },
+        {
+          "left": "Finance wants a new 'approvals per month since 2022' report",
+          "right": "New projection built by replaying the full event history"
+        },
+        {
+          "left": "A long-lived control with 40,000 events takes seconds to load",
+          "right": "Snapshot every N events and fold only the tail"
+        }
+      ],
+      "explanation": "Events are a permanent record, so you don't rewrite old ones when the schema changes. Instead you upgrade them as they're read. That's upcasting. Immutability also clashes with GDPR erasure. The usual workaround is to keep personal data out of events, or to encrypt it with a per-person key you can throw away. Replay is the big payoff: a question nobody planned for becomes a new projection over history you already have. Snapshots fix load time, but they're an optimisation, not the source of truth."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "POST /controls appends ControlCreated and returns 201. A Lambda consuming SQS updates the controls_by_status table, which the list page reads. What do users see after creating a control?",
+      "code": {
+        "file": "web/hooks/useCreateControl.ts",
+        "lang": "ts",
+        "source": "export function useCreateControl() {\n  const qc = useQueryClient();\n  return useMutation({\n    mutationFn: (input: NewControl) =>\n      api.post<{ id: string; version: number }>(\"/controls\", input),\n    onSuccess: () => {\n      qc.invalidateQueries({ queryKey: [\"controls\", \"by-status\"] });\n    },\n  });\n}"
+      },
+      "options": [
+        "The new control always appears, because the refetch runs after the 201",
+        "It's often missing on first load. The refetch races the projection and returns the read model before it catches up",
+        "A 409 Conflict, because the read model and the event store disagree on the version",
+        "The control appears twice: once from the refetch and once when the projection finishes"
+      ],
+      "answer": 1,
+      "explanation": "The 201 means the event is stored, not that the read model has caught up. The refetch reads controls_by_status, which only changes once SQS delivers the message and the Lambda runs. So users often see a list without their new control, and many will click Create again. You can design for this. Return the new id and version, and write the item into the TanStack cache from the response (an optimistic update). Or poll until the read model has processed that version. Or, for this one view, update the projection in the same transaction as the append.",
+      "tempting": "invalidateQueries does trigger a fresh request, so it feels safe. But fresh only means 'read again', and the store it reads from is eventually consistent."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Event-source a small Control aggregate in TypeScript. Define the events as a discriminated union. Write a pure apply/fold that rebuilds state. Write a command handler for approve and retire that checks invariants: you can't approve without evidence, a retired control can't change, and it must reject if the expected version doesn't match. Finally, write a projection that builds a 'controls by status' read model (status -> set of control ids) and is safe to run twice on the same event.",
+    "starter": "type ControlStatus = \"draft\" | \"approved\" | \"retired\";\n\ntype ControlEvent =\n  | { type: \"ControlCreated\"; controlId: string; title: string; at: string }\n  | { type: \"EvidenceAttached\"; controlId: string; evidenceId: string; at: string };\n  // TODO: ControlApproved, ControlRetired (capture who/when in the event)\n\ntype Stored = { event: ControlEvent; version: number };\n\ntype ControlState = {\n  id: string;\n  status: ControlStatus;\n  evidenceCount: number;\n  version: number;\n};\n\nconst empty: ControlState = { id: \"\", status: \"draft\", evidenceCount: 0, version: 0 };\n\nexport function apply(state: ControlState, s: Stored): ControlState {\n  // TODO: pure — no clocks, no I/O\n  return state;\n}\n\nexport const fold = (history: Stored[]): ControlState => history.reduce(apply, empty);\n\nexport function approve(history: Stored[], expectedVersion: number, by: string, now: Date): ControlEvent[] {\n  // TODO: rebuild state, check version and invariants, return new events (don't mutate)\n  return [];\n}\n\nexport function retire(history: Stored[], expectedVersion: number, by: string, reason: string, now: Date): ControlEvent[] {\n  // TODO\n  return [];\n}\n\n// Read model: status -> control ids, plus last version seen per control\ntype ByStatus = { byStatus: Record<ControlStatus, Set<string>>; seen: Map<string, number> };\n\nexport function project(model: ByStatus, s: Stored): ByStatus {\n  // TODO: idempotent — ignore events already processed\n  return model;\n}\n",
+    "rubric": [
+      "Events are past-tense business facts (ControlApproved, ControlRetired) carrying who/when/reason, not generic updates (3)",
+      "apply/fold is pure: switch on the event type, no clock or I/O, and the same history always gives the same state (4)",
+      "Command handlers rebuild state by folding and reject on expected version mismatch (3)",
+      "Invariants enforced: no approval without evidence, retired is terminal, no double approval (4)",
+      "Handlers return new events rather than mutating state, and time comes from the `now` argument (2)",
+      "Projection moves the id between status buckets correctly and is idempotent via the per-control version check (4)"
+    ],
+    "max": 20
+  }
+}

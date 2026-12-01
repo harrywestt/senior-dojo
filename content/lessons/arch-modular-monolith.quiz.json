@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Tangled Hydra",
+    "taunt": "Chop me into nine services if you like. Every head still drinks from the same database."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Billing renamed `subscriptions` to `customer_subscriptions` in a routine migration. The monthly revenue report in Reporting failed in production. Billing says they didn't know anyone read that table. What is the right fix?",
+      "code": {
+        "file": "Reporting/Queries/RevenueByPlan.sql",
+        "lang": "sql",
+        "source": "-- Runs nightly against the shared Postgres database\nSELECT p.name       AS plan,\n       SUM(o.total) AS revenue\nFROM orders.orders o\nJOIN billing.subscriptions s ON s.customer_id = o.customer_id\nJOIN billing.plans p         ON p.id = s.plan_id\nWHERE o.placed_at >= date_trunc('month', now())\n  AND o.status <> 'Cancelled'\nGROUP BY p.name\nORDER BY revenue DESC;"
+      },
+      "options": [
+        "Add a CI check that fails any Billing migration touching a table referenced in another module's SQL",
+        "Billing exposes a contract (events or a read API); Reporting builds its own read model from it",
+        "Add a view `billing.subscriptions` over the new table so existing queries keep working",
+        "Merge Reporting into Billing so the two always change and deploy together"
+      ],
+      "answer": 1,
+      "explanation": "The report broke because it reached into tables Billing owns. That made Billing's private storage into a public API that nobody agreed to. The lasting fix is a published contract. Billing emits `SubscriptionChanged`, or offers a query endpoint. Reporting keeps its own copy, shaped for reporting. After that, Billing can rename tables freely, and Reporting depends only on what Billing has promised to keep stable.",
+      "tempting": "The view or the CI check stops tonight's outage. Both make the coupling permanent, though. Billing can now never reshape its own tables without checking with every reader. You'd be paying to keep the leak open rather than closing it."
+    },
+    {
+      "type": "spot",
+      "prompt": "This handler compiles and passes its tests. In review you notice it breaks the module boundary between Orders and Billing. Click the line that causes it.",
+      "code": {
+        "file": "Orders/Application/PlaceOrderHandler.cs",
+        "lang": "cs",
+        "source": "namespace Shop.Orders.Application;\n\npublic sealed class PlaceOrderHandler(OrdersDbContext db, IBillingApi billing)\n{\n    public async Task<Guid> Handle(PlaceOrder cmd, CancellationToken ct)\n    {\n        var order = Order.Create(cmd.CustomerId, cmd.Lines);\n        db.Orders.Add(order);\n        var account = await db.Set<Shop.Billing.Domain.BillingAccount>()\n            .SingleAsync(a => a.CustomerId == cmd.CustomerId, ct);\n        if (account.IsOnHold) throw new AccountOnHoldException(cmd.CustomerId);\n        await db.SaveChangesAsync(ct);\n        return order.Id;\n    }\n}"
+      },
+      "answerLine": 9,
+      "explanation": "Line 9 makes the Orders DbContext load Billing's internal domain entity. It reads Billing's table directly. Orders now depends on how Billing stores accounts, and any change to that entity can break checkout. The fix is already injected and unused: call `billing.IsOnHoldAsync(customerId, ct)` on `IBillingApi`, which is Billing's public contract. One rule of thumb helps here. If a module's DbContext can see another module's entity type, the boundary has already leaked."
+    },
+    {
+      "type": "multi",
+      "prompt": "Leadership wants to know which parts of your modular monolith justify becoming separate services. Which of these are genuine reasons to extract? Select all that apply.",
+      "options": [
+        "The codebase feels messy and modules read each other's tables, so separate services would force discipline",
+        "Reporting's heavy month-end queries saturate the database and slow down checkout for customers",
+        "Microservices look better on job adverts and would help with hiring",
+        "The Notifications team wants to ship ten times a day and owns that module outright; everyone else ships weekly",
+        "Invoice PDF rendering needs 4 GB of memory per job and a headless browser the rest of the app never uses",
+        "Delivery has slowed down, and smaller repos should make everyone faster"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "Extraction pays off for one of three reasons. A part needs to scale on its own: Reporting load, or PDF rendering with a different runtime profile. A part needs its own release rhythm. Or one team clearly owns it end to end. A messy codebase is the classic trap. Split tangled modules into services and you get the same tangle, now with network calls in between: a distributed monolith. Fix the boundaries inside the monolith first. Hiring optics and vague speed hopes don't cover the cost in network calls, consistency and operations."
+    },
+    {
+      "type": "order",
+      "prompt": "You're replacing a legacy invoicing system piece by piece with a new Billing module, without a big-bang cutover. Put the steps in the order they should be done.",
+      "items": [
+        "Put a routing facade in front of the legacy system so every invoicing request passes through it",
+        "Choose one thin slice, such as invoice PDF download, and build it in the new module behind its own contract",
+        "Route that slice's traffic to the new code behind a flag that can send it back to legacy instantly",
+        "Run both paths side by side and compare outputs and error rates on real traffic",
+        "Make the new module the sole writer of that slice's data; legacy reads it through the contract or a synced copy",
+        "Delete the legacy code path for that slice and pick the next slice"
+      ],
+      "explanation": "This is the strangler fig pattern. The new system grows around the old one until the old one can be removed. The facade comes first, because without it you have no single place to redirect traffic. Each slice then goes round the same loop: build it, route to it behind a flag you can reverse, verify it on real traffic, move data ownership, delete the old path. Data ownership moves only after you trust the new path. If you move it too early, rolling back means reconciling two writers."
+    },
+    {
+      "type": "match",
+      "prompt": "Six months after splitting into services, the team reports these problems. Match each one to the cost of microservices behind it.",
+      "pairs": [
+        {
+          "left": "Checkout now calls four services; p99 latency has doubled and one slow call fails the whole order",
+          "right": "Network: latency adds up and partial failures need timeouts, retries and fallbacks"
+        },
+        {
+          "left": "The order row saves but the payment service's write fails, and no transaction covers both",
+          "right": "Consistency: you need an outbox and a saga, not one database transaction"
+        },
+        {
+          "left": "Investigating one customer complaint takes an afternoon of searching logs across six services",
+          "right": "Observability: you need correlation IDs and distributed tracing from day one"
+        },
+        {
+          "left": "One four-person team owns nine services and is on call for all of them",
+          "right": "Team topology: service boundaries don't match how the teams are organised (Conway's law)"
+        }
+      ],
+      "explanation": "Each of these was free in the monolith. In-process calls don't time out. One database transaction kept the order and the payment consistent. One log stream told the whole story. Conway's law says a system's structure tends to mirror the communication structure of the organisation that builds it. Nine services owned by one small team is a mismatch you pay for in operational load, with no gain in autonomy. Put these costs in front of leadership before anyone agrees to split."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A PR titled 'Move shared types to Common so Reporting stops duplicating them' adds this file. Shop.Common is referenced by all six modules. What should you do?",
+      "code": {
+        "file": "Shop.Common/SharedModels.cs",
+        "lang": "cs",
+        "source": "namespace Shop.Common;\n\npublic enum OrderStatus { Draft, Placed, Paid, Shipped, Cancelled }\n\npublic static class BillingRules\n{\n    public static decimal VatFor(string country, decimal net) =>\n        country == \"GB\" ? net * 0.20m : 0m;\n}\n\npublic record CustomerSummary(Guid Id, string Email, bool IsOnHold, decimal CreditLimit);"
+      },
+      "options": [
+        "Approve: one source of truth is better than three copies drifting apart",
+        "Approve, but ask for each type to go in its own file inside Common",
+        "Push back: move all three into Reporting, since it's the main consumer",
+        "Push back: each type goes in its owning module's contracts project; Common stays free of business logic"
+      ],
+      "answer": 3,
+      "explanation": "`OrderStatus` belongs to Orders, `BillingRules` to Billing, and `CustomerSummary` mixes Users and Billing data. Put them in Common and every module recompiles when any of them changes. Every module also starts depending on rules it doesn't own. That's how Common becomes a coupling hub. Give each module a small `*.Contracts` project with the types it publishes. Reporting references the contracts it needs and nothing else. Common should hold only things with no business meaning, such as `Result<T>` or clock abstractions.",
+      "tempting": "'One source of truth' sounds right, and it is. The source of truth for order status is Orders, though, not a shared bucket. Duplicating a small DTO in a consumer is often fine. Sharing a domain rule across every module is not."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "A SaaS product runs as a modular monolith with six modules: Billing, Users, Catalogue, Orders, Notifications, Reporting. Leadership is pushing for microservices. Pick the ONE module most worth extracting into a separate service and write a short design (aim for roughly 300-500 words) covering: (1) why this module and not the others, naming the concrete driver: scaling, deploy cadence or team ownership; (2) the case against extracting it, with the costs you'd take on; (3) the public contract it would expose: commands or queries, events it publishes, events it consumes; (4) how data ownership moves: which tables it takes, how other modules stop reading them, and how you'd migrate safely without a big-bang cutover; (5) your one-sentence answer to leadership.",
+    "starter": "## Module to extract\n\n\n## Why this one (driver)\n\n\n## Case against / costs we take on\n- Network:\n- Consistency:\n- Ops & observability:\n- Team:\n\n## Public contract\n### Commands / queries (sync)\n\n### Events published\n\n### Events consumed\n\n## Data ownership migration\n1. \n2. \n3. \n\n## Answer to leadership\n",
+    "rubric": [
+      "Picks a defensible module and names a concrete extraction driver (scaling, cadence or ownership), not 'it's cleaner' (4)",
+      "Honest case against: names at least three real costs such as network, consistency, ops/observability or team load, tied to this module (4)",
+      "Contract is specific: named operations and events with key fields, versioned, no internal types or tables exposed (4)",
+      "Data ownership plan: service becomes sole owner of its tables, cross-module reads are replaced by events or API, and no shared database remains (4)",
+      "Incremental migration (strangler-style routing, side-by-side running, rollback path) plus a clear, balanced one-line answer to leadership (4)"
+    ],
+    "max": 20
+  }
+}

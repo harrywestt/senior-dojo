@@ -1,0 +1,128 @@
+{
+  "monster": {
+    "name": "The Restless Stagehand",
+    "taunt": "Someone coughed in row G? Strike the whole set and build it again!"
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Support reports that the basket summary flashes £0.00 for a moment before showing the real total, and the Profiler shows two renders every time the items change. Click the line that causes it.",
+      "code": {
+        "file": "CartSummary.tsx",
+        "lang": "tsx",
+        "source": "export function CartSummary({ items }: { items: CartItem[] }) {\n  const [total, setTotal] = useState(0);\n\n  useEffect(() => {\n    setTotal(items.reduce((sum, i) => sum + i.price * i.qty, 0));\n  }, [items]);\n\n  return (\n    <aside>\n      <p>Total: £{total.toFixed(2)}</p>\n      <p>{items.length} items</p>\n    </aside>\n  );\n}"
+      },
+      "answerLine": 5,
+      "explanation": "React renders with the old total, paints it, and only then runs the effect. The effect sets state, which triggers a second render. That is your flash and your double render. The total is just arithmetic on props, so it belongs in the render itself: `const total = items.reduce(...)`. Delete the state and the effect. useEffect is for keeping in step with things outside React, such as sockets, timers and the DOM. Using it to work out a value from props is the wrong tool. The useState on line 2 only exists because of this pattern. Line 5 is where the extra render is triggered."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "An agent types \"VIP\" into the note box on the first booking, then clicks Reverse. What do they see?",
+      "code": {
+        "file": "BookingQueue.tsx",
+        "lang": "tsx",
+        "source": "function BookingQueue({ bookings }: { bookings: Booking[] }) {\n  const [sorted, setSorted] = useState(bookings);\n  return (\n    <>\n      <button onClick={() => setSorted([...sorted].reverse())}>Reverse</button>\n      <ul>\n        {sorted.map((b, i) => (\n          <li key={i}>\n            {b.customerName} <input placeholder=\"Note\" />\n          </li>\n        ))}\n      </ul>\n    </>\n  );\n}"
+      },
+      "options": [
+        "\"VIP\" moves down with its customer, which is what keys guarantee",
+        "Every note box is cleared, because the reversed array makes React rebuild each <li>",
+        "React logs a duplicate-key warning and leaves the list in its original order",
+        "The names reverse, but \"VIP\" stays in the top row, now beside a different customer"
+      ],
+      "answer": 3,
+      "explanation": "Keys tell React which old element is which new element. Here the key is the position. After the reverse, the top row still has key 0, so React decides it is the same row with new text. It updates the name and leaves the uncontrolled input, and the DOM state inside it, where it was. The note now belongs to the wrong customer. Use `key={b.id}` and the whole row moves, input included.",
+      "tempting": "Most people expect keys to make rows follow their data. They do, but only when the key comes from the data. An index key describes the slot, not the booking, so the note stays in the slot."
+    },
+    {
+      "type": "multi",
+      "prompt": "OrderTotals is wrapped in memo. Assume the React Compiler is not enabled. Which of these cause OrderTotals to re-render? Select all that apply.",
+      "code": {
+        "file": "OrderPage.tsx",
+        "lang": "tsx",
+        "source": "const OrderTotals = memo(function OrderTotals({ lines }: { lines: Line[] }) {\n  const { currency } = useContext(SettingsContext);\n  const [expanded, setExpanded] = useState(false);\n  const total = lines.reduce((sum, l) => sum + l.price * l.qty, 0);\n  return <button onClick={() => setExpanded(e => !e)}>{formatMoney(total, currency)}</button>;\n});\n\nexport function OrderPage({ lines }: { lines: Line[] }) {\n  const [query, setQuery] = useState(\"\");\n  return (\n    <>\n      <input value={query} onChange={e => setQuery(e.target.value)} />\n      <SearchHints />\n      <OrderTotals lines={lines.filter(l => l.active)} />\n    </>\n  );\n}"
+      },
+      "options": [
+        "A state change inside the sibling <SearchHints /> component",
+        "Typing in the search input",
+        "Clicking the total button to toggle expanded",
+        "Running lines[0].price = 9, which changes the array in place",
+        "The value passed to SettingsContext's provider changing"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "Three things trigger a re-render: the component's own state, its parent re-rendering, and a context it reads changing. memo blocks only the parent route, and only when every prop is the same reference as last time. Typing re-renders OrderPage. `.filter()` then builds a new array, memo sees a different prop, and OrderTotals renders anyway. Its own `expanded` state and the context it reads both reach it directly, and memo has no say over either. A state change in SearchHints re-renders SearchHints and its children only, not its siblings. Changing the array in place calls no setState, so React never hears about it. Nothing re-renders, and the screen shows the old price."
+    },
+    {
+      "type": "order",
+      "prompt": "The bookings dashboard feels laggy while you type and scroll. Put these in the order you should do them.",
+      "items": [
+        "Record the laggy interaction with the React DevTools Profiler",
+        "Pick out the slowest commits and the components that rendered in them",
+        "For each of those components, check why it rendered: its own state, its parent, or a context",
+        "Fix the cause in the structure: colocate state, split the context, stop rebuilding props each render",
+        "Add memo or useMemo only where something expensive still renders without needing to",
+        "Profile the same interaction again and compare commit times with the first recording"
+      ],
+      "explanation": "Measure before you change anything. Gut feel about what is slow is wrong surprisingly often. The Profiler shows which commits are expensive, and a commit is the moment React actually writes changes to the screen. It also shows which components took part and why each one rendered. Structural fixes come first because they remove the trigger. Memoisation only skips work that is still being triggered, and with the React Compiler much of it happens automatically. Finish by re-profiling, so you know the fix worked."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation on the ordering app to the React tool that fits it.",
+      "pairs": [
+        {
+          "left": "Typing in the product search makes the 2,000-row results grid stutter",
+          "right": "useTransition: mark the results update as non-urgent so the input stays responsive"
+        },
+        {
+          "left": "The 'Add to favourites' heart should fill instantly while the POST is still in flight",
+          "right": "useOptimistic: show the expected state now and fall back if the request fails"
+        },
+        {
+          "left": "A lazily loaded sales chart needs a skeleton while its code and data arrive",
+          "right": "A Suspense boundary with a fallback around the chart"
+        },
+        {
+          "left": "Live booking updates arrive over a WebSocket that must be closed when the page unmounts",
+          "right": "useEffect: subscribe on mount, unsubscribe in the cleanup function"
+        }
+      ],
+      "explanation": "Each tool solves one kind of problem. useTransition tells React that one update can wait for another: keystrokes first, the grid when there is time. useOptimistic shows the result before the server confirms it, and reverts if the request fails. Suspense is how a part of the screen says it isn't ready yet and shows a fallback until it is. useEffect is for keeping in step with something outside React, and a socket is exactly that. It is the only one of the four where an effect is the right tool."
+    },
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "Every keystroke in the checkout form re-renders the order history and the delivery map, and typing feels sticky. What is the best fix?",
+      "code": {
+        "file": "CheckoutPage.tsx",
+        "lang": "tsx",
+        "source": "export default function CheckoutPage() {\n  const [form, setForm] = useState({ name: \"\", email: \"\", notes: \"\" });\n  const { data: orders } = useQuery({ queryKey: [\"orders\"], queryFn: fetchOrders });\n\n  return (\n    <Layout>\n      <OrderHistory orders={orders} />\n      <DeliveryMap />\n      <CheckoutForm value={form} onChange={setForm} onSubmit={submitOrder} />\n    </Layout>\n  );\n}"
+      },
+      "options": [
+        "Wrap OrderHistory and DeliveryMap in memo so the parent's renders skip them",
+        "Put the form state in a FormContext at the app root so any component can read it",
+        "Move the form state into CheckoutForm and pass only the submitted values out via onSubmit",
+        "Debounce setForm in a useEffect so the page state updates at most every 300 ms"
+      ],
+      "answer": 2,
+      "explanation": "The page re-renders because it owns state that only the form uses. Move that state into CheckoutForm. Each keystroke then re-renders the form and nothing else, and the page gets the values once, on submit. This is called state colocation: keep state as close as you can to the components that read it. You remove the trigger, instead of adding code to work around it.",
+      "tempting": "memo would stop the two siblings re-rendering, and the React Compiler would do much of that for you. But it treats the symptom. The page still re-renders on every keystroke, and you now depend on every prop staying stable. Moving the state is fewer lines and leaves nothing to break later."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "This bookings screen is sluggish. The clock ticks every second and typing in the search box lags. Find three separate causes of unnecessary re-renders and fix each one in the code. Above each fix, add a short comment explaining what triggered the render (state, parent or context), and what the React DevTools Profiler would show before and after the fix. Assume the React Compiler is not enabled.",
+    "starter": "import { createContext, memo, useContext, useEffect, useState } from \"react\";\n\ntype Booking = { id: string; guest: string; date: string; status: \"confirmed\" | \"pending\" };\n\nconst SessionContext = createContext<{ userName: string; now: Date } | null>(null);\n\nexport function App({ bookings }: { bookings: Booking[] }) {\n  const [now, setNow] = useState(new Date());\n\n  useEffect(() => {\n    const id = setInterval(() => setNow(new Date()), 1000);\n    return () => clearInterval(id);\n  }, []);\n\n  return (\n    <SessionContext.Provider value={{ userName: \"Sam\", now }}>\n      <BookingsPage bookings={bookings} />\n    </SessionContext.Provider>\n  );\n}\n\nfunction BookingsPage({ bookings }: { bookings: Booking[] }) {\n  const [search, setSearch] = useState(\"\");\n  const [filtered, setFiltered] = useState<Booking[]>(bookings);\n\n  useEffect(() => {\n    setFiltered(bookings.filter(b => b.guest.toLowerCase().includes(search.toLowerCase())));\n  }, [bookings, search]);\n\n  return (\n    <main>\n      <Header />\n      <input value={search} onChange={e => setSearch(e.target.value)} placeholder=\"Search guests\" />\n      <BookingTable rows={filtered} onSelect={id => console.log(\"selected\", id)} />\n    </main>\n  );\n}\n\nfunction Header() {\n  const session = useContext(SessionContext)!;\n  return <header>Signed in as {session.userName} · {session.now.toLocaleTimeString()}</header>;\n}\n\nconst BookingTable = memo(function BookingTable({\n  rows,\n  onSelect,\n}: {\n  rows: Booking[];\n  onSelect: (id: string) => void;\n}) {\n  return (\n    <table>\n      <tbody>\n        {rows.map((b, i) => (\n          <tr key={i} onClick={() => onSelect(b.id)}>\n            <td>{b.guest}</td>\n            <td>{b.date}</td>\n            <td>{b.status}</td>\n          </tr>\n        ))}\n      </tbody>\n    </table>\n  );\n});\n",
+    "rubric": [
+      "Spots that the 1-second clock lives at the top of the tree and in the context, so the whole tree re-renders every tick. Moves it into a small <Clock /> component, or a separate context, so only the time display updates (5)",
+      "Replaces the filtered state and its effect with a value computed during render (useMemo optional), removing the extra render and the stale frame on each keystroke (5)",
+      "Notices that the inline onSelect arrow gives memo'd BookingTable a new prop on every render, which defeats memo. Stabilises it with a hoisted function or useCallback, or argues convincingly that the Compiler would handle it (4)",
+      "Each fix comes with a comment naming the trigger (state, parent or context) and the before and after picture in the Profiler, e.g. 'BookingTable no longer appears in the clock-tick commit' (4)",
+      "Also changes key={i} to key={b.id}, with the reason: filtering shifts rows into different index slots, so React matches rows to the wrong data (2)"
+    ],
+    "max": 20
+  }
+}

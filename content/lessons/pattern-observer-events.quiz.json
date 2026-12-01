@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Premature Crier",
+    "taunt": "I shouted 'Your order has shipped!' before the ink was dry. Try un-ringing that bell."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "OrderService.ShipAsync calls order.Ship(), then db.SaveChangesAsync(), then bus.PublishAsync(new OrderShipped(...)). The audit database is down, so AuditHandler throws. What does the customer and the caller experience?",
+      "code": {
+        "file": "InProcessBus.cs",
+        "lang": "cs",
+        "source": "public sealed class InProcessBus(IServiceProvider sp) : IEventBus\n{\n    public async Task PublishAsync<T>(T e, CancellationToken ct) where T : IDomainEvent\n    {\n        foreach (var handler in sp.GetServices<IHandle<T>>())\n            await handler.Handle(e, ct);\n    }\n}\n\n// Program.cs, registered in this order:\nservices.AddScoped<IHandle<OrderShipped>, AuditHandler>();\nservices.AddScoped<IHandle<OrderShipped>, ShippedEmailHandler>();"
+      },
+      "options": [
+        "The transaction rolls back, so the order stays Paid and nothing is sent",
+        "The order is saved as Shipped, no email goes out, and the caller gets a 500 for a ship that worked",
+        "Both handlers run, because the bus catches the audit error and logs it",
+        "The email is sent, but the order stays Paid because the audit failure undoes the save"
+      ],
+      "answer": 1,
+      "explanation": "The commit has already happened, so the order is Shipped for good. The bus awaits each handler in turn and catches nothing. The audit exception stops the loop before the email handler runs, then travels up to the controller as a 500. That gives you three problems at once: a lost side-effect, a misleading error, and a client that may retry and hit 'already shipped'. Dispatching after commit is right. What's missing is a policy for handler failure: isolate each handler, and for anything that matters, record it durably (an outbox) so it can be retried.",
+      "tempting": "Rollback feels natural because an exception was thrown. But SaveChangesAsync had already returned. There's no open transaction left to roll back."
+    },
+    {
+      "type": "spot",
+      "prompt": "Customers sometimes get a 'Booking confirmed' email for a booking that doesn't exist. The logs show a unique-constraint violation on the same request. Click the line that causes it.",
+      "code": {
+        "file": "AppDbContext.cs",
+        "lang": "cs",
+        "source": "public override async Task<int> SaveChangesAsync(CancellationToken ct = default)\n{\n    var events = ChangeTracker.Entries<AggregateRoot>()\n        .SelectMany(e => e.Entity.DomainEvents)\n        .ToList();\n\n    foreach (var domainEvent in events)\n        await _bus.PublishAsync(domainEvent, ct);\n\n    var result = await base.SaveChangesAsync(ct);\n    ClearDomainEvents();\n    return result;\n}"
+      },
+      "answerLine": 8,
+      "explanation": "Events are published before base.SaveChangesAsync. The email handler fires and the message leaves the building. Then the insert fails on the unique constraint. The database rolls back, but an email can't be rolled back. Publishing before commit is only safe for handlers that write to the same transaction, such as updating a read model in the same DbContext. Anything that leaves the process (email, HTTP calls, queues) must wait until after commit, or be written to an outbox inside the transaction."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're refactoring OrderService.ShipAsync so it raises an OrderShipped domain event instead of doing everything inline. Which pieces belong in subscribers (event handlers) rather than in the method itself? Select all that apply.",
+      "options": [
+        "Writing the audit log entry for the shipment",
+        "Emailing the customer their tracking number",
+        "Checking the order has been paid before allowing it to ship",
+        "Setting Status = Shipped and recording ShippedAt",
+        "Pushing a 'shipped' record to the analytics pipeline",
+        "Rejecting the shipment if the delivery address fails validation"
+      ],
+      "answers": [
+        0,
+        1,
+        4
+      ],
+      "explanation": "A subscriber should do something that happens because of the change, where the change itself would still be valid without it. Audit, the customer email and analytics all fit. The method shouldn't know they exist, and adding a fourth one later shouldn't mean editing ShipAsync. The payment check and address validation are rules. They must be able to stop the ship, so they run before the event exists. Setting the status is the change itself, and the event is the record that it happened. Domain events are past tense for exactly this reason: by the time anyone hears 'OrderShipped', it is too late to object."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the mechanism you'd actually reach for.",
+      "pairs": [
+        {
+          "left": "An in-memory price cache must refresh itself whenever a settings object in the same process changes",
+          "right": "Plain observer: a C# event or IObservable<T>"
+        },
+        {
+          "left": "Writing an audit row and sending an email after an order ships, inside the same API",
+          "right": "In-process domain event, dispatched after commit"
+        },
+        {
+          "left": "A separately deployed billing service must react when a subscription is upgraded",
+          "right": "Integration event via outbox, then SNS/SQS"
+        },
+        {
+          "left": "Recalculating the order total when a line is added to the same Order aggregate",
+          "right": "A direct method call, with no event at all"
+        }
+      ],
+      "explanation": "Observer fits when the subject and the listener live in the same process and the listener only needs to know that something changed. Domain events on an in-process bus decouple side-effects from the use case while staying inside one deployment. Once another service has to hear about it, you need an integration event. That is a stable, versioned contract that survives crashes and restarts, so it goes through an outbox and a broker. The last case is the trap. Recalculating the total is part of keeping the aggregate consistent. Making it an event turns a one-line call into invisible indirection, so the simpler option wins."
+    },
+    {
+      "type": "order",
+      "prompt": "Billing runs as a separate ECS service and must reliably learn about every shipped order, with none lost and none double-charged. Put these steps in the order they should happen.",
+      "items": [
+        "Order.Ship() changes state and records an OrderShipped domain event",
+        "An OrderShipped integration event row is written to the outbox table in the same transaction",
+        "The transaction commits",
+        "A relay picks up unpublished outbox rows and publishes them to SNS",
+        "The outbox row is marked as published",
+        "The billing consumer reads the SQS message and skips it if that event ID was already processed"
+      ],
+      "explanation": "The outbox row is written in the same transaction as the order change, so both happen or neither does. That closes the 'committed, but the message was lost' gap. The relay publishes after commit. Because it can crash between publishing and marking the row as sent, delivery is at-least-once. That's why the consumer must check the event ID and ignore repeats (it must be idempotent). Notice the shape: the domain event is an internal fact, and the integration event is the public contract you translate it into."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A new joiner asks why shipping an order captures the customer's payment. Nobody can point to where that's decided, because it happens two handlers deep. What do you recommend?",
+      "code": {
+        "file": "Handlers.cs",
+        "lang": "cs",
+        "source": "public class OrderShippedHandler(IInvoiceService invoices) : IHandle<OrderShipped>\n{\n    public async Task Handle(OrderShipped e, CancellationToken ct)\n    {\n        var invoice = await invoices.CreateForAsync(e.OrderId, ct);\n        invoice.Raise(new InvoiceIssued(invoice.Id, e.OrderId));\n    }\n}\n\npublic class InvoiceIssuedHandler(IPayments payments) : IHandle<InvoiceIssued>\n{\n    public Task Handle(InvoiceIssued e, CancellationToken ct) =>\n        payments.CaptureAsync(e.InvoiceId, ct);\n}"
+      },
+      "options": [
+        "Add correlation IDs to every event so the whole chain can be traced in the logs",
+        "Move both handlers to SQS consumers so each step can retry on its own",
+        "Make invoicing and capture explicit steps of the ship use case; keep events for side-effects",
+        "Document the chain in the README with a sequence diagram"
+      ],
+      "answer": 2,
+      "explanation": "Capturing payment is part of what shipping means for the business. It isn't a side-effect. If it fails, someone must decide what happens to the shipment, and that decision is hidden across two handlers. Make it explicit in the use case, or in a Step Functions workflow if it's long-running and needs to compensate (undo earlier steps) on failure. Keep events for things that can be bolted on without changing the outcome: audit, emails, analytics. A useful test: if removing the handler would break the business process, it isn't really a subscriber.",
+      "tempting": "Correlation IDs are worth having, but they only help you trace the hidden flow after the fact. The core business step is still buried in event plumbing, and reading the code still won't tell you that shipping captures payment."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Build a tiny in-process IEventBus in C#. Wire up two subscribers for OrderShipped: an audit handler and a customer-notification handler. The ShipOrder use case must contain no audit or email code. Collect events on the Order, and dispatch them only after FakeUnitOfWork.CommitAsync succeeds. In Main, show three runs: (1) the happy path, (2) a failed commit, where nothing is dispatched, and (3) the audit handler throwing. For run 3, print what state the order is in and which side-effects did or didn't happen. Pick and justify a failure policy: stop on the first error, or run every handler and collect the errors. Finish with a short comment on what you'd change for production.",
+    "starter": "using System;\nusing System.Collections.Generic;\nusing System.Threading.Tasks;\n\npublic interface IDomainEvent { }\npublic sealed record OrderShipped(Guid OrderId, string TrackingNumber, DateTimeOffset At) : IDomainEvent;\n\npublic interface IEventBus\n{\n    // TODO: Subscribe<T>(...) and PublishAsync<T>(...)\n}\n\npublic sealed class Order\n{\n    public Guid Id { get; } = Guid.NewGuid();\n    public string Status { get; private set; } = \"Paid\";\n    private readonly List<IDomainEvent> _events = new();\n    public IReadOnlyList<IDomainEvent> Events => _events;\n\n    public void Ship(string trackingNumber)\n    {\n        // TODO: guard, change state, record OrderShipped\n    }\n\n    public void ClearEvents() => _events.Clear();\n}\n\npublic sealed class FakeUnitOfWork\n{\n    public bool FailNextCommit { get; set; }\n    public Task CommitAsync() =>\n        FailNextCommit ? throw new InvalidOperationException(\"Commit failed\") : Task.CompletedTask;\n}\n\n// TODO: AuditHandler, ShippedEmailHandler (with a switch to make it throw),\n// a ShipOrder use case, and Main demonstrating the three runs.\n",
+    "rubric": [
+      "IEventBus lets handlers subscribe by event type; the publisher never references handler classes (4)",
+      "Audit and notification are separate subscribers; ShipOrder has no audit or email code (4)",
+      "Events are recorded on the Order and dispatched only after a successful commit; a failed commit dispatches nothing (5)",
+      "The throwing-handler run shows the committed order state, the missed side-effect, and a justified failure policy (4)",
+      "A production note covering an outbox or durable retry and idempotent handlers for after-commit failures (3)"
+    ],
+    "max": 20
+  }
+}

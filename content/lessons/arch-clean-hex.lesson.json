@@ -1,0 +1,111 @@
+{
+  "oneLiner": "Put the business rules in the middle and let them know about nothing; the database, the web framework and the queues depend on the rules, never the other way round.",
+  "onTheJob": [
+    {
+      "title": "The discount rule that needs Postgres",
+      "story": "You need to change the 'over £500 needs approval' rule. It's three lines of arithmetic, but it lives in a service that takes a `DbContext` in its constructor. The only test boots a Postgres container, takes 40 seconds and fails randomly on CI, so nobody writes the edge-case tests and the rule changes on faith."
+    },
+    {
+      "title": "Day one of a new solution",
+      "story": "You're starting a booking-reminders service. Visual Studio's 'Add Project Reference' will happily point any project at any other, including Domain at Infrastructure, in two clicks. Nothing stops the wrong arrow later except a shape you decided on day one and a check that fails the build when someone breaks it."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A dependency means 'won't compile without'.** Project A depends on project B if A can't be built without B. In .NET that's a project reference (or a `using` of a type from B). The arrow in every diagram below means 'needs'.\n\n| Project | References | Builds and tests alone? |\n|---|---|---|\n| Orders.Core | Orders.Data | No, it drags Orders.Data along |\n| Orders.Data | nothing | Yes |\n\n**Three words you'll see all lesson.**\n\n- **Domain**: the business rules and the things they talk about. An `Order`, a discount, 'over £500 needs approval'.\n- **Application**: the use cases that drive the domain. 'Place an order', 'cancel a booking'.\n- **Infrastructure**: everything that touches the outside world. Postgres, SQS, S3, Stripe, SES.\n\n**Classic layers (n-tier).** Split code by technical job and stack the jobs. UI on top, business logic in the middle, data access at the bottom. Each layer calls the one below it.\n\n```text\nWeb  ->  Business  ->  Data  ->  Postgres\n```\n\nThe arrows point down. So the business layer depends on the data layer, and the data layer depends on the database.\n\n**Why that bites.** Say `OrderService` (business) takes `AppDbContext` (data) and holds the £500 rule. To test the rule you need a `DbContext`, so you need a database. To change database tooling you edit the business code. The most valuable code now depends on the most changeable code.\n\n| | Business depends on the data layer | Business depends on an interface |\n|---|---|---|\n| To test 'over £500 needs approval' | a `DbContext`, so Postgres | a 5-line fake |\n| One test takes | seconds | milliseconds |\n| Swapping the data tool | edit business code | write a new implementation |\n\n**Flip the arrow.** The business side declares an interface describing what it needs. The data side implements it.\n\n```cs\n// Before: business code names the database tool\npublic class OrderService(AppDbContext db) { /* ... */ }\n\n// After: business code names what it needs\npublic interface IOrderRepository { Task AddAsync(Order order); }\npublic class OrderService(IOrderRepository orders) { /* ... */ }\n```\n\nNow the data project references the business project to implement `IOrderRepository`. The arrow points the other way. Business code builds alone and tests with a fake. (That's **dependency inversion**: the code that holds the policy owns the interface, and the detail implements it.) Everything else in this lesson is that one move, applied consistently."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The dependency rule.** Draw rings. Domain in the centre, Application around it, Infrastructure and API on the outside. The rule: **source dependencies point inward only.** Source dependencies are the ones the compiler sees: project references, `using` statements, attributes. An inner ring never names anything from an outer ring. Not a type, not a namespace, not an attribute.\n\nRuntime calls still go outward. The handler does call the repository. But it calls it through an interface the inner ring owns.\n\n**Four names, one idea.** Layered, onion, clean and hexagonal all try to protect the business rules from the plumbing.\n\n- **Classic layered**: a stack, dependencies flow down to the database.\n- **Onion** and **Clean**: rings, dependencies flow inward. They differ in naming (entities, use cases, adapters), not in the rule.\n- **Hexagonal**: doesn't care about rings. It cares about the edge of the app and how things plug into it.\n\nIn practice you take the layout of Clean and the vocabulary of Hexagonal.\n\n**Ports and adapters.** A **port** is an interface on the edge of the app, shaped by what the app needs. An **adapter** is code that plugs into a port. There are two kinds.\n\n- **Driving (primary) ports**: the outside calls us. `IPlaceOrder`. Adapters: an HTTP controller, an SQS consumer, a Lambda handler.\n- **Driven (secondary) ports**: we call the outside. `IOrderRepository`, `IPaymentGateway`. Adapters: the EF Core repository, the Stripe client.\n\nDriving adapters call inward. Driven adapters implement an inward interface. Both arrows point at the core.\n\n**The .NET solution.**\n\n```text\nOrdering.Domain          -> (nothing)\nOrdering.Application     -> Domain\nOrdering.Infrastructure  -> Application (and so Domain)\nOrdering.Api             -> Application, Infrastructure\n```\n\n`Api` references `Infrastructure` for one reason: `Program.cs` wires the adapters into DI. That's the composition root, the one place allowed to know everything. Controllers never touch Infrastructure types.\n\n**Enforce it with a test.** Reviews miss a stray `using`. An **architecture test** (NetArchTest or ArchUnitNET) is an ordinary unit test that inspects your assemblies and fails the build if a forbidden dependency exists. Project references block the obvious violations. Architecture tests also catch the sneaky ones: a NuGet package pulled into Domain, or a namespace rule inside a single project."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use it.**\n\n- You can't test a business rule without a database.\n- One use case has several entry points: HTTP, an SQS consumer, a Step Functions task.\n- You expect a second implementation of an outside thing: another payment provider, another notification channel.\n- The service will live for years and the framework will be upgraded under it at least twice.\n\n**The simpler alternative that is often enough.** A CRUD-ish service with little real logic doesn't need four projects. One project with feature folders, and handlers that use `DbContext` directly, is fine. Four projects, mapping code and an interface per table is ceremony if the 'domain' is 'save this row'.\n\n**What seniors argue about.**\n\n- **Do you wrap EF Core in a repository?** `DbContext` is already a unit of work and `DbSet` is already a repository. Some teams let Application use EF directly and keep only Domain pure. Others want the port so Application tests need no EF at all. Both are defensible. Pick one and write it down.\n- **Is Application a separate project?** Sometimes Domain and Application live in one `Core` project. The rule that matters is that nothing in `Core` references outward.\n- **How much mapping is too much?** Mapping between entity, DTO and persistence model at every boundary costs real code. Map where the shape genuinely differs, not by reflex.\n\nThe test to apply: does this boundary protect something that changes at a different speed from the thing next to it? If yes, draw it. If not, don't."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "An ordering service runs on ECS. Orders arrive two ways: the public HTTP API, and an SQS queue fed by a partner marketplace. Both adapters do the same thing. They turn their input into a `PlaceOrderCommand` and call `IPlaceOrder`. The use case, the rules and the tests exist once.\n\nPayment goes through `IPaymentGateway`, a driven port owned by Application. The Stripe adapter lives in Infrastructure. Six months later the business launches in a region that needs a second provider. That's a new adapter and a line in DI. The domain doesn't change.\n\nThe test pyramid follows the shape. Domain tests are plain objects and run in milliseconds. Handler tests use hand-written fakes of the ports. A small set of integration tests with Testcontainers covers the EF Core adapter against real Postgres, because that's the only code that talks to it.\n\nA pull request adds `[Index]` to `Order` for a slow query, with a `using Microsoft.EntityFrameworkCore` in the Domain project. CI fails. The architecture test reports `Ordering.Domain.Order` as depending on `Microsoft.EntityFrameworkCore`. The author moves the index into `OrderConfiguration` in Infrastructure and the build goes green.\n\nThe payoff arrives at upgrade time. Moving to a new EF Core major version touches the Infrastructure project and its integration tests. The rest of the solution doesn't notice."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Anaemic layers that only pass through.** Controller calls service, service calls repository, repository calls EF, and each method has the same name and no logic. Every layer must earn its place. If a layer adds nothing, delete it. A related smell is the *anaemic domain*: entities that are bags of getters and setters while all the rules sit in services.\n- **Domain referencing EF attributes.** `[Key]`, `[Table]`, `[MaxLength]`, `[Index]`, `[Owned]` in the Domain project mean the keep now knows about the moat. Put the mapping in `IEntityTypeConfiguration<T>` classes in Infrastructure.\n- **Ports shaped like the adapter.** An `IOrderRepository` that returns `IQueryable<Order>` leaks EF's query model into Application. Ports say what the app needs (`GetByIdAsync`), not how the database does it.\n- **The interface in the wrong project.** If `IOrderRepository` lives in Infrastructure, Application has to reference Infrastructure to use it. The arrow is back to pointing outward. Ports belong to the side that needs them.\n- **Returning entities from controllers.** Your API contract is now your domain model, and every refactor is a breaking change. Use response types at the edge.\n- **Trusting folders with no test.** A structure nobody enforces lasts until the first deadline. Add the architecture test in week one."
+    }
+  ],
+  "code": [
+    {
+      "file": "Ordering.Domain/Order.cs",
+      "lang": "cs",
+      "caption": "before: the Domain project is wired to EF Core and the table layout",
+      "source": "using System.ComponentModel.DataAnnotations;\nusing System.ComponentModel.DataAnnotations.Schema;\nusing Microsoft.EntityFrameworkCore;\n\nnamespace Ordering.Domain;\n\n[Table(\"orders\")]\n[Index(nameof(CustomerEmail))]\npublic class Order\n{\n    [Key] public Guid Id { get; set; }\n    [MaxLength(200)] public string CustomerEmail { get; set; } = \"\";\n    public List<OrderLine> Lines { get; set; } = [];\n    public decimal Total { get; set; }\n}",
+      "bad": [
+        1,
+        2,
+        3,
+        7,
+        8,
+        11,
+        12
+      ],
+      "good": []
+    },
+    {
+      "file": "Ordering.Domain/Order.cs",
+      "lang": "cs",
+      "caption": "after: plain C#, with behaviour, and no idea a database exists",
+      "source": "namespace Ordering.Domain;\n\npublic sealed class Order\n{\n    private readonly List<OrderLine> _lines = [];\n\n    public Guid Id { get; private init; } = Guid.NewGuid();\n    public string CustomerEmail { get; private init; }\n    public IReadOnlyList<OrderLine> Lines => _lines;\n    public decimal Total => _lines.Sum(l => l.UnitPrice * l.Quantity);\n    public Order(string customerEmail) => CustomerEmail = customerEmail;\n\n    public void AddLine(string sku, int quantity, decimal unitPrice)\n    {\n        if (quantity <= 0) throw new DomainException(\"Quantity must be positive.\");\n        _lines.Add(new OrderLine(sku, quantity, unitPrice));\n    }\n}",
+      "bad": [],
+      "good": [
+        5,
+        9,
+        13,
+        15,
+        16
+      ]
+    },
+    {
+      "file": "Ordering.Infrastructure/Persistence/OrderConfiguration.cs",
+      "lang": "cs",
+      "caption": "after: the table layout moves out to Infrastructure, where EF Core is allowed",
+      "source": "using Microsoft.EntityFrameworkCore;\nusing Microsoft.EntityFrameworkCore.Metadata.Builders;\nusing Ordering.Domain;\n\nnamespace Ordering.Infrastructure.Persistence;\n\ninternal sealed class OrderConfiguration : IEntityTypeConfiguration<Order>\n{\n    public void Configure(EntityTypeBuilder<Order> b)\n    {\n        b.ToTable(\"orders\");\n        b.HasKey(o => o.Id);\n        b.Property(o => o.CustomerEmail).HasMaxLength(200);\n        b.HasIndex(o => o.CustomerEmail);\n        b.OwnsMany(o => o.Lines);\n        b.Ignore(o => o.Total);\n    }\n}",
+      "bad": [],
+      "good": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ]
+    },
+    {
+      "file": "Ordering.Application/Ports.cs",
+      "lang": "cs",
+      "caption": "after: ports live in Application, owned by the side that needs them",
+      "source": "namespace Ordering.Application;\n\npublic interface IPlaceOrder  // driving port: the outside calls us\n{\n    Task<Guid> HandleAsync(PlaceOrderCommand cmd, CancellationToken ct);\n}\n\npublic interface IOrderRepository  // driven port: we call the outside\n{\n    Task AddAsync(Order order, CancellationToken ct);\n}",
+      "bad": [],
+      "good": [
+        3,
+        5,
+        8,
+        10
+      ]
+    },
+    {
+      "file": "Ordering.ArchTests/LayeringTests.cs",
+      "lang": "cs",
+      "caption": "after: an architecture test fails the build if the arrow ever points outward",
+      "source": "using NetArchTest.Rules;\n\npublic class LayeringTests\n{\n    [Fact]\n    public void Domain_depends_on_nothing_outward()\n    {\n        var result = Types.InAssembly(typeof(Order).Assembly)\n            .ShouldNot().HaveDependencyOnAny(\n                \"Ordering.Application\", \"Ordering.Infrastructure\",\n                \"Microsoft.EntityFrameworkCore\")\n            .GetResult();\n\n        Assert.True(result.IsSuccessful,\n            string.Join(\", \", result.FailingTypeNames ?? Array.Empty<string>()));\n    }\n}",
+      "bad": [],
+      "good": [
+        8,
+        9,
+        10,
+        11,
+        12,
+        14
+      ]
+    }
+  ],
+  "soundbite": "A Domain project that references EF Core can't compile or be tested without the persistence library, and every EF upgrade or schema tweak reaches into the business rules. Fix it by removing the package and attributes from Domain, moving the mapping into `IEntityTypeConfiguration` classes in Infrastructure, defining repository interfaces in Application, and adding an architecture test so the arrow can't creep back."
+}

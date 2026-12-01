@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Meter That Never Stops",
+    "taunt": "Taxi for a twenty-minute ride, or a leased car idling all night? Either way, I'm billing you."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Support ticket: tenant B downloaded tenant A's monthly report. It only happens under steady production traffic and never in testing. Click the line that causes it.",
+      "code": {
+        "file": "ReportFunction.cs",
+        "lang": "cs",
+        "source": "public class ReportFunction\n{\n    private static readonly HttpClient Http = new();\n    private static string? _tenantId;\n\n    public async Task<string> Handler(ReportRequest req, ILambdaContext ctx)\n    {\n        _tenantId ??= req.TenantId;\n        var url = $\"https://reports.internal/{_tenantId}/monthly\";\n        var pdf = await Http.GetByteArrayAsync(url);\n        ctx.Logger.LogInformation($\"Fetched {pdf.Length} bytes for {req.TenantId}\");\n        return Convert.ToBase64String(pdf);\n    }\n}"
+      },
+      "answerLine": 8,
+      "explanation": "Lambda reuses a warm execution environment for many requests, and static fields survive between them. The first request sets _tenantId. Every later request on that warm environment keeps the first tenant's id, because ??= only assigns when the field is null. Tests use fresh environments, so the bug never shows up there. The static HttpClient on line 3 is fine and deliberate. Reusing connections across requests is exactly what static state is for. Rule of thumb: static state can hold shared, read-only resources such as clients and config. Anything that belongs to one request or one tenant goes in locals."
+    },
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "Tenants can request a full-year audit PDF. For large tenants it takes about 20 minutes. You get a few dozen requests a day. Where should it run?",
+      "options": [
+        "Lambda with memory at 10 GB and the timeout raised to 30 minutes",
+        "An always-on EC2 instance that polls an SQS queue for jobs",
+        "A Fargate task per job, started via SQS or Step Functions, writing the PDF to S3",
+        "A background IHostedService inside the existing web API's ECS service"
+      ],
+      "answer": 2,
+      "explanation": "The job is long, infrequent and bursty. A Fargate task started per job only costs money while it runs, has no time limit, and keeps heavy work away from the API. Step Functions can start the task, wait for it to finish, retry it and record its status. The PDF goes to S3, and you send the user a link. The always-on EC2 box works, but you pay for it around the clock to do a few hours of work a day, and you have to patch it. The IHostedService option shares CPU with live API traffic, and every deploy or scale-in kills the jobs that are running.",
+      "tempting": "Lambda's timeout has a hard maximum of 15 minutes. You can't raise it, and more memory won't reliably get a 20-minute job under that cap. You'd have to split the PDF into chunks and stitch them back together. That's a lot of extra complexity just to avoid using the right tool."
+    },
+    {
+      "type": "multi",
+      "prompt": "Your .NET 10 API on Lambda has a p99 latency of 3.8 s. Traces show that almost all of it is the init phase on cold starts during morning traffic bursts. Which changes would actually cut that p99? Select all that apply.",
+      "code": {
+        "file": "ApiFunction.cs",
+        "lang": "cs",
+        "source": "public class ApiFunction\n{\n    private static readonly IServiceProvider Services = BuildServices();\n\n    private static IServiceProvider BuildServices()\n    {\n        var services = new ServiceCollection();\n        services.AddDbContext<AppDb>(o => o.UseNpgsql(Env(\"DB_CONN\")));\n        services.AddAutoMapper(typeof(ApiFunction).Assembly);\n        services.AddValidatorsFromAssemblyContaining<ApiFunction>();\n        return services.BuildServiceProvider();\n    }\n}"
+      },
+      "options": [
+        "Set reserved concurrency to 50 on the function",
+        "Publish as Native AOT, replacing reflection-based assembly scanning with source generators",
+        "Move BuildServices() into the handler so the init phase does less work",
+        "Add provisioned concurrency sized to the morning baseline",
+        "Add an EventBridge rule that pings the function every 5 minutes to keep it warm",
+        "Enable SnapStart so the initialised environment is restored from a snapshot"
+      ],
+      "answers": [
+        1,
+        3,
+        5
+      ],
+      "explanation": "Native AOT compiles the app to native code ahead of time, so there's no JIT warm-up. Assembly scanning has to be replaced first, because the trimmer can't follow reflection. SnapStart works differently. It runs init once, snapshots the memory, and restores that snapshot instead of re-running init. SnapStart is for the managed .NET runtime and Native AOT uses a custom runtime, so pick one of the two. Provisioned concurrency keeps environments initialised ahead of traffic. You pay for them while they sit idle, which is the leased-car end of Lambda. Reserved concurrency is only a cap on how many copies can run at once, and it prevents no cold starts. A keep-warm ping keeps roughly one environment warm, but a burst needs dozens. Moving setup into the handler would make every single request pay the setup cost. Raising memory also helps a little, because Lambda gives you CPU in proportion to memory."
+    },
+    {
+      "type": "order",
+      "prompt": "A request hits a .NET Lambda that has no warm environments. Put these in the order they happen, including the request that arrives straight after.",
+      "items": [
+        "Lambda provisions a fresh execution environment and loads the deployment package",
+        "The .NET runtime starts and runs static constructors and DI setup (the init phase)",
+        "The handler runs for the triggering event and returns a response",
+        "The environment is frozen, and any background threads or timers are paused",
+        "A queued event thaws that same environment, skipping init, with static fields still holding their values"
+      ],
+      "explanation": "The cold start is the first two steps: creating the environment and running init. That's why heavy setup in static fields hurts first-request latency. After the response, Lambda freezes the environment rather than destroying it. A fire-and-forget Task started in the handler can sit paused until the next request thaws the environment, or it may never finish. Reuse is what makes static HttpClients cheap, and it's also what makes per-request static state leak between invocations."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each workload to the compute that fits it best.",
+      "pairs": [
+        {
+          "left": "Push live booking updates to 5,000 browsers over WebSockets held open for hours",
+          "right": "ECS Fargate service behind an ALB, autoscaled on connection count"
+        },
+        {
+          "left": "Resize an image (about 2 s) each time a user uploads one to S3, with spiky, unpredictable volume",
+          "right": "Lambda triggered by the S3 event"
+        },
+        {
+          "left": "Nightly 3-hour schema backfill across every tenant database",
+          "right": "Fargate tasks fanned out by a Step Functions Map state on a schedule"
+        },
+        {
+          "left": "OCR engine licensed per host that needs a specific GPU and kernel tuning",
+          "right": "EC2 with a pinned instance type and AMI"
+        }
+      ],
+      "explanation": "Look at three things: how long the work runs, how steady the traffic is, and how much control over the machine you need. Long-lived connections need a process that stays up, which means an always-on service. Short, spiky, event-driven work suits Lambda's pay-per-invocation model, and it costs nothing when idle. Long batch work is too long for Lambda and too infrequent to justify paying for a service that runs all the time, so use tasks that start, run and stop. You only pay EC2's operational cost (patching, AMIs, capacity) when you genuinely need control of the host, such as GPUs, licensing or kernel settings."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A colleague's PR adds this handler to the ordering Lambda. Which review comment matters most?",
+      "code": {
+        "file": "PlaceOrderFunction.cs",
+        "lang": "cs",
+        "source": "public async Task<OrderResult> Handler(PlaceOrder cmd, ILambdaContext ctx)\n{\n    var priceResp = await _lambda.InvokeAsync(new InvokeRequest\n    {\n        FunctionName = \"pricing-fn\",\n        Payload = JsonSerializer.Serialize(cmd)\n    });\n    var price = JsonSerializer.Deserialize<Price>(priceResp.Payload)!;\n    var stockResp = await _lambda.InvokeAsync(new InvokeRequest\n    {\n        FunctionName = \"inventory-fn\", Payload = JsonSerializer.Serialize(cmd)\n    });\n    return OrderResult.From(price, stockResp);\n}"
+      },
+      "options": [
+        "Raise this function's timeout so it always covers both callees' worst-case durations",
+        "Set InvocationType.Event on both calls so the handler returns faster",
+        "Add provisioned concurrency to pricing-fn and inventory-fn to remove their cold starts",
+        "Synchronous Lambda chain: call pricing and inventory as libraries or HTTP services, not by invoking functions"
+      ],
+      "answer": 3,
+      "explanation": "The default invocation type waits for the result. So this function sits idle, still billed, while it waits for two other functions. Their cold starts, timeouts and throttles all add up in the caller. A failure in either callee also leaves you guessing whether the order is half-done. If pricing and inventory are just logic, call them in-process as a shared library. If they're separate services, call them over HTTP with proper timeouts. If the workflow is genuinely multi-step, Step Functions can orchestrate it and handle retries for you.",
+      "tempting": "Raising the timeout hides the symptom and makes the cost worse. You pay for longer waits, and the chain's failure modes are still there. Switching to Event invocation discards the responses, so the handler can't compute a price at all."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "A B2B bookings SaaS needs compute for five workloads: (1) the public web API, at roughly 80 req/s steady in office hours and near zero at night; (2) PDF generation, from 5 s to 20 min per document; (3) a nightly migration that runs per tenant across 400 tenants; (4) WebSocket push for live availability; (5) AI agent runs that call tools and an LLM, and last anywhere from 30 s to 40 min. For each workload, choose Lambda, an ECS Fargate service, an ECS Fargate task, or EC2, and justify the choice on latency, duration, cost shape (per-invocation or always-on) and ops. Point out where a combination works better than a single choice.",
+    "starter": "## 1. Web API\nCompute:\nLatency:\nDuration:\nCost shape:\nOps:\n\n## 2. PDF generation\nCompute:\nLatency:\nDuration:\nCost shape:\nOps:\n\n## 3. Nightly tenant migration\nCompute:\nLatency:\nDuration:\nCost shape:\nOps:\n\n## 4. WebSocket push\nCompute:\nLatency:\nDuration:\nCost shape:\nOps:\n\n## 5. AI agent runs\nCompute:\nLatency:\nDuration:\nCost shape:\nOps:\n\n## Cross-cutting notes\n",
+    "rubric": [
+      "Web API: chooses a Fargate service behind an ALB, or Lambda with cold-start mitigation (AOT/SnapStart/provisioned concurrency), and weighs steady daytime load against idle nights (4)",
+      "PDF: recognises the 15-minute Lambda cap and either routes long jobs to Fargate tasks or splits by size, queued via SQS/Step Functions with output to S3 (4)",
+      "Nightly migration: fans out per tenant (e.g. Step Functions Map with Fargate tasks), caps concurrency to protect RDS, and makes each tenant step idempotent and resumable (4)",
+      "WebSocket push: holds long-lived connections on a Fargate service (or API Gateway WebSockets with Lambda) and explains how connection state and scale-out are handled (3)",
+      "AI agent runs: handles unpredictable duration beyond 15 minutes with a Fargate task or Step Functions orchestration, with a per-run timeout and cost ceiling (3)",
+      "Ops and pitfalls: names a scaling signal and a deploy concern per choice, and avoids synchronous Lambda-to-Lambda chains and per-request static state (2)"
+    ],
+    "max": 20
+  }
+}

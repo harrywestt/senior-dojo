@@ -1,0 +1,133 @@
+{
+  "monster": {
+    "name": "The Red-Eye Alarm Wraith",
+    "taunt": "CPU's at 81%, captain. I'll wake you at 3:12. And 3:14. And 3:17. Nobody's delayed, but you'll never sleep again."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Every night at 02:00 a batch export pushes the bookings API's CPU to 90% for ten minutes. Response times stay fine, no customer notices, and on-call gets woken up anyway. The team wants to keep watching CPU for capacity planning. Click the line that has to change so this stops waking people.",
+      "code": {
+        "file": "infra/alarms/bookings_api.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_cloudwatch_metric_alarm\" \"bookings_api_cpu\" {\n  alarm_name          = \"bookings-api-cpu-high\"\n  namespace           = \"AWS/ECS\"\n  metric_name         = \"CPUUtilization\"\n  statistic           = \"Average\"\n  period              = 60\n  evaluation_periods  = 1\n  threshold           = 80\n  comparison_operator = \"GreaterThanThreshold\"\n  alarm_actions       = [aws_sns_topic.pagerduty_oncall.arn]\n  dimensions          = { ClusterName = \"prod\", ServiceName = \"bookings-api\" }\n}"
+      },
+      "answerLine": 10,
+      "explanation": "High CPU is a cause. It might lead to user pain, or it might not, and here it doesn't. A page should mean 'a human must act now because users are hurting'. So the fix is where the alarm goes. Send CPU to a dashboard or a low-priority ticket topic, and page on symptoms users feel instead: error rate, latency, or SLO burn rate. Raising the threshold to 95% (line 8) or lengthening evaluation_periods (line 7) only moves the 3am page to a different night. (That's 'alert on symptoms, not causes'.)"
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "Product wants a 99.95% monthly SLO on this endpoint. Each dependency's measured availability is in the comments, and the service itself runs at 99.95%. There are no retries or fallbacks. Roughly what can the endpoint actually deliver?",
+      "code": {
+        "file": "Bookings.Api/Endpoints/CreateBooking.cs",
+        "lang": "cs",
+        "source": "app.MapPost(\"/bookings\", async (CreateBooking cmd, IAuthClient auth, IPricingClient pricing,\n    IPaymentsClient payments, BookingsDb db, CancellationToken ct) =>\n{\n    var user    = await auth.ResolveAsync(cmd.UserId, ct);          // 99.9%\n    var quote   = await pricing.QuoteAsync(cmd.FlightId, ct);       // 99.95%\n    var charge  = await payments.ChargeAsync(user, quote, ct);      // 99.95%\n    var booking = Booking.Confirm(cmd, quote, charge);\n    db.Bookings.Add(booking);\n    await db.SaveChangesAsync(ct);                                  // RDS: 99.95%\n    return Results.Created($\"/bookings/{booking.Id}\", booking);\n});"
+      },
+      "options": [
+        "99.95%, because most of the dependencies run at 99.95%",
+        "About 99.7%, which is roughly 2 hours of failure a month",
+        "99.9%, because you're only as good as your weakest dependency",
+        "About 99.3%, because each extra dependency costs about 0.1–0.2%"
+      ],
+      "answer": 1,
+      "explanation": "These calls happen one after another, and the request fails if any one of them fails. So you multiply the availabilities: 0.999 × 0.9995⁴ ≈ 0.997. That's about 0.3% of a 30-day month, roughly 130 minutes. (These are serial dependencies, and their availabilities multiply.) So 99.95% can't be met as built. Your options are to lower the SLO, take a dependency out of the critical path (for example, cache auth or quote ahead of time), or add retries and fallbacks so one blip doesn't fail the whole request.",
+      "tempting": "'Weakest link' sounds right, but it's the ceiling, not the answer. Even if auth were the only weak spot, every other dependency adds its own failures on top. Each extra hop you chain lowers the total."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "Checkout had a bad deploy, which has now been rolled back. Current error rates: 5 min 0.2%, 30 min 0.3%, 1 h 1.5%, 6 h 0.4%, 3 days 0.15%. A rule fires only if BOTH of its windows burn at or above its threshold. What happens?",
+      "code": {
+        "file": "Checkout.Ops/CheckoutAlerting.cs",
+        "lang": "cs",
+        "source": "// SLO: 99.9% of checkout requests succeed over 30 days (error budget: 0.1%)\n// Burn rate = observed error rate / 0.1%\npublic sealed record BurnRateRule(TimeSpan Long, TimeSpan Short, double Threshold, AlertAction Action);\n\npublic static class CheckoutAlerting\n{\n    public static readonly BurnRateRule[] Rules =\n    [\n        new(TimeSpan.FromHours(1), TimeSpan.FromMinutes(5),  14.4, AlertAction.Page),\n        new(TimeSpan.FromHours(6), TimeSpan.FromMinutes(30), 6.0,  AlertAction.Page),\n        new(TimeSpan.FromDays(3),  TimeSpan.FromHours(6),    1.0,  AlertAction.Ticket),\n    ];\n}"
+      },
+      "options": [
+        "A page, because the 1-hour burn rate is 15, which is above 14.4",
+        "A page from the 6-hour rule, because the incident is still eating budget",
+        "Nothing at all, because the outage is over and every rule stays quiet",
+        "No page, but the 3-day rule raises a ticket because the budget is burning faster than 1x"
+      ],
+      "answer": 3,
+      "explanation": "Burn rate is how fast you're spending the error budget compared with a steady pace that would use it up exactly in 30 days. Work out each rule. Rule 1: the 1-hour window is at 15x, but the 5-minute window is at 2x, so it doesn't fire. The short window is there to show the problem has stopped. Rule 2: 6 hours is at 4x and 30 minutes at 3x, both under 6x, so no page. Rule 3: 3 days is at 1.5x and 6 hours at 4x, both at or above 1x, so it raises a ticket. That's the outcome you want. Nobody gets woken for something that's already fixed, but someone looks at the budget spent during working hours. (This pattern is called multi-window, multi-burn-rate alerting.)",
+      "tempting": "15 > 14.4 looks like an obvious page. But a long window on its own keeps firing for up to an hour after you've fixed the problem. The short window stops the system paging people for incidents that are already over."
+    },
+    {
+      "type": "multi",
+      "prompt": "Here is a post-mortem draft for a double-charging incident. You're reviewing it before it's shared. Select all that apply: which changes does it need?",
+      "code": {
+        "file": "postmortems/2026-11-payments-double-charge.md",
+        "lang": "md",
+        "source": "## Summary\nCustomers were double-charged for 47 minutes after Dave deployed a bad config.\n\n## Root cause\nWhy were customers charged twice? The retry policy re-sent the charge.\nWhy? Dave set MaxRetries to 3.\nWhy? Dave didn't read the payments runbook.\n\n## Actions\n- Dave to be more careful with config changes.\n- Remind everyone to read runbooks."
+      },
+      "options": [
+        "Describe what the system did, not who did it. Naming Dave as the cause teaches people to hide mistakes.",
+        "Carry the whys past the person: why could a retry charge twice at all? (No idempotency key on the charge.)",
+        "Replace the actions with mechanisms that have owners and dates, e.g. idempotency keys and config validation in CI.",
+        "Add a timeline: when it started, how it was detected, when it was mitigated, and how many customers were hit.",
+        "Reduce the whys to one root cause line so the document stays short enough for people to read.",
+        "Keep it inside the payments team so the people involved aren't embarrassed in front of other teams."
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "explanation": "Blameless doesn't mean nobody is accountable. It means you assume people acted sensibly with what they knew, and you ask why the system let a sensible action cause harm. This draft's 5 whys stops at a person, and that's the usual way the technique fails. It follows a single chain and stops wherever the writer gets comfortable. A real incident usually has several contributing factors: a non-idempotent charge, no config validation, and a runbook nobody would read under time pressure. 'Be more careful' isn't an action, because nothing in the system changes. The detection timeline is missing too, and it's often where the cheapest fix is. Hiding the write-up wastes the lesson, and squeezing it to one root cause throws away the other factors."
+    },
+    {
+      "type": "order",
+      "prompt": "Payments are failing for a fifth of customers on a Friday evening. Put these incident steps in the order they should be done.",
+      "items": [
+        "Declare the incident, set the severity, and name an incident commander",
+        "Commander assigns a comms lead, who posts the first status-page update",
+        "Mitigate using the runbook (roll back or fail over) before hunting for the root cause",
+        "Confirm recovery on the SLI dashboard, not just that the rollback deployed",
+        "Stand the incident down and hand back to normal on-call",
+        "Hold a blameless post-mortem within a few working days",
+        "Track each action item to done, with an owner and a date"
+      ],
+      "explanation": "Declare the incident first. Without a named commander, five engineers debug in parallel and nobody decides anything. The commander coordinates and decides rather than debugging. Comms is a separate role so that customer updates don't interrupt the people doing the fix. Mitigate before diagnosing: stopping the damage comes first, and you can find out why later, from logs that are still there. 'The deploy went green' isn't the same as 'users are fine', so check the SLI that told you there was a problem. Only then stand down. After that comes learning: hold the post-mortem while memories are fresh, then follow the actions through, because that's where most post-mortems fail."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the right response.",
+      "pairs": [
+        {
+          "left": "Booking API's error budget for the month is used up on day 18",
+          "right": "Freeze risky releases and put the team on reliability work until it recovers"
+        },
+        {
+          "left": "Month ends with 90% of the budget unspent and the team is shipping slowly out of caution",
+          "right": "Take more risk: ship faster, run experiments, or check whether the SLO is too strict"
+        },
+        {
+          "left": "Product asks for a 100% availability SLO on checkout",
+          "right": "Push back: zero budget means no deploy is ever allowed, and users can't tell 99.95% from 100%"
+        },
+        {
+          "left": "A customer contract pays credits if monthly availability drops below 99.9%",
+          "right": "Set the internal SLO tighter, e.g. 99.95%, so you're warned before the contract is breached"
+        }
+      ],
+      "explanation": "An error budget is the amount of failure your SLO allows. It's a budget for spending, not a score to protect. If you overspend, you slow down. If you hardly spend any, you're being too careful and paying for it in delivery speed. A 100% target leaves no budget at all, so every change becomes a breach, and the user's own wifi fails more often than your last 0.05% anyway. The SLA is a contract with money attached. The SLO is your internal target. The SLI is the measurement both are judged on. Keep the SLO stricter than the SLA so there's room between 'we're worried' and 'we owe refunds'."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "You run a B2B bookings SaaS. Using the template below, define three SLIs with SLOs: one for the public bookings API, one for the async confirmation-email job (SQS → Lambda), and one for the Next.js booking page. For each, say what counts as a good event, where you measure it, the target and window, and the error budget in plain numbers. Then set burn-rate alert thresholds, stating which ones page someone and which raise a ticket. Finally, fill in a one-page blameless post-mortem template that a tired on-call engineer could complete.",
+    "starter": "# SLOs — Bookings SaaS\n\n## 1. Bookings API\n- SLI (good events / valid events):\n- Measured at:\n- SLO + window:\n- Error budget (in requests or minutes):\n\n## 2. Confirmation-email job (SQS → Lambda)\n- SLI:\n- Measured at:\n- SLO + window:\n- Error budget:\n\n## 3. Booking page (Next.js)\n- SLI:\n- Measured at:\n- SLO + window:\n- Error budget:\n\n## Burn-rate alerts\n| Long window | Short window | Burn rate | Page or ticket |\n|---|---|---|---|\n|  |  |  |  |\n\n# Post-mortem template\n## Summary\n## Impact\n## Timeline\n## Contributing factors\n## What went well\n## Action items\n",
+    "rubric": [
+      "API SLI is a ratio of good to valid requests measured near the user (load balancer or gateway), counts 5xx and slow responses as bad, and excludes client-caused 4xx (3)",
+      "Async SLI measures what users feel, e.g. % of emails sent within N minutes of booking, with DLQ messages counted as bad. Not queue depth or Lambda CPU. (3)",
+      "Frontend SLI uses real-user data, e.g. % of page loads with LCP under 2.5 s, or % of booking submissions that succeed in the browser (3)",
+      "Every target is below 100%, states a window, and turns the budget into plain numbers (e.g. 43 minutes or 1,000 failed requests per 30 days) (2)",
+      "Multi-window burn-rate alerts with sensible numbers (e.g. 14.4x over 1h/5m and 6x over 6h/30m page, 1x over 3d/6h tickets), clearly split into page or ticket (4)",
+      "Post-mortem template is blameless: timeline including detection and mitigation times, impact in SLO/budget terms, multiple contributing factors rather than one root cause, and what went well (3)",
+      "Action items need an owner and a due date, and the template steers towards system fixes rather than 'be more careful' (2)"
+    ],
+    "max": 20
+  }
+}

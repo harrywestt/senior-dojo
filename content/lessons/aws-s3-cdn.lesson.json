@@ -1,0 +1,121 @@
+{
+  "oneLiner": "Keep files in a locked warehouse, let only CloudFront hold a key to it, and give users short-lived tickets to send or fetch big files straight from S3, never through your API.",
+  "onTheJob": [
+    {
+      "title": "The 400MB upload that took the API down",
+      "story": "A customer uploads a 400MB site-inspection video through the evidence form. The API holds the whole request open on a task with 1GB of memory, the load balancer gives up at 60 seconds, and the task restarts. Every other user on that task gets an error, and support has three tickets before lunch."
+    },
+    {
+      "title": "Half the users are on last week's frontend",
+      "story": "You deploy a fix for the checkout form, but a chunk of users still see the broken one. `index.html` went up with no cache headers, so CloudFront keeps serving the old copy for a day. The users who do get the new one hit 404s on JavaScript files that `sync --delete` already removed."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A bucket, a key, an object.** S3 is a warehouse with one rule: you hand over a file and get a label back. The warehouse is a **bucket**. The label is the **key**. The file plus its details is the **object**.\n\n| key | object |\n|---|---|\n| `tenants/42/evidence/a1.pdf` | 4 MB PDF |\n| `tenants/42/evidence/b7.mp4` | 500 MB video |\n| `tenants/77/evidence/c3.pdf` | 2 MB PDF |\n\nThere are no folders. The key is one long string that happens to contain slashes. The part up to a slash, like `tenants/42/`, is a **prefix**. You can list by prefix and write permission rules against it. But nothing is really 'inside' anything.\n\n**Private by default.** A new bucket lets nobody in except identities you explicitly allow. Two things grant access: an IAM policy on the caller (what *you* may do) and a **bucket policy** (a rule stuck to the bucket saying who may do what to it). On top sits **Block Public Access**, a master switch. When it's on, no policy or ACL can make the bucket public, even by mistake. Keep it on.\n\n**A presigned URL is a locker ticket.** Your API may write to the bucket. The browser may not. Rather than pushing 500MB through the API, the API signs one specific request with its own credentials and hands the browser the link.\n\n| | Without presigned URL | With presigned URL |\n|---|---|---|\n| Step 1 | Browser sends 500MB to API | Browser asks API: 'I want to upload' |\n| Step 2 | API streams 500MB to S3 | API replies with a link (a few hundred bytes) |\n| Step 3 | | Browser sends 500MB straight to S3 |\n\nThe link looks like `https://bucket.s3.eu-west-2.amazonaws.com/tenants/42/evidence/a1?X-Amz-Expires=900&X-Amz-Signature=9f3c...`. It allows exactly one thing (PUT this key), only for 900 seconds, and S3 rejects any change to it because the signature wouldn't match. Whoever holds the link can use it. Nothing more.\n\n**CloudFront is a network of corner shops.** One warehouse in London is slow for a customer in Sydney. **CloudFront** is a **CDN** (content delivery network): shops all over the world, each keeping copies of popular items. The customer asks the nearest shop. If the shop has the item, that's a **cache hit** and it answers instantly. If not, that's a **cache miss**: the shop fetches it from the warehouse (the **origin**), keeps a copy, and serves it.\n\n| Request | Shop has a copy? | What happens |\n|---|---|---|\n| `GET /logo.png` (first time) | no | miss: fetch from S3, store, serve |\n| `GET /logo.png` (second time) | yes | hit: S3 is never touched |\n| `GET /logo.png` (after the copy expired) | expired | shop re-checks with S3 |\n\nThe **TTL** (time to live) is how long a shop may keep a copy before checking again. Your origin usually sets it with a `Cache-Control: max-age=...` header.\n\n**The cache key decides what counts as 'the same request'.** Two requests with the same **cache key** get the same stored copy. By default the key is just the path. Watch what that does to a page that depends on who is asking:\n\n| Request | Cache key (path only) | Result |\n|---|---|---|\n| `GET /api/me`, `Authorization: Alice` | `/api/me` | miss, shop stores Alice's JSON |\n| `GET /api/me`, `Authorization: Bob` | `/api/me` | **hit**, Bob receives Alice's JSON |\n\nNothing crashed and no error was logged. Bob just saw Alice's data. Keep this picture in mind: everything about caching comes down to what goes into that key."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Locking the warehouse.** Think in layers:\n\n- **Block Public Access** on, for the bucket and ideally the whole account.\n- A **bucket policy** that names exactly who may read.\n- **IAM roles** with least privilege, scoped to prefixes, for your own services.\n\nFor a static site, the reader is CloudFront. The tool is **OAC** (Origin Access Control). CloudFront signs each request to S3 with its own identity. Your bucket policy then says: allow the CloudFront service, but only when the request comes from *this* distribution (a condition on `AWS:SourceArn`). It replaces the older OAI. Point the origin at the normal S3 endpoint, not the 'website endpoint'. The website endpoint is public-only and can't use OAC.\n\n**Presigned URLs in detail.**\n\n- The URL can never do more than the identity that signed it. If an ECS task role signs it, the URL also dies when that role's temporary credentials rotate, which can be earlier than the expiry you set.\n- Keep expiry short: minutes for uploads, a minute or two for downloads.\n- One PUT can carry up to 5GB, but for 500MB use **multipart upload**. The file is cut into parts (5MB to 5GB each, up to 10,000 parts). Each part gets its own presigned URL. If one part fails you retry only that part, then a final call stitches them together.\n- A presigned PUT can't cap the file size. A presigned POST can (`content-length-range`). Otherwise check the size in the event handler after upload.\n- The browser needs **CORS** configured on the bucket (your app's origin, the PUT method, and `ETag` exposed for multipart).\n- For downloads, sign a GET with `ResponseContentDisposition` so the user sees the original filename, while the key stays a GUID.\n- Authorisation stays in your API. The API decides *whether* to sign. S3 only checks the signature.\n\n**Caching in CloudFront.** Two policies matter:\n\n- A **cache policy** says what goes into the cache key (headers, query strings, cookies) and sets the minimum, default and maximum TTL.\n- An **origin request policy** says what to forward to the origin *without* adding it to the key.\n\nA header in the key means separate copies per value. A header only forwarded means the origin sees it, but everyone shares one copy. If the response differs by something that isn't in the key, users get each other's content.\n\nAn **invalidation** tells every shop to drop copies of certain paths. It takes a minute or so. The first 1,000 paths a month are free. `/*` counts as one path, but it empties every shop and forces a flood of misses. The better habit is **content-hashed file names** (`app.3fa9c1.js`). A new deploy produces new names, so there's nothing to invalidate. Only `index.html`, which has a fixed name and points at the new hashes, must stay fresh. Give it `Cache-Control: no-cache` (store it, but re-check with the origin every time) and invalidate just that path.\n\nAlso keep last deploy's hashed files for a while. A user who loaded the old `index.html` still asks for the old chunks.\n\n**SPA routing fallback.** A user opens `/orders/42` directly. No such object exists in S3. With OAC and no list permission, S3 answers 403, not 404. The fix is a CloudFront custom error response that turns 403 and 404 into `/index.html` with status 200, and React's router takes over. The catch is that it applies to the whole distribution. If `/api/*` sits behind the same distribution, real API 404s turn into HTML. A **CloudFront Function** (a tiny script that runs on each request at the edge) avoids this. It rewrites extension-less paths to `/index.html` on the static behaviour only.\n\n**Housekeeping in the warehouse.**\n\n- **Versioning** keeps old copies. Overwriting or deleting adds a new version or a **delete marker** instead of destroying anything. It saves you from accidents and makes the bill grow.\n- **Storage classes** trade price for access cost. Standard is hot and the default. Intelligent-Tiering moves objects for you based on use. Standard-IA (infrequent access) has cheaper storage but charges per read. The Glacier classes are for archives, where retrieval takes minutes to hours.\n- **Lifecycle rules** automate this: move to IA after 30 days, archive after a year, delete old versions after 90 days, and **abort incomplete multipart uploads** after a week. Abandoned parts are invisible and billable.\n\n**Event notifications.** S3 can announce 'object created' to other services: straight to Lambda, SQS or SNS, or to **EventBridge** (an event bus where rules filter events and fan them out to many targets, including Step Functions). Put SQS in front of slow work like virus scanning, for buffering and retries. Use EventBridge when you need filtering or several consumers. Delivery is at-least-once, so make handlers **idempotent** (running twice does no harm). Keys arrive URL-encoded. And never write output into a prefix that triggers the same notification, or you've built an infinite loop.\n\n**Encryption at rest.** Every new object is encrypted by default, so the real question is who holds the key.\n\n- **SSE-S3**: S3 manages the keys. It's free and invisible, and you get no control or audit trail.\n- **SSE-KMS**: the data is encrypted under a key in **KMS** (AWS Key Management Service) that you own. The key policy says who may use it, every use shows in CloudTrail, and disabling the key locks the data. You can even use one key per tenant. The price is KMS request fees and rate limits. **S3 Bucket Keys** cut those sharply.\n\nWith KMS, S3 permission alone isn't enough. The caller also needs `kms:Decrypt` to read and `kms:GenerateDataKey` to write. The same goes for whoever signs a presigned URL. CloudFront via OAC needs a grant in the key policy too."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use this:**\n\n- An `IFormFile` or `multipart/form-data` endpoint, or a `[RequestSizeLimit]` someone keeps raising.\n- API memory spikes or timeouts during uploads. Remember Lambda caps payloads at 6MB and API Gateway at 10MB.\n- A container running nginx just to serve a `dist` folder.\n- Users reporting 'I still see the old version', or a deploy script that never sets `Cache-Control`.\n\n**Simpler alternatives that are often enough:**\n\n- Small files, such as avatars under a megabyte, can go through the API. You validate and scan inline, and you skip a whole flow of signing, CORS and events.\n- If you don't want to own the plumbing, Amplify Hosting or Vercel will host a frontend for you.\n- S3 plus CloudFront suits a static export only. A Next.js app with server rendering needs compute behind it.\n- Putting CloudFront in front of an API is fine, but start with caching disabled and opt in per route.\n\n**What seniors argue about:**\n\n- **Invalidate or hash?** Hashed names win for assets. Invalidation is a patch for files you can't rename.\n- **SSE-S3 or SSE-KMS?** Choose KMS when you need an audit trail or the ability to cut off one tenant's data. Otherwise SSE-S3 is less to run.\n- **Bucket per tenant or prefix per tenant?** Prefixes scale, but isolation then depends on your code and IAM. Separate buckets are a stronger wall, with more to manage and a default limit of 10,000 buckets.\n- **Presigned S3 URLs or CloudFront signed URLs for downloads?** For private, one-off evidence files, presigned S3 is simpler. CloudFront signing pays off for large audiences that benefit from caching."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "Take the exercise: tenants upload evidence files up to 500MB, and nothing infected may ever be downloadable. Here is the flow.\n\n```text\n1. Browser --(Auth0 token: I want to upload)--> API\n2. API checks the tenant, inserts a Pending row, signs a PUT --> Browser\n3. Browser --PUT--> S3 evidence-quarantine  (tenants/{tenantId}/evidence/{guid})\n4. S3 --ObjectCreated--> SQS --> Scanner (ECS task)\n5. Clean: copy to evidence-clean, delete original. Infected: delete and flag.\n6. Scanner marks the row Clean or Infected in Postgres\n7. Browser asks API to download --> API signs a 2-minute GET --> Browser fetches from S3\n```\n\nSome choices in there are deliberate:\n\n- **Two buckets.** The download role has no access to the quarantine bucket, so an unscanned file can't be served, even by a bug.\n- **The server picks the key.** The GUID and tenant prefix are generated by the API. The original filename is stored in the database, never in the key. On download, the API loads the row by id *and* tenant id before signing. The client never supplies a key.\n- **Multipart for 500MB.** The API signs part URLs, and the browser retries failed parts.\n- **Scanning.** You can run ClamAV in the ECS task, or use GuardDuty Malware Protection for S3 and skip running a scanner.\n\n**IAM permissions needed:**\n\n- **API task role.** `s3:PutObject` on `evidence-quarantine/tenants/*` and `s3:GetObject` on `evidence-clean/tenants/*`, because it signs with these. `kms:GenerateDataKey` on the quarantine key and `kms:Decrypt` on the clean key. It never touches an object itself.\n- **Scanner role.** `s3:GetObject` and `s3:DeleteObject` on quarantine. `s3:PutObject` on clean. `kms:Decrypt` on the quarantine key and `kms:GenerateDataKey` on the clean key. `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:GetQueueAttributes` on the queue.\n- **SQS queue policy.** Allow `s3.amazonaws.com` to `sqs:SendMessage`, with `aws:SourceArn` set to the quarantine bucket.\n- **Bucket config.** Block Public Access, default SSE-KMS with a Bucket Key, CORS for your app's origin, and lifecycle rules that abort incomplete multipart uploads after 2 days and expire quarantine objects after 7.\n\nThe scanner is idempotent. If SQS delivers the same message twice, the second run finds the object already moved and does nothing."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Public buckets.** A `Principal: \"*\"` policy plus Block Public Access switched off is how files end up on the internet. Leave Block Public Access on and serve through CloudFront with OAC.\n- **Cache key missing a header.** If a response varies by `Authorization`, a tenant header or a cookie and it isn't in the cache key, one user gets another's content. Either put it in the key or don't cache that route.\n- **Long-lived `index.html`.** Without `Cache-Control`, the default TTL (24 hours) applies and users run last week's app. Set `no-cache` on it.\n- **`sync --delete` on deploy.** Users still holding the old `index.html` then 404 on the removed chunks. Keep old hashed files for a while.\n- **Invalidating `/*` every deploy.** It works, but it throws away every cached copy and sends all traffic back to S3.\n- **Long presigned expiries.** The link is a bearer ticket. It ends up in logs, browser history and chat. Use minutes, not days.\n- **Signing with short-lived credentials.** The URL stops working when the role session expires, whatever the expiry says.\n- **Forgetting CORS.** The upload works in `curl` and fails in the browser. For multipart, also expose `ETag`.\n- **Trusting client input.** Never put a user-supplied filename or prefix into the key, and never check size or content type only on the client.\n- **KMS permissions missed.** S3 permission is granted but `kms:Decrypt` or `kms:GenerateDataKey` isn't, so you get a confusing 403. CloudFront via OAC needs a key policy grant too.\n- **Event loops.** A function that writes into the prefix that triggers it runs forever.\n- **Versioning with no lifecycle rule.** Old versions and abandoned multipart parts quietly grow the bill."
+    }
+  ],
+  "code": [
+    {
+      "file": "UploadController.cs",
+      "lang": "cs",
+      "caption": "before: the API receives the whole file and re-streams it to S3, with a user-supplied key",
+      "source": "[HttpPost(\"evidence\")]\n[RequestSizeLimit(600_000_000)]\npublic async Task<IActionResult> Upload(IFormFile file, CancellationToken ct)\n{\n    await using var stream = file.OpenReadStream();\n    await _s3.PutObjectAsync(new PutObjectRequest\n    {\n        BucketName = \"evidence-files\",\n        Key = file.FileName,\n        InputStream = stream\n    }, ct);\n    return Ok();\n}",
+      "bad": [
+        2,
+        5,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "EvidenceEndpoints.cs",
+      "lang": "cs",
+      "caption": "after: the API checks the tenant and signs a short-lived PUT; the file goes browser to S3",
+      "source": "app.MapPost(\"/evidence/upload-url\", async (UploadRequest req, ITenantContext tenant, IAmazonS3 s3, EvidenceDb db) =>\n{\n    var id = Guid.NewGuid();\n    var key = $\"tenants/{tenant.Id}/evidence/{id}\";\n    await db.AddPendingAsync(id, tenant.Id, req.FileName, key);\n\n    var url = await s3.GetPreSignedURLAsync(new GetPreSignedUrlRequest\n    {\n        BucketName = \"evidence-quarantine\",\n        Key = key,\n        Verb = HttpVerb.PUT,\n        Expires = DateTime.UtcNow.AddMinutes(15)\n    });\n    return Results.Ok(new { id, url });\n});",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        7,
+        9,
+        10,
+        11,
+        12
+      ]
+    },
+    {
+      "file": "site-bucket.tf",
+      "lang": "hcl",
+      "caption": "before: anyone on the internet can read every object",
+      "source": "resource \"aws_s3_bucket_policy\" \"site\" {\n  bucket = aws_s3_bucket.site.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = \"*\"\n      Action    = \"s3:GetObject\"\n      Resource  = \"${aws_s3_bucket.site.arn}/*\"\n    }]\n  })\n}",
+      "bad": [
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "site-bucket-policy.tf",
+      "lang": "hcl",
+      "caption": "after: only this CloudFront distribution may read (with Block Public Access on and an OAC attached to the origin)",
+      "source": "data \"aws_iam_policy_document\" \"site\" {\n  statement {\n    actions   = [\"s3:GetObject\"]\n    resources = [\"${aws_s3_bucket.site.arn}/*\"]\n    principals {\n      type        = \"Service\"\n      identifiers = [\"cloudfront.amazonaws.com\"]\n    }\n    condition {\n      test     = \"StringEquals\"\n      variable = \"AWS:SourceArn\"\n      values   = [aws_cloudfront_distribution.site.arn]\n    }\n  }\n}",
+      "bad": [],
+      "good": [
+        6,
+        7,
+        9,
+        10,
+        11,
+        12,
+        13
+      ]
+    },
+    {
+      "file": "deploy.sh",
+      "lang": "bash",
+      "caption": "before: no cache headers, old chunks deleted, everything invalidated",
+      "source": "#!/usr/bin/env bash\nset -euo pipefail\n\nnpm run build\naws s3 sync dist/ \"s3://$SITE_BUCKET\" --delete\naws cloudfront create-invalidation \\\n  --distribution-id \"$DIST_ID\" --paths \"/*\"",
+      "bad": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "deploy.sh",
+      "lang": "bash",
+      "caption": "after: hashed assets cached for a year and kept; only index.html is fresh and invalidated",
+      "source": "#!/usr/bin/env bash\nset -euo pipefail\n\nnpm run build\n# hashed files never change, so cache them for a year (and keep the old ones)\naws s3 sync dist/assets \"s3://$SITE_BUCKET/assets\" \\\n  --cache-control \"public,max-age=31536000,immutable\"\n# the entry point keeps its name, so shops must re-check it every time\naws s3 cp dist/index.html \"s3://$SITE_BUCKET/index.html\" \\\n  --cache-control \"no-cache\"\naws cloudfront create-invalidation \\\n  --distribution-id \"$DIST_ID\" --paths \"/index.html\"",
+      "bad": [],
+      "good": [
+        6,
+        7,
+        9,
+        10,
+        11,
+        12,
+        13
+      ]
+    }
+  ],
+  "soundbite": "I'd have the API check who they are, then sign a short-lived multipart upload to a tenant-prefixed key in a private quarantine bucket, so the 500MB goes browser to S3 and never touches my servers. An S3 event then triggers a virus scan before the file is released, and downloads work the same way through short-lived presigned GETs."
+}

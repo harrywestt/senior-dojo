@@ -1,0 +1,86 @@
+{
+  "oneLiner": "Auth0 tells you who the caller is and which customer they belong to; your API trusts only what is signed inside the token, and the whole setup lives in code so dev, QA and prod can't drift apart.",
+  "onTheJob": [
+    {
+      "title": "A customer wants their own SSO",
+      "story": "Northwind Logistics signs up, and their IT team wants staff to log in with their own Entra ID instead of a password you manage. Last time someone clicked this together in the prod dashboard, and nobody could later say which connection belonged to which customer. This time it has to be repeatable, and Northwind's users must be invisible to every other customer."
+    },
+    {
+      "title": "The tenant id arrives in a header",
+      "story": "The orders API filters by tenant id, and the front end sends that id in an `X-Org-Id` header. A tester edits the header in dev tools and sees another customer's orders. The id has to come from the signed access token, which means a post-login Action to put it there and a change in how the API reads it."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Think of Auth0 as a city's passport office. It checks who you are and stamps your passport with what you may do. Your API is the border post that reads the stamps. Here are the pieces, one at a time.\n\n**Authentication vs authorisation.** Authentication is proving who you are. Authorisation is deciding what you may do. Auth0 does the first and hands you the facts for the second.\n\n| Question | Name | Who answers |\n|---|---|---|\n| Who is this person? | authentication | Auth0 |\n| Can they cancel this order? | authorisation | your API, using facts from Auth0 |\n\n**Tenant.** A tenant is your private slice of Auth0: its own users, apps, settings and web address, like `acme-dev.eu.auth0.com`. Nothing is shared between tenants. That is why you make one per environment.\n\n| Tenant | Used by | Users |\n|---|---|---|\n| acme-dev | laptops and dev | fake testers |\n| acme-qa | QA | test data |\n| acme-prod | customers | real people |\n\nA test user in dev can never log in to prod. A bad experiment in dev can't lock out a customer.\n\n**Applications and APIs.** An application is something that asks Auth0 to log people in. An API is something you protect. They are different objects in Auth0.\n\n| App type | Example | Has a secret? | Acts for |\n|---|---|---|---|\n| SPA | React running in the browser | no | a user |\n| Regular web | Next.js server code | yes | a user |\n| M2M (machine to machine) | nightly sync job | yes | itself, no user |\n\nA browser can't keep a secret, so a SPA uses PKCE (a one-time proof that makes a stolen login code useless). A server can keep a secret, so a regular web app proves itself with a client secret.\n\nEvery API is registered with an identifier called the **audience**, like `https://api.example.com`. A token made for that audience is meant for that API and no other.\n\n**Tokens and claims.** After login, Auth0 issues signed tokens. The ID token is for the app: who just logged in. The access token is for the API: what the holder may do. Both are JWTs (JSON Web Tokens: a block of JSON plus a signature, so any edit is detectable). One fact inside is called a **claim**.\n\n| Claim | Example | Meaning |\n|---|---|---|\n| `aud` | `https://api.example.com` | which API it is for |\n| `exp` | `1767225600` | when it stops working |\n| `org_id` | `org_9f2` | which customer logged in |\n| `permissions` | `[\"read:orders\"]` | what they may do |\n\nThe API checks the signature, the issuer and the audience, then trusts the claims. Nobody can change them without breaking the signature.\n\n**Organizations.** An Organization is one customer inside your tenant, with its own members and its own way of logging in. In the passport story it is an embassy: its own staff list and its own front door.\n\n**Permissions and roles.** A permission is one stamp, like `read:orders`. A role is a bundle of stamps: `Manager` might be `read:orders` plus `write:orders`. You give people roles, and Auth0 can flatten those into the `permissions` claim.\n\n**Actions.** An Action is a small JavaScript function that Auth0 runs at a fixed moment in the login flow. A post-login Action runs just before the tokens are issued, and it can add claims.\n\n| | Access token claims |\n|---|---|\n| Without an Action | `org_id`, `permissions` |\n| With a post-login Action | `org_id`, `permissions`, `https://api.example.com/tenant_id` |"
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Follow one login from the top. Priya gets an invitation email from Northwind's admin and clicks it. Here is what happens behind that click.\n\n**Organizations: membership, `org_id`, connections, invitations.** A user can be a member of one or many organisations. Your app starts login by passing the `organization` parameter to Auth0. Auth0 checks that the user really is a member, and refuses if not. The tokens that come back carry an `org_id` claim.\n\nA **connection** is one way of logging in: a password database, Google, or a SAML/OIDC link to a customer's Entra ID or Okta. You enable connections per organisation. Northwind staff see Northwind's SSO. Other customers never see it.\n\nAn **invitation** is a link Auth0 emails to a person for a specific organisation. It lands on your app's login route with `invitation` and `organization` query parameters. Your app must pass both on to Auth0, or the link does nothing useful.\n\n**RBAC and the `permissions` claim.** RBAC means role-based access control: people get roles, roles hold permissions. On the API in Auth0 you switch on two settings: **Enable RBAC** and **Add Permissions in the Access Token**. Then the access token carries a `permissions` array.\n\nRoles can be assigned per organisation member. Priya can be a Manager at Northwind and a Viewer at another customer. Forget either switch and the claim is silently missing, so the API just sees nobody with any rights.\n\n**Actions and the Management API.** A post-login Action reads `event.organization` and adds custom claims with `api.accessToken.setCustomClaim`. Custom claims on access tokens must be namespaced with a URL you own, or Auth0 drops them. Keep Actions quick. A slow call there slows every login.\n\nThe **Management API** is Auth0's own admin API: create organisations, invite users, assign roles. Your onboarding backend calls it with an M2M application that holds only the scopes it needs, such as `create:organizations`. Cache its token. It is rate limited.\n\n**Config as code.** The Auth0 Deploy CLI (`a0deploy`) exports a tenant to YAML and imports it into another. Per-environment values, like URLs, go in as keyword replacements. The Auth0 Terraform provider does the same job in the tool you already run.\n\nDrift is when the live tenant stops matching the repo, usually after a quick dashboard fix. Fix it by making the pipeline the only writer to prod, giving people read-only dashboard roles, and diffing an export against the repo on a schedule.\n\nA useful split: the pipeline owns the shape (APIs, roles, Actions, apps). Runtime code owns the data (organisations, members, invitations).\n\n**Session vs token lifetimes.** There are three clocks. The Auth0 session is a cookie on the Auth0 domain, and it decides whether the next login is silent. The app session is your Next.js cookie. The access token should be short, around 15 minutes, with refresh tokens to renew it.\n\nA signed token can't be recalled. If you remove Priya's role, her old token still works until it expires. A short lifetime caps that window.\n\n**Logout comes in three strengths.**\n\n| Logout | What it clears | Next login |\n|---|---|---|\n| Local | the Next.js cookie only | silent, Auth0 session still alive |\n| Auth0 | plus the Auth0 session (`/v2/logout`, with `returnTo`) | asks for credentials |\n| Federated | plus the customer's own IdP session (`federated` parameter) | asks again at their IdP |\n\n`returnTo` must be listed in the application's Allowed Logout URLs, or Auth0 rejects the redirect."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use Organizations.**\n\n- Customers ask for their own SSO or their own user list.\n- Support keeps asking 'which customer is this user from?' and the answer lives in a spreadsheet.\n- Your API filters by a tenant id that currently comes from the request body or a header.\n- Different customers need different login methods.\n\n**The simpler option that is often enough.** If every customer is happy with email and password or Google, you may not need Organizations at all. Keep a `tenant_id` on the user in your own database, look it up after login, and stop there. You can adopt Organizations later when the first SSO request lands. The risk is that your own lookup then runs on every request. Decide whether you can live with that.\n\n**One tenant per customer? Almost never.** It multiplies config, deploys and cost by your customer count. Tenants are for environments. Organizations are for customers.\n\n**What seniors argue about.**\n\n- **Permissions in the token or looked up per request.** In the token is fast and needs no extra call, but it goes stale until expiry and bloats if roles are huge. Looking up is always fresh but adds a call to every request.\n- **Claim from an Action or lookup in the API.** An Action keeps the API simple, but now login depends on that code. A lookup keeps Auth0 thin but puts the mapping in two places.\n- **Where the org-to-tenant mapping lives.** Org metadata is handy, but your database is usually the source of truth. If it lives in both, they will disagree one day.\n- **Deploy CLI or Terraform.** Terraform wins if the team already reviews infra there. The Deploy CLI wins if you want a plain export-and-import of the whole tenant.\n\nOrganizations and their limits depend on your Auth0 plan. Check them before promising a customer something."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "Northwind Logistics signs a contract on Monday and wants Entra ID login by Friday.\n\nOnboarding runs as code, not clicks. The admin screen in your product calls a backend job. The job uses an M2M application with three narrow scopes. It creates an Organization named `northwind` with metadata `tenant_id`, which matches the row in your own database. Then it creates a SAML connection, enables it on that organisation only, and emails an invitation to Northwind's IT admin.\n\nThe admin clicks the link. Your Next.js login route sees the `invitation` and `organization` parameters and forwards them to Auth0. Auth0 sends the admin to Entra, then back. A post-login Action runs and copies `tenant_id` from the organisation's metadata into the access token as a namespaced claim. The admin is now a member with the Admin role.\n\nNext.js keeps the session in an encrypted cookie on the server. The browser never sees the access token. When the front end calls `/api/orders`, a BFF proxy (backend for frontend: a thin server layer that sits between browser and API) attaches the token. The .NET API validates it, checks the `read:orders` permission, and filters orders by the `org_id` claim. No header from the browser is believed.\n\nSix weeks later, someone raises the prod access-token lifetime to 24 hours in the dashboard to stop a complaint. The next pipeline run quietly puts it back to 15 minutes. Users get logged out and nobody knows why. That is drift. The fix is a pull request that changes the setting in code, and prod dashboard access made read-only.\n\nWhen Northwind staff leave the company, their access should end. The Entra session ends when they sign out of their company laptop, but the Auth0 session and your own cookie are separate. Your logout route therefore sends them to Auth0 logout with `federated`, so the next login really asks Entra again."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Trusting `org_id` from the client.** A header, query string or request body can be edited by anyone. Read the org from the validated token only, and require the claim to exist.\n- **Changing prod in the dashboard.** Code and tenant drift apart, and the next deploy either reverts the change or hides it. Pipeline is the only writer. Dashboard is read-only.\n- **Forgetting the two RBAC switches.** Without Enable RBAC and Add Permissions in the Access Token, there is no `permissions` claim, and every policy fails with no clear error.\n- **Un-namespaced custom claims.** Auth0 drops them from access tokens without complaint. Use a URL you own as the prefix.\n- **Letting users log in without an organisation.** That token has no `org_id`. Make the API reject any token that lacks it.\n- **Over-powered M2M apps.** An M2M client with every Management API scope is a master key. Give each job only the scopes it needs, and keep its secret on the server.\n- **Slow Actions.** A network call in a post-login Action runs on every login. If it fails or times out, people can't sign in.\n- **Thinking logout kills the token.** Local logout leaves the Auth0 session alive, so the next login is silent. Neither kills an access token that was already issued. Only expiry does.\n- **Skipping audience and issuer checks.** A token for a different API is still validly signed. Check `aud` and the issuer on every request.\n- **Hard-coded environment IDs.** Client IDs and audiences differ per tenant. Pass them in as variables, or a QA build will call dev."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "before: the tenant comes from a header the caller controls",
+      "source": "[HttpGet(\"orders\")]\npublic async Task<IActionResult> List(\n    [FromHeader(Name = \"X-Org-Id\")] string orgId,\n    CancellationToken ct)\n{\n    var orders = await db.Orders\n        .Where(o => o.TenantId == orgId)\n        .ToListAsync(ct);\n    return Ok(orders);\n}",
+      "bad": [
+        3,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "after: a policy checks the signed token, and the org comes from its claim",
+      "source": "builder.Services.AddAuthorizationBuilder()\n    .AddPolicy(\"orders:read\", p => p\n        .RequireAuthenticatedUser()\n        .RequireClaim(\"permissions\", \"read:orders\")\n        .RequireClaim(\"org_id\"));\n\n[Authorize(Policy = \"orders:read\")]\n[HttpGet(\"orders\")]\npublic async Task<IActionResult> List(CancellationToken ct)\n{\n    var orgId = User.FindFirstValue(\"org_id\")!;\n    var orders = await db.Orders\n        .Where(o => o.TenantId == orgId)\n        .ToListAsync(ct);\n    return Ok(orders);\n}",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        7,
+        11
+      ]
+    },
+    {
+      "file": "post-login-tenant-claim.js",
+      "lang": "ts",
+      "caption": "after: a post-login Action puts the tenant claim in the access token",
+      "source": "// Auth0 post-login Action\nexports.onExecutePostLogin = async (event, api) => {\n  const ns = 'https://api.example.com';\n  const org = event.organization;\n  if (!org?.metadata?.tenant_id) {\n    api.access.deny('Sign in through your organisation.');\n    return;\n  }\n  api.accessToken.setCustomClaim(`${ns}/tenant_id`, org.metadata.tenant_id);\n  api.accessToken.setCustomClaim(`${ns}/plan`, org.metadata.plan ?? 'standard');\n};",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        9
+      ]
+    },
+    {
+      "file": "auth0-api.tf",
+      "lang": "hcl",
+      "caption": "after: the API, its RBAC switches and its permissions declared in code",
+      "source": "resource \"auth0_resource_server\" \"orders\" {\n  name             = \"Orders API (${var.env})\"\n  identifier       = \"https://api.${var.env}.example.com\"\n  token_lifetime   = 900\n  enforce_policies = true\n  token_dialect    = \"access_token_authz\"\n}\n\nresource \"auth0_resource_server_scopes\" \"orders\" {\n  resource_server_identifier = auth0_resource_server.orders.identifier\n  scopes {\n    name = \"read:orders\"\n  }\n  scopes {\n    name = \"write:orders\"\n  }\n}",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        6
+      ]
+    }
+  ],
+  "soundbite": "One Auth0 tenant per environment, and inside it one Organization per customer, each with its own members, roles and SSO connection. Users log in through their organisation, a post-login Action puts the tenant claim in the access token, and the API trusts only that signed token, never a header from the client, with the whole setup deployed from code so nothing drifts."
+}

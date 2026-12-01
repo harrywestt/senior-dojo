@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Siege Engine of Ten Breaches",
+    "taunt": "Your walls have ten weak stones, and I only need to find one."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "situation": "Code review",
+      "prompt": "This PR adds an order search for the admin screen. A tester sends status = x' OR '1'='1 and gets every tenant's orders. Click the line that causes it.",
+      "code": {
+        "file": "Api/Orders/OrderSearchEndpoint.cs",
+        "lang": "cs",
+        "source": "[HttpGet(\"orders/search\")]\npublic async Task<IActionResult> Search(string customerRef, string status)\n{\n    var tenantId = User.GetTenantId();\n    var orders = await db.Orders\n        .FromSqlRaw($\"SELECT * FROM orders WHERE tenant_id = {tenantId} AND status = '{status}'\")\n        .Where(o => o.CustomerRef == customerRef)\n        .OrderByDescending(o => o.CreatedAt)\n        .Take(50)\n        .AsNoTracking()\n        .ToListAsync();\n    return Ok(orders);\n}"
+      },
+      "answerLine": 6,
+      "explanation": "FromSqlRaw takes the string exactly as you built it. The $ interpolation pastes the user's text straight into the SQL, so a quote in the input ends the string literal, and everything after it runs as SQL. That's injection. Line 7 looks riskier because customerRef comes from the user too, but LINQ always sends values as parameters. The fix is FromSql or FromSqlInterpolated with the same $ string: EF turns each {hole} into a real parameter. Better still, drop raw SQL and write .Where(o => o.Status == status)."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "The API uses a session cookie. A teammate pushed this to fix 'CORS errors' from a new preview frontend and says: 'CORS is only enforced in browsers, so this is harmless.' What do you say?",
+      "code": {
+        "file": "Api/Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddCors(o => o.AddPolicy(\"app\", p => p\n    .SetIsOriginAllowed(_ => true)\n    .AllowAnyHeader()\n    .AllowAnyMethod()\n    .AllowCredentials()));\n\nvar app = builder.Build();\napp.UseCors(\"app\");\napp.UseAuthentication();\napp.UseAuthorization();\napp.MapControllers();"
+      },
+      "options": [
+        "Agreed: attackers use curl, not browsers, so CORS settings can't change who is able to call the API.",
+        "Swap SetIsOriginAllowed for AllowAnyOrigin(); it's clearer and behaves the same way.",
+        "Keep it, but put [Authorize] on every controller so only logged-in users get data back.",
+        "Revert it. Any site can now read responses sent with a victim's cookie. Allow-list our real origins from config."
+      ],
+      "answer": 3,
+      "explanation": "By default a browser won't let a script on evil.example read responses from your API (the same-origin policy). CORS is how a server relaxes that rule. Echoing back any origin with AllowCredentials tells the browser: let any site send this user's cookie and read the answer. A page the victim visits can now pull their invoices. Fix it with WithOrigins(...) loaded from config per environment, and add the preview origin by name.",
+      "tempting": "It's true that curl ignores CORS, but curl doesn't have the victim's cookie. The danger is the victim's own browser, which does have it, now handing authenticated responses to any site. [Authorize] doesn't help because the victim really is logged in."
+    },
+    {
+      "type": "multi",
+      "prompt": "Customers can register a webhook URL, and an ECS Fargate service POSTs order events to it. A pentester registered a URL that made the service fetch http://169.254.170.2/v2/credentials/… and got the task's AWS keys back in a delivery log. Which changes actually close this? Select all that apply.",
+      "options": [
+        "Resolve the hostname once, reject private, loopback and link-local IPs, then connect to that same IP.",
+        "Reject any URL whose text contains 'localhost', '127.0.0.1' or '169.254'.",
+        "Turn off automatic redirects in the HttpClient, or re-run the IP checks on every redirect hop.",
+        "Send webhook traffic through an egress proxy or subnet that cannot reach internal or metadata addresses.",
+        "Add an AWS WAF rule to the ALB in front of the public API.",
+        "Allow only https URLs on port 443."
+      ],
+      "answers": [
+        0,
+        2,
+        3,
+        5
+      ],
+      "explanation": "Your server fetches a URL the attacker chose, from inside your network. That's SSRF. Text matching fails because 2852039166, [::ffff:a9fe:aa02] or a DNS name you don't control can all point at the metadata address. You must check the IP the name actually resolves to, and connect to that same IP. Otherwise DNS can answer differently the second time (DNS rebinding). Redirects are the classic way round a check done once. An egress proxy is the backstop that still holds when application code gets it wrong. Restricting to https on 443 shrinks what can be reached. WAF on the ALB filters inbound requests; this attack is an outbound one."
+    },
+    {
+      "type": "order",
+      "prompt": "Secret scanning flags a long-lived AWS access key for the payments service, committed to a public repo nine days ago. Put the response steps in the order you should do them.",
+      "items": [
+        "Deactivate the leaked access key in IAM",
+        "Search CloudTrail for every call made with that key since the commit",
+        "Clean up whatever the attacker touched: created users, instances, changed policies",
+        "Replace the key with the ECS task's IAM role and read other secrets from Secrets Manager",
+        "Add secret scanning to CI and a pre-commit hook so the next one is blocked before push"
+      ],
+      "explanation": "Stop the bleeding first. Bots scrape public repos within minutes, so assume the key has already been used. Next, find out what it did, because the logs tell you what to clean up. Then remove the cause: the service shouldn't hold a long-lived key at all when the task role can issue short-lived credentials. Prevention comes last. Rewriting git history is cosmetic at this point, because the key is already dead and public copies of the repo already exist."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each problem found in the security review to the defence that actually addresses it.",
+      "pairs": [
+        {
+          "left": "Customers' markdown notes are rendered to HTML and shown to support staff",
+          "right": "Sanitise with DOMPurify before dangerouslySetInnerHTML, plus a CSP that blocks inline script"
+        },
+        {
+          "left": "Users on café Wi-Fi type the bare domain and land on http:// first",
+          "right": "Strict-Transport-Security with a long max-age, then submit to the preload list"
+        },
+        {
+          "left": "A cookie-authenticated POST /bookings/cancel can be triggered by a form on another site",
+          "right": "SameSite=Lax (or Strict) session cookie plus an anti-forgery token"
+        },
+        {
+          "left": "The billing page can be loaded in an invisible iframe on an attacker's site",
+          "right": "Content-Security-Policy: frame-ancestors 'none'"
+        }
+      ],
+      "explanation": "Each attack gets its own defence. React escapes everything you render as text, so the only way stored XSS gets in is when you opt out with dangerouslySetInnerHTML. Sanitise there, and use CSP as the second line of defence. HSTS tells the browser 'never speak plain HTTP to me again'. That stops the first-request downgrade, although only preloading covers the very first visit. CSRF exists because browsers attach cookies automatically: SameSite stops that for cross-site requests, and the token covers older clients and same-site subdomains. frame-ancestors is the modern replacement for X-Frame-Options against clickjacking (hiding your page in an invisible iframe so the user clicks it without knowing)."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "The Next.js app calls the .NET API through this helper. The Auth0 access token is held in memory, and there are no cookies on the API domain. A reviewer asks you to add anti-forgery tokens to every POST before release. What's the right call?",
+      "code": {
+        "file": "web/lib/api.ts",
+        "lang": "ts",
+        "source": "export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {\n  const token = await getAccessTokenSilently();\n  const res = await fetch(`${API_URL}${path}`, {\n    ...init,\n    credentials: \"omit\",\n    headers: {\n      ...init.headers,\n      Authorization: `Bearer ${token}`,\n      \"Content-Type\": \"application/json\",\n    },\n  });\n  if (!res.ok) throw new ApiError(res.status, await res.text());\n  return (await res.json()) as T;\n}"
+      },
+      "options": [
+        "Add the tokens anyway: every state-changing endpoint needs CSRF protection, whatever the auth scheme.",
+        "Skip CSRF tokens. Browsers never attach this header by themselves. Spend the effort on XSS and a tight CSP.",
+        "Move the access token into a SameSite=None cookie so the browser manages it, and CSRF tokens become unnecessary.",
+        "Switch to credentials: 'include' so the API can also validate the Origin header on each request."
+      ],
+      "answer": 1,
+      "explanation": "CSRF only works because the browser adds your cookies to a request that another site started. A bearer token in a header is never added automatically. Only your own JavaScript can attach it, and another origin can't read your memory to copy it. So CSRF is moot here. The real risk has moved: any script that runs on your page can call getAccessTokenSilently, so XSS is now the attack that matters. Spend the effort on CSP, on avoiding dangerouslySetInnerHTML, and on auditing dependencies.",
+      "tempting": "'Always add CSRF tokens' is a good rule of thumb for cookie-based apps, which is why it feels safe. Here it adds code and failure modes without stopping any attack. Option C is worse: a SameSite=None cookie brings back exactly the automatic sending that CSRF needs."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Security review: eight snippets from a B2B ordering platform. For each one, fill in the OWASP Top 10 (2021) category and a concrete fix underneath it. A fix should be specific enough to go into a PR comment: name the API, setting or pattern, not just 'validate input'. Rewrite the line if that's clearer.",
+    "starter": "// ===== 1. C# =====\n[HttpGet(\"invoices/{id:guid}\")]\npublic async Task<Invoice?> Get(Guid id) =>\n    await db.Invoices.FirstOrDefaultAsync(i => i.Id == id);\n// Category:\n// Fix:\n\n// ===== 2. C# =====\nvar hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(password)));\nuser.PasswordHash = hash;\n// Category:\n// Fix:\n\n// ===== 3. SQL (Postgres) =====\nCREATE FUNCTION search_products(term text) RETURNS SETOF products AS $$\nBEGIN\n  RETURN QUERY EXECUTE format('SELECT * FROM products WHERE name ILIKE ''%%%s%%''', term);\nEND $$ LANGUAGE plpgsql;\n-- Category:\n-- Fix:\n\n// ===== 4. TSX =====\nexport function OrderNote({ note }: { note: string }) {\n  return <div className=\"note\" dangerouslySetInnerHTML={{ __html: note }} />;\n}\n// Category:\n// Fix:\n\n# ===== 5. Terraform =====\nresource \"aws_s3_bucket_public_access_block\" \"invoices\" {\n  bucket                  = aws_s3_bucket.invoices.id\n  block_public_acls       = false\n  restrict_public_buckets = false\n}\n# Category:\n# Fix:\n\n// ===== 6. TS (Next.js route handler) =====\nexport async function POST(req: Request) {\n  const { logoUrl } = await req.json();\n  const img = await fetch(logoUrl);\n  return new Response(await img.arrayBuffer());\n}\n// Category:\n// Fix:\n\n// ===== 7. C# =====\nif (user is null) return Unauthorized(\"No account with that email\");\nif (!hasher.Verify(user, password)) return Unauthorized(\"Wrong password\");\n// (no rate limit, no lockout, no MFA option)\n// Category:\n// Fix:\n\n// ===== 8. C# =====\nvar settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.All };\nvar evt = JsonConvert.DeserializeObject(await new StreamReader(Request.Body).ReadToEndAsync(), settings);\n// Category:\n// Fix:\n",
+    "rubric": [
+      "Correct OWASP category for each of the eight snippets (1 point each, 8)",
+      "Each fix is concrete and would actually close the hole, e.g. tenant/owner filter, PasswordHasher or Argon2, public access block set to true (1 point each, 8)",
+      "SSRF fix checks the resolved IP (private and link-local ranges, redirects, or an egress proxy), not just string-matching the hostname (2)",
+      "Injection fixes use real parameters (format %L or EXECUTE ... USING; render as text or sanitise for #4), not hand-rolled escaping (2)"
+    ],
+    "max": 20
+  }
+}

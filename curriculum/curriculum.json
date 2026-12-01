@@ -1,0 +1,3808 @@
+{
+  "version": 1,
+  "tracks": [
+    {
+      "id": "sql",
+      "name": "SQL & Data",
+      "badge": "Query Whisperer"
+    },
+    {
+      "id": "design",
+      "name": "Design Principles",
+      "badge": "Principled"
+    },
+    {
+      "id": "patterns",
+      "name": "Design Patterns",
+      "badge": "Gang of Four"
+    },
+    {
+      "id": "arch",
+      "name": "Architecture",
+      "badge": "Architect"
+    },
+    {
+      "id": "ddd",
+      "name": "Domain-Driven Design",
+      "badge": "Context Mapper"
+    },
+    {
+      "id": "security",
+      "name": "Auth & Security",
+      "badge": "Keymaster"
+    },
+    {
+      "id": "aws",
+      "name": "AWS & Cloud",
+      "badge": "Cloud Architect"
+    },
+    {
+      "id": "dist",
+      "name": "Distributed Systems",
+      "badge": "Distributed Mind"
+    },
+    {
+      "id": "delivery",
+      "name": "IaC, CI/CD & Testing",
+      "badge": "Pipeline Pilot"
+    },
+    {
+      "id": "dotnet",
+      "name": ".NET Deep Dive",
+      "badge": "CLR Whisperer"
+    },
+    {
+      "id": "frontend",
+      "name": "React, Next & TypeScript",
+      "badge": "Render Wrangler"
+    },
+    {
+      "id": "ops",
+      "name": "Observability & Reliability",
+      "badge": "Pager Hero"
+    },
+    {
+      "id": "terraform",
+      "name": "Terraform Mastery",
+      "badge": "State Surgeon"
+    },
+    {
+      "id": "llm",
+      "name": "LLM Engineering",
+      "badge": "Prompt Smith"
+    },
+    {
+      "id": "agile",
+      "name": "Agile & Delivery Practice",
+      "badge": "Flow Master"
+    },
+    {
+      "id": "lead",
+      "name": "Engineering Leadership",
+      "badge": "Force Multiplier"
+    },
+    {
+      "id": "git",
+      "name": "Git & Version Control",
+      "badge": "History Rewriter"
+    },
+    {
+      "id": "postgres",
+      "name": "Postgres Internals",
+      "badge": "Elephant Tamer"
+    },
+    {
+      "id": "boss",
+      "name": "Boss Fights",
+      "badge": "Boss Hunter"
+    }
+  ],
+  "path": [
+    {
+      "id": "sql-joins",
+      "week": 1,
+      "type": "lesson",
+      "track": "sql",
+      "title": "SELECT, JOINs and the truth about NULL",
+      "theme": "Airport arrivals board — passengers (rows) matched to flights (joins); no-shows are NULL",
+      "objectives": [
+        "Write inner, left, right, full and cross joins and predict row counts",
+        "Write anti-joins and semi-joins",
+        "Reason about three-valued logic"
+      ],
+      "mustCover": [
+        "Logical query processing order: FROM → JOIN → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT",
+        "INNER vs LEFT vs FULL OUTER vs CROSS join; join fan-out multiplies rows",
+        "Anti-join: LEFT JOIN … WHERE b.id IS NULL vs NOT EXISTS; why NOT IN breaks with NULLs",
+        "Filtering an outer-joined table in WHERE silently turns it into an inner join — put it in ON",
+        "NULL = NULL is UNKNOWN; IS NULL, COALESCE, IS DISTINCT FROM (Postgres)"
+      ],
+      "pitfalls": [
+        "NOT IN (subquery containing NULL) returns zero rows",
+        "WHERE right_table.col = x after a LEFT JOIN",
+        "Duplicate rows from joining two one-to-many tables at once"
+      ],
+      "exercise": {
+        "type": "sql",
+        "prompt": "Sandbox: list every tenant with its user count including tenants with none; then find controls with no evidence using two different techniques; then find users who never logged in and own at least one control."
+      },
+      "interviewQ": "A dashboard lists customers without invoices but returns zero rows, even though you know some exist. What do you check first?",
+      "phase": 1,
+      "onTheJob": [
+        "A usage report silently drops customers with zero activity",
+        "A \"customers without invoices\" query returns nothing after a NULL crept into the data"
+      ]
+    },
+    {
+      "id": "solid-srp-ocp",
+      "week": 1,
+      "type": "lesson",
+      "track": "design",
+      "title": "SOLID I: Single Responsibility & Open/Closed",
+      "theme": "Restaurant kitchen — one chef per station; new dishes added without rebuilding the kitchen",
+      "objectives": [
+        "Spot when code breaks SRP ('one reason to change / one actor') and fix it",
+        "Recognise OCP violations (switch on type) and fix with polymorphism",
+        "Decide when OCP is premature"
+      ],
+      "mustCover": [
+        "SRP = a module answers to one actor (Uncle Bob's refined definition), not 'does one thing'",
+        "Cohesion and change-coupling as the real measure",
+        "OCP via polymorphism, strategy, plugins, DI",
+        "Protected variation: only close for change you can predict",
+        "Smells: god services, switch on enum in many places, shotgun surgery"
+      ],
+      "pitfalls": [
+        "Splitting classes so finely that every change touches 6 files",
+        "Building extension points for variation that never comes (YAGNI)"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Starter: a C# ReportExporter with a switch over format (Csv/Pdf/Xlsx) that also fetches data and emails results. Refactor so adding a new format needs no edits to existing classes, and data/delivery concerns are separate."
+      },
+      "interviewQ": "Product wants a fourth payment provider next sprint. How do you structure the code so the fifth one is cheap?",
+      "phase": 1,
+      "onTheJob": [
+        "Every new export format means editing the same 300-line service and retesting everything",
+        "Two teams keep conflicting in one class because it serves both of them"
+      ]
+    },
+    {
+      "id": "sql-aggregates",
+      "week": 1,
+      "type": "lesson",
+      "track": "sql",
+      "title": "GROUP BY, HAVING and aggregates",
+      "theme": "Election night — votes (rows) counted by constituency (groups); HAVING declares winners",
+      "objectives": [
+        "Group and aggregate correctly",
+        "Distinguish WHERE vs HAVING",
+        "Use conditional aggregation"
+      ],
+      "mustCover": [
+        "COUNT(*) vs COUNT(col) vs COUNT(DISTINCT col)",
+        "Every non-aggregated SELECT column must be in GROUP BY (Postgres strict, functional dependency on PK)",
+        "WHERE filters rows before grouping, HAVING filters groups after",
+        "Conditional aggregation: SUM(CASE WHEN … THEN 1 ELSE 0 END) and Postgres FILTER (WHERE …)",
+        "AVG ignores NULLs; integer division traps"
+      ],
+      "pitfalls": [
+        "COUNT(left_joined.col) vs COUNT(*) after a LEFT JOIN",
+        "Aggregating after a fan-out join double-counts"
+      ],
+      "exercise": {
+        "type": "sql",
+        "prompt": "Sandbox: per tenant, show controls by status as columns (implemented / in_progress / not_started) and % implemented; only tenants with >40 controls; then risk score (likelihood*impact) average per tenant for open risks."
+      },
+      "interviewQ": "A SUM on a report is higher than finance's number. How do you find out why?",
+      "phase": 1,
+      "onTheJob": [
+        "Finance says the revenue report double-counts orders with several line items",
+        "Building a per-customer usage summary for a pricing review"
+      ]
+    },
+    {
+      "id": "solid-lsp-isp-dip",
+      "week": 1,
+      "type": "lesson",
+      "track": "design",
+      "title": "SOLID II: Liskov, Interface Segregation, Dependency Inversion",
+      "theme": "Power sockets & adapters — any plug that fits must actually work; the wall doesn't depend on your kettle",
+      "objectives": [
+        "Spot LSP violations",
+        "Split fat interfaces",
+        "Distinguish DIP from DI from IoC"
+      ],
+      "mustCover": [
+        "LSP: subtypes must honour the base contract — preconditions not strengthened, postconditions not weakened (Square/Rectangle, NotSupportedException)",
+        "ISP: clients shouldn't depend on methods they don't use; role interfaces",
+        "DIP: high-level policy owns the abstraction; low-level details implement it (interfaces live with the consumer)",
+        "DI (technique) vs IoC container (tool) vs DIP (principle)",
+        "How Clean/Hexagonal architecture is DIP applied at module scale"
+      ],
+      "pitfalls": [
+        "Interfaces for every class ('header interfaces') add nothing",
+        "Putting the interface in the infrastructure project defeats DIP"
+      ],
+      "exercise": {
+        "type": "match",
+        "prompt": "Six short C#/TS snippets; for each, identify which SOLID principle it violates (or 'none') and the one-line fix."
+      },
+      "interviewQ": "A class implements an interface but half its methods throw NotSupportedException. What is wrong with the design and how do you fix it?",
+      "phase": 1,
+      "onTheJob": [
+        "A read-only implementation throws NotSupportedException and crashes a background job",
+        "Your application layer references an interface that lives in the infrastructure project"
+      ],
+      "short": "SOLID II: LSP, ISP & DIP"
+    },
+    {
+      "id": "pattern-strategy",
+      "week": 1,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "Strategy pattern (and keyed DI)",
+      "theme": "F1 pit wall — swap tyre strategy mid-race without changing the car",
+      "objectives": [
+        "Implement Strategy in C# and TS",
+        "Select strategies at runtime via DI",
+        "Compare to if/switch and to delegates"
+      ],
+      "mustCover": [
+        "Context + Strategy interface + concrete strategies",
+        "Selecting: dictionary of strategies, IEnumerable<IStrategy> with CanHandle, .NET 8+ keyed services ([FromKeyedServices])",
+        "Functions as strategies (Func<T>, TS function types) — the lightweight version",
+        "Strategy vs State vs Template Method",
+        "Open/Closed in practice"
+      ],
+      "pitfalls": [
+        "Strategies that need wildly different inputs → interface bloat",
+        "Introducing Strategy for two cases that will never grow"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Implement pricing for Starter/Growth/Enterprise tenants with seat- and framework-based rules as strategies selected by plan; then add a 'Trial' plan without modifying existing code."
+      },
+      "interviewQ": "You have a 200-line switch on customer plan that grows every quarter. Walk me through replacing it.",
+      "phase": 1,
+      "onTheJob": [
+        "Pricing rules differ per plan and the switch statement grows every quarter",
+        "Choosing Slack, Teams or email delivery at runtime per user preference"
+      ]
+    },
+    {
+      "id": "boss-1",
+      "week": 1,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 1: The Switch Monster",
+      "theme": "Dungeon boss — a hydra whose every head is a switch statement",
+      "objectives": [
+        "Combine joins/aggregates and SOLID/Strategy under pressure"
+      ],
+      "mustCover": [
+        "Week 1: joins, NULLs, aggregates, SOLID, Strategy"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "code",
+        "prompt": "A notifications service sends Email/Slack/Teams/SMS via one 200-line method with nested switches, reads its recipients with a SQL query that has a NOT IN bug, and double-counts unread items. Fix the SQL (in the sandbox, against users/controls), then refactor the code into a SOLID design. Explain each principle applied. Practical /40."
+      },
+      "interviewQ": "Walk me through how you would refactor a legacy god-method safely.",
+      "phase": 1,
+      "onTheJob": [
+        "Refactoring a legacy notification service without breaking production",
+        "Fixing a report query and the code that consumes it in one change"
+      ]
+    },
+    {
+      "id": "sql-ctes",
+      "week": 2,
+      "type": "lesson",
+      "track": "sql",
+      "title": "Subqueries, CTEs and recursion",
+      "theme": "Family tree / org chart — walking up and down the generations",
+      "objectives": [
+        "Use scalar, correlated and derived-table subqueries",
+        "Structure queries with CTEs",
+        "Write recursive CTEs"
+      ],
+      "mustCover": [
+        "Scalar vs correlated vs derived table vs EXISTS subqueries",
+        "CTEs for readability; Postgres 12+ inlines non-recursive CTEs (MATERIALIZED / NOT MATERIALIZED)",
+        "Recursive CTE: anchor UNION ALL recursive member; termination; cycle protection",
+        "LATERAL joins (Postgres) / CROSS APPLY (SQL Server) for 'top N per group'"
+      ],
+      "pitfalls": [
+        "Correlated subquery in SELECT executed per row",
+        "Recursive CTE without a depth guard on cyclic data"
+      ],
+      "exercise": {
+        "type": "sql",
+        "prompt": "Sandbox: using users.manager_id, list each user with their depth in the org chart and the chain of names to the top; then for each tenant show its 3 most recently updated controls."
+      },
+      "interviewQ": "How would you return everyone in a manager's reporting line, however deep, in one query?",
+      "phase": 1,
+      "onTheJob": [
+        "Showing a manager everyone in their reporting line, at any depth",
+        "Getting the latest status per record for a list page"
+      ]
+    },
+    {
+      "id": "sql-window",
+      "week": 2,
+      "type": "lesson",
+      "track": "sql",
+      "title": "Window functions",
+      "theme": "Leaderboards & race timing — rank, gap to leader, rolling lap averages",
+      "objectives": [
+        "Use ROW_NUMBER/RANK/DENSE_RANK",
+        "Use LAG/LEAD and running totals",
+        "Understand frames"
+      ],
+      "mustCover": [
+        "OVER (PARTITION BY … ORDER BY …) — windows don't collapse rows like GROUP BY",
+        "ROW_NUMBER vs RANK vs DENSE_RANK; top-N-per-group with ROW_NUMBER",
+        "LAG/LEAD for deltas between rows",
+        "Running totals; frame clauses ROWS vs RANGE BETWEEN; default frame gotcha",
+        "Can't filter on a window function in WHERE — wrap in a CTE"
+      ],
+      "pitfalls": [
+        "LAST_VALUE with the default frame returns the current row",
+        "Non-deterministic ORDER BY in ROW_NUMBER"
+      ],
+      "exercise": {
+        "type": "sql",
+        "prompt": "Sandbox: rank users by audit actions per tenant (top 3 per tenant); show daily audit volume with a 7-day rolling average; for each risk show days since the previous risk raised in the same tenant."
+      },
+      "interviewQ": "You need each customer's most recent order on a list page with 10,000 customers. How do you query it efficiently?",
+      "phase": 1,
+      "onTheJob": [
+        "A \"top 3 per customer\" report",
+        "Measuring the time between consecutive events for SLA reporting"
+      ]
+    },
+    {
+      "id": "pattern-creational",
+      "week": 2,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "Factory, Abstract Factory & Builder",
+      "theme": "Car factory — one assembly line per model; a configurator builds your spec step by step",
+      "objectives": [
+        "Distinguish Simple Factory, Factory Method, Abstract Factory",
+        "Implement a fluent Builder",
+        "Decide when DI replaces factories"
+      ],
+      "mustCover": [
+        "Factory Method: subclass decides what to create; Simple Factory: a static create switch",
+        "Abstract Factory: families of related objects",
+        "Builder: step-by-step construction, immutability, test data builders",
+        "IServiceProvider/ActivatorUtilities, IHttpClientFactory, Func<T> factories in DI",
+        "Static factory methods on domain entities (Create(...)) to protect invariants"
+      ],
+      "pitfalls": [
+        "Factories that are just 'new' with extra steps",
+        "Builders that allow invalid intermediate objects to escape"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a test-data builder for a Control aggregate (C#) with sensible defaults and fluent overrides; plus a factory that creates the right ICheckRunner for a check type."
+      },
+      "interviewQ": "Your tests each spend 20 lines building valid test objects. How do you fix that?",
+      "phase": 1,
+      "onTheJob": [
+        "Every test spends 20 lines building a valid object",
+        "Creating the right API client per integration and environment"
+      ]
+    },
+    {
+      "id": "dotnet-di",
+      "week": 2,
+      "type": "lesson",
+      "track": "dotnet",
+      "title": "Dependency Injection & lifetimes in .NET",
+      "theme": "Hotel — permanent staff (singleton), per-guest butler (scoped), disposable towels (transient)",
+      "objectives": [
+        "Choose Singleton/Scoped/Transient correctly",
+        "Diagnose captive dependencies",
+        "Use scopes in background work"
+      ],
+      "mustCover": [
+        "Lifetimes and what a 'scope' is in ASP.NET Core (per request)",
+        "Captive dependency: singleton holding scoped (DbContext) → bugs; ValidateScopes",
+        "IServiceScopeFactory in hosted services / lambdas",
+        "Disposal: container disposes what it creates",
+        "Options pattern (IOptions/IOptionsSnapshot/IOptionsMonitor)",
+        "Service locator anti-pattern"
+      ],
+      "pitfalls": [
+        "DbContext as singleton → thread-safety and stale tracking",
+        "Resolving scoped services from root provider"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Given a small console DI setup with a hidden captive dependency and a hosted service using DbContext directly, find and fix both; explain the runtime symptom each causes."
+      },
+      "interviewQ": "A BackgroundService needs a DbContext. How do you get one safely, and why can't you just inject it?",
+      "phase": 1,
+      "onTheJob": [
+        "A singleton holds a DbContext and you get stale data and threading errors",
+        "A hosted background service needs scoped services"
+      ]
+    },
+    {
+      "id": "sql-modeling",
+      "week": 2,
+      "type": "lesson",
+      "track": "sql",
+      "title": "Data modelling & normalisation",
+      "theme": "Library catalogue — books, authors, loans: one fact in one place",
+      "objectives": [
+        "Normalise to 3NF and know when to denormalise",
+        "Model 1:1, 1:N, M:N",
+        "Choose keys"
+      ],
+      "mustCover": [
+        "1NF, 2NF, 3NF in plain words; update/insert/delete anomalies",
+        "Junction tables for M:N; composite keys",
+        "Surrogate vs natural keys; UUIDv7 vs bigint identity",
+        "Constraints as documentation: FK, UNIQUE, CHECK, NOT NULL",
+        "Deliberate denormalisation (read models, counters) and its costs",
+        "Multi-tenant column (tenant_id) on every table + composite uniqueness"
+      ],
+      "pitfalls": [
+        "Comma-separated lists in a column",
+        "Polymorphic FKs (entity_type + entity_id) losing referential integrity"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Draw a Mermaid erDiagram for incident management: incidents, people, affected products, actions with owners and due dates, linked risks, comments on anything. Justify one denormalisation."
+      },
+      "interviewQ": "You are designing the tables for a new feature. How do you decide what is a table, what is a column and what is JSON?",
+      "phase": 1,
+      "onTheJob": [
+        "Designing tables for a new multi-tenant feature",
+        "Deciding whether settings go in JSON or in columns"
+      ]
+    },
+    {
+      "id": "boss-2",
+      "week": 2,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 2: The Schema Architect",
+      "theme": "Blueprint duel — design the building, then prove it stands",
+      "objectives": [
+        "Model a domain and query it"
+      ],
+      "mustCover": [
+        "Week 2: CTEs, windows, modelling, creational patterns, DI"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design the schema for a training module (courses, lessons, quizzes, questions, attempts, assignments to staff with due dates, multi-tenant). Produce the ERD in Mermaid, then write 3 queries: overdue assignments per team, each person's best attempt per quiz (window fn), and course completion % per tenant. Practical /40."
+      },
+      "interviewQ": "How do you decide where a new table belongs in a modular monolith?",
+      "phase": 1,
+      "onTheJob": [
+        "Designing a new module's schema end to end",
+        "Writing the reporting queries product will ask for in week two"
+      ]
+    },
+    {
+      "id": "sql-indexes",
+      "week": 3,
+      "type": "lesson",
+      "track": "sql",
+      "title": "Indexes & reading query plans",
+      "theme": "Library index cards vs walking every shelf",
+      "objectives": [
+        "Explain B-tree indexes",
+        "Design composite indexes",
+        "Read EXPLAIN plans"
+      ],
+      "mustCover": [
+        "B-tree structure, seek vs scan; selectivity",
+        "Composite index column order (equality first, then range; leftmost prefix rule)",
+        "Covering indexes (INCLUDE in Postgres)",
+        "Partial indexes (Postgres) and expression indexes; GIN for jsonb/full-text",
+        "EXPLAIN / EXPLAIN ANALYZE: Seq Scan, Index Scan, Index Only Scan, Bitmap, Nested Loop vs Hash Join",
+        "Write cost of indexes; sargability (functions on columns kill index use)"
+      ],
+      "pitfalls": [
+        "WHERE LOWER(email) = … without an expression index",
+        "Index on low-cardinality boolean alone",
+        "Indexing every column"
+      ],
+      "exercise": {
+        "type": "sql",
+        "prompt": "Sandbox: EXPLAIN QUERY PLAN a query for a tenant's audit_log over the last 30 days ordered by time; add the best index, show the plan change, and explain why your column order is right."
+      },
+      "interviewQ": "A query filtering by tenant_id and created_at is slow for your largest customer. What index do you add, and why that column order?",
+      "phase": 1,
+      "onTheJob": [
+        "A list page filtered by customer and date is slow for your biggest customer",
+        "Deciding whether a new index is worth the extra write cost"
+      ]
+    },
+    {
+      "id": "pattern-adapter-facade",
+      "week": 3,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "Adapter, Facade & Anti-Corruption Layer",
+      "theme": "Travel adapters and a hotel concierge",
+      "objectives": [
+        "Wrap third-party APIs behind your own interface",
+        "Simplify subsystems with a facade",
+        "Relate adapter to DDD's ACL"
+      ],
+      "mustCover": [
+        "Adapter: convert one interface into another the client expects",
+        "Facade: one simple entry point over a complex subsystem",
+        "Anti-corruption layer: translate an external model into your ubiquitous language",
+        "Ports & adapters naming",
+        "Testing via the port (fakes) instead of mocking HTTP"
+      ],
+      "pitfalls": [
+        "Leaking vendor DTOs through the adapter",
+        "A facade that becomes a god object"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Two fake ticketing APIs (Jira-like and Linear-like) return different shapes. Define an ITicketSource port in your language and write both adapters plus a fake for tests."
+      },
+      "interviewQ": "You are integrating a third-party ticketing API. How do you keep their data model out of your domain?",
+      "phase": 1,
+      "onTheJob": [
+        "Integrating a third-party API whose data model you don't want in your domain",
+        "Swapping email providers without touching business code"
+      ]
+    },
+    {
+      "id": "pattern-decorator",
+      "week": 3,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "Decorator & pipeline behaviours",
+      "theme": "Coffee order — espresso wrapped in milk, wrapped in syrup, each adding behaviour",
+      "objectives": [
+        "Implement decorators over an interface",
+        "Use decorators for cross-cutting concerns",
+        "Register decorators in .NET DI"
+      ],
+      "mustCover": [
+        "Decorator implements the same interface and wraps an inner instance",
+        "Cross-cutting: caching, retries, logging, metrics, authorisation",
+        "Ordering matters; composition over inheritance",
+        "Scrutor .Decorate / manual registration; MediatR pipeline behaviours; DelegatingHandler for HttpClient",
+        "Decorator vs Proxy vs Middleware"
+      ],
+      "pitfalls": [
+        "Decorator chains that are hard to debug",
+        "Caching decorator that ignores tenant in the cache key"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Wrap an IControlRepository with a caching decorator (tenant-aware key, TTL) and a timing decorator; wire both in DI and write a test proving the cache hit."
+      },
+      "interviewQ": "How would you add caching and timing to a repository without changing its code or its callers?",
+      "phase": 1,
+      "onTheJob": [
+        "Adding caching, retries or metrics to a service without editing it",
+        "Logging every outgoing HTTP call in one place"
+      ]
+    },
+    {
+      "id": "sql-transactions",
+      "week": 3,
+      "type": "lesson",
+      "track": "sql",
+      "title": "Transactions, isolation levels & locking",
+      "theme": "Bank vault — two cashiers, one ledger",
+      "objectives": [
+        "Explain ACID",
+        "Name the anomalies each isolation level prevents",
+        "Choose optimistic vs pessimistic concurrency"
+      ],
+      "mustCover": [
+        "ACID",
+        "Anomalies: dirty read, non-repeatable read, phantom, lost update, write skew",
+        "Isolation levels; Postgres default READ COMMITTED; MVCC means readers don't block writers",
+        "SELECT … FOR UPDATE / SKIP LOCKED (job queues)",
+        "Optimistic concurrency: version/xmin columns, EF Core concurrency tokens, DbUpdateConcurrencyException",
+        "Deadlocks: consistent lock ordering, short transactions"
+      ],
+      "pitfalls": [
+        "Read-modify-write without a lock or version = lost update",
+        "Long transactions holding locks across HTTP calls"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Two admins approve the same change request simultaneously; describe the bug, show two fixes (optimistic token in EF Core, and SQL with FOR UPDATE), and say which you'd ship and why."
+      },
+      "interviewQ": "Two users edit the same record and one change silently disappears. How do you prevent it?",
+      "phase": 1,
+      "onTheJob": [
+        "Two admins approve the same request at the same time and both succeed",
+        "Building a job queue table that several workers poll"
+      ]
+    },
+    {
+      "id": "dotnet-efcore",
+      "week": 3,
+      "type": "lesson",
+      "track": "dotnet",
+      "title": "EF Core under the hood",
+      "theme": "Shop stock-taker with a clipboard — tracking every item they've touched",
+      "objectives": [
+        "Explain change tracking and SaveChanges",
+        "Avoid N+1 and over-fetching",
+        "Read generated SQL"
+      ],
+      "mustCover": [
+        "DbContext = unit of work + identity map; change tracker states",
+        "AsNoTracking for reads; projections with Select to DTOs",
+        "N+1 from lazy loading / loops; Include vs split queries (AsSplitQuery) and cartesian explosion",
+        "IQueryable vs IEnumerable — where evaluation happens",
+        "Global query filters (multi-tenancy, soft delete) and IgnoreQueryFilters",
+        "Migrations workflow; ExecuteUpdate/ExecuteDelete bulk ops; logging SQL (ToQueryString)"
+      ],
+      "pitfalls": [
+        "Calling ToList() too early",
+        "Parallel queries on one DbContext",
+        "Include chains that explode rows"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Given an EF Core service method with an N+1, a tracked read-only query and a client-side filter, rewrite it and show the before/after SQL (ToQueryString)."
+      },
+      "interviewQ": "An endpoint is slow and the logs show hundreds of near-identical SQL queries. What is happening, and how do you fix it in EF Core?",
+      "phase": 1,
+      "onTheJob": [
+        "A list endpoint fires 200 SQL queries",
+        "Read-only endpoints use tracked queries and burn memory"
+      ]
+    },
+    {
+      "id": "boss-3",
+      "week": 3,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 3: The Slow Query Dragon",
+      "theme": "A dragon sleeping on a pile of full table scans",
+      "objectives": [
+        "Diagnose and fix performance end-to-end"
+      ],
+      "mustCover": [
+        "Week 3: indexes, adapters, decorators, transactions, EF Core"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "The 'Controls overview' page takes 9s for big tenants. You have: an EF query with Includes across controls→evidence→owners, no indexes on tenant_id, and a third-party call per row for integration status. Produce a diagnosis plan, fixes in order of impact (SQL + indexes + caching decorator + adapter batching), and prove the index fix in the sandbox. Practical /40."
+      },
+      "interviewQ": "A page is slow in production. Walk me through how you find out why.",
+      "phase": 1,
+      "onTheJob": [
+        "A page that takes 9 seconds for big customers",
+        "Prioritising performance fixes by impact"
+      ]
+    },
+    {
+      "id": "pattern-observer-events",
+      "week": 4,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "Observer, pub/sub & domain events",
+      "theme": "Town crier — announces once, every interested villager reacts",
+      "objectives": [
+        "Implement observer/pub-sub",
+        "Use in-process domain events to decouple side-effects",
+        "Decide when events should go out-of-process"
+      ],
+      "mustCover": [
+        "Observer: subject notifies subscribers; C# events/IObservable",
+        "Pub/sub: publisher doesn't know subscribers (event bus)",
+        "Domain events: something that happened in the domain, past tense",
+        "In-process bus dispatch timing: before vs after commit, and why it matters",
+        "Integration events vs domain events",
+        "Why audit/notifications should subscribe, not be injected"
+      ],
+      "pitfalls": [
+        "Handlers that fail after the commit — lost side-effect",
+        "Event chains that become invisible control flow"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Implement a tiny in-process IEventBus in C# with two handlers (audit, notification) for an OrderShipped event; dispatch only after a simulated commit, and show what happens when a handler throws."
+      },
+      "interviewQ": "Every service method ends with three lines of audit and notification code. How would you restructure it?",
+      "phase": 1,
+      "onTheJob": [
+        "Audit logging and notifications cluttering every business method",
+        "Kicking off follow-up work when something changes"
+      ]
+    },
+    {
+      "id": "pattern-command-mediator",
+      "week": 4,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "Command, Mediator & CQRS-lite",
+      "theme": "Air traffic control tower — planes don't talk to each other, they talk to the tower",
+      "objectives": [
+        "Model operations as command objects",
+        "Explain the mediator pattern and MediatR",
+        "Separate reads from writes"
+      ],
+      "mustCover": [
+        "Command: an operation as an object (queueable, undoable, loggable)",
+        "Mediator: objects communicate via a central mediator to reduce coupling",
+        "MediatR request/handler + pipeline behaviours; its trade-offs (indirection, licence change)",
+        "CQRS-lite: commands change state, queries return data; separate models",
+        "Vertical slice architecture"
+      ],
+      "pitfalls": [
+        "Mediator as a glorified service locator",
+        "Handlers calling other handlers"
+      ],
+      "exercise": {
+        "type": "match",
+        "prompt": "Classify 8 operations from an e-commerce or booking domain (Claude provides them) as command or query and pick a handler shape for each; then spot 2 handlers that break command–query separation."
+      },
+      "interviewQ": "Should a new codebase use MediatR? Argue both sides.",
+      "phase": 1,
+      "onTheJob": [
+        "Controllers calling services calling services, with no clear entry point per use case",
+        "Adding validation and logging to every use case consistently"
+      ]
+    },
+    {
+      "id": "pattern-chain",
+      "week": 4,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "Chain of Responsibility & middleware pipelines",
+      "theme": "Airport security — passport, bag scan, body scan; any desk can stop you",
+      "objectives": [
+        "Implement chain of responsibility",
+        "Explain the ASP.NET Core middleware pipeline",
+        "Order middleware correctly"
+      ],
+      "mustCover": [
+        "Each handler handles or passes to next",
+        "ASP.NET Core middleware: RequestDelegate next, short-circuiting, order (exception handler → HSTS → routing → CORS → authN → authZ → endpoints)",
+        "Next.js middleware and the BFF proxy as a chain",
+        "Validation chains, approval chains"
+      ],
+      "pitfalls": [
+        "UseAuthorization before UseAuthentication",
+        "Middleware that swallows exceptions"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Build a minimal C# pipeline (no ASP.NET) with Use/Run semantics; add tenant-resolution, auth and logging middleware and show short-circuit on missing tenant."
+      },
+      "interviewQ": "Requests only fail authorisation when the tenant header is missing. Where in the middleware pipeline is the bug likely to be?",
+      "phase": 1,
+      "onTheJob": [
+        "Tenant resolution has to run before authorisation",
+        "Building a multi-step approval flow"
+      ]
+    },
+    {
+      "id": "pattern-state",
+      "week": 4,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "State pattern & state machines",
+      "theme": "Traffic lights and a vending machine",
+      "objectives": [
+        "Model lifecycles as explicit state machines",
+        "Implement transitions with guards",
+        "Choose State pattern vs transition table"
+      ],
+      "mustCover": [
+        "States, events, transitions, guards, side-effects",
+        "State pattern (object per state) vs transition table vs enum + guard method",
+        "Making illegal states unrepresentable (TS discriminated unions)",
+        "Persisting state; concurrency on transitions",
+        "Step Functions as a hosted state machine"
+      ],
+      "pitfalls": [
+        "Status set directly from controllers bypassing rules",
+        "Boolean flags combining into impossible states"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Draw a stateDiagram-v2 for an incident lifecycle (reported → triaged → investigating → resolved → closed, with reopen and 'not an incident'), then implement the transition guard as a C# method or TS union."
+      },
+      "interviewQ": "Status changes for a record happen in several services and bugs keep slipping in. How would you redesign it?",
+      "phase": 1,
+      "onTheJob": [
+        "A status field is updated from five places with inconsistent rules",
+        "Modelling an approval or incident lifecycle"
+      ]
+    },
+    {
+      "id": "pattern-repository",
+      "week": 4,
+      "type": "lesson",
+      "track": "patterns",
+      "title": "Repository, Unit of Work & Specification",
+      "theme": "Warehouse with a stock clerk — you ask for goods, not shelf coordinates",
+      "objectives": [
+        "Decide when a repository earns its keep over using DbContext directly",
+        "Debate repository-over-EF",
+        "Use specifications for reusable query logic"
+      ],
+      "mustCover": [
+        "Repository: collection-like access to aggregates",
+        "Unit of Work: track changes, commit atomically — EF's DbContext already is one",
+        "Generic repository anti-pattern vs aggregate-specific repositories",
+        "Specification pattern: reusable predicates, Ardalis.Specification",
+        "Read side: skip the repository, project straight to DTOs"
+      ],
+      "pitfalls": [
+        "IQueryable leaking from repositories",
+        "Repository per table rather than per aggregate"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Argue both sides: 'we should remove repositories and use DbContext directly in services'. Then state the rule you'd adopt for this codebase and why."
+      },
+      "interviewQ": "Your team is debating removing repositories and using DbContext directly. What would you recommend?",
+      "phase": 1,
+      "onTheJob": [
+        "Deciding whether to wrap EF Core in repositories",
+        "The same query logic copied across services"
+      ]
+    },
+    {
+      "id": "boss-4",
+      "week": 4,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 4: The Pattern Gauntlet",
+      "theme": "Arena with 10 doors — name the pattern behind each to open it",
+      "objectives": [
+        "Recognise patterns in unfamiliar code fast"
+      ],
+      "mustCover": [
+        "Weeks 1-4 patterns"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "code",
+        "prompt": "Ten anonymised code excerpts (Claude writes them, drawn from typical .NET and TS codebases). Name the pattern(s) in each and one risk. Then implement an approval workflow combining State + Chain of Responsibility + domain events. Practical /40."
+      },
+      "interviewQ": "Which design patterns do you reach for most, and which do you avoid?",
+      "phase": 1,
+      "onTheJob": [
+        "Reading an unfamiliar codebase and recognising its patterns fast",
+        "Building an approval workflow"
+      ]
+    },
+    {
+      "id": "arch-clean-hex",
+      "week": 5,
+      "type": "lesson",
+      "track": "arch",
+      "title": "Layered, Clean & Hexagonal architecture",
+      "theme": "An onion and a castle — the keep (domain) never depends on the moat",
+      "objectives": [
+        "Compare layered, clean, onion, hexagonal",
+        "Apply the dependency rule",
+        "Lay out a .NET solution that enforces the dependency rule"
+      ],
+      "mustCover": [
+        "Classic n-tier and why dependencies flowing down to the DB hurt",
+        "Dependency rule: source dependencies point inward",
+        "Hexagonal: ports (driving/driven) & adapters",
+        "Domain / Application / Infrastructure / API project split",
+        "Enforcing with architecture tests (NetArchTest/ArchUnitNET)"
+      ],
+      "pitfalls": [
+        "Anaemic layers that only pass through",
+        "Domain referencing EF attributes"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Draw a Mermaid flowchart of a Clean Architecture .NET solution for an ordering service (Domain, Application, Infrastructure, API projects plus external adapters), with arrows for compile-time dependencies; mark which arrow would be a violation and how an architecture test would catch it."
+      },
+      "interviewQ": "Your domain project references EF Core. Why is that a problem, and how do you fix it?",
+      "phase": 1,
+      "onTheJob": [
+        "Domain logic that can't be tested without a database",
+        "Setting up project references in a new .NET solution"
+      ]
+    },
+    {
+      "id": "arch-modular-monolith",
+      "week": 5,
+      "type": "lesson",
+      "track": "arch",
+      "title": "Modular monolith vs microservices",
+      "theme": "One big house with locked rooms vs a village of houses connected by roads",
+      "objectives": [
+        "Argue the trade-offs",
+        "Define module boundaries and contracts",
+        "Plan extraction to a service"
+      ],
+      "mustCover": [
+        "Distributed monolith anti-pattern",
+        "Module = bounded context; public contracts only; no shared tables",
+        "Costs of microservices: network, consistency, ops, observability, team topology (Conway's law)",
+        "When to extract: independent scaling, deploy cadence, team ownership",
+        "Strangler fig migration from a legacy system"
+      ],
+      "pitfalls": [
+        "Cross-module joins in SQL",
+        "Shared 'Common' project growing into a coupling hub"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "A modular monolith for a SaaS product has modules: Billing, Users, Catalogue, Orders, Notifications, Reporting. Pick the one most worth extracting into a service and write the case for and against, the contract it would expose, and how data ownership would move."
+      },
+      "interviewQ": "Leadership asks whether you should move to microservices. How do you answer?",
+      "phase": 1,
+      "onTheJob": [
+        "Pressure to split the app into microservices",
+        "Two modules sharing tables and breaking each other"
+      ]
+    },
+    {
+      "id": "ddd-strategic",
+      "week": 5,
+      "type": "lesson",
+      "track": "ddd",
+      "title": "Strategic DDD: bounded contexts & context maps",
+      "theme": "Embassies — each country has its own language and translators at the border",
+      "objectives": [
+        "Define bounded contexts and ubiquitous language",
+        "Name context-map relationships",
+        "Classify subdomains"
+      ],
+      "mustCover": [
+        "Ubiquitous language within a boundary; same word, different meanings across contexts",
+        "Core / supporting / generic subdomains",
+        "Context map patterns: partnership, shared kernel, customer–supplier, conformist, anti-corruption layer, open host service, published language",
+        "Event storming as discovery"
+      ],
+      "pitfalls": [
+        "One canonical model for the whole company",
+        "Contexts drawn around tables instead of language"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "For a hospital appointments product (scheduling, patients, clinicians, billing, notifications, reporting), draw a Mermaid context map of 6 contexts with relationship types labelled (customer–supplier, ACL, conformist, shared kernel, open host service)."
+      },
+      "interviewQ": "Two teams use the same word for different things and keep breaking each other's code. What do you do?",
+      "phase": 1,
+      "onTheJob": [
+        "\"Account\" means three different things to three teams",
+        "Deciding module boundaries for a growing product"
+      ]
+    },
+    {
+      "id": "ddd-tactical",
+      "week": 5,
+      "type": "lesson",
+      "track": "ddd",
+      "title": "Tactical DDD: entities, value objects, aggregates",
+      "theme": "A ship and its crew — commands go through the captain (aggregate root)",
+      "objectives": [
+        "Distinguish entity vs value object",
+        "Size aggregates around invariants",
+        "Reference other aggregates by id"
+      ],
+      "mustCover": [
+        "Entity (identity) vs value object (equality by value, immutable; C# records)",
+        "Aggregate = consistency boundary; root enforces invariants; one aggregate per transaction (guideline)",
+        "Reference other aggregates by id, not object",
+        "Rich vs anaemic domain models; encapsulated collections",
+        "Domain services; factories; domain events raised by aggregates"
+      ],
+      "pitfalls": [
+        "Huge aggregates loading the world",
+        "Public setters letting anyone break invariants"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Model a Risk aggregate in C#: RiskScore value object (likelihood×impact with validation), treatment actions as children, invariants (can't close with open actions), raising RiskClosed event."
+      },
+      "interviewQ": "The rules for when an order can be cancelled live in four services. How would you consolidate them?",
+      "phase": 1,
+      "onTheJob": [
+        "Business rules scattered across services and controllers",
+        "Deciding how big an entity graph should be"
+      ]
+    },
+    {
+      "id": "arch-result-errors",
+      "week": 5,
+      "type": "lesson",
+      "track": "arch",
+      "title": "Error handling: Result pattern vs exceptions",
+      "theme": "Postal service — returned-to-sender slips vs the building catching fire",
+      "objectives": [
+        "Choose result types vs exceptions",
+        "Map results to HTTP (ProblemDetails)",
+        "Preserve stack traces"
+      ],
+      "mustCover": [
+        "Expected failures (validation, not found, conflict) as values; exceptional failures as exceptions",
+        "Result<T> types, railway-oriented chaining",
+        "Mapping to RFC 9457 ProblemDetails and status codes",
+        "throw; vs throw ex; vs wrapping",
+        "Global exception handler (IExceptionHandler)",
+        "TS: discriminated-union results"
+      ],
+      "pitfalls": [
+        "Catch-all that logs and returns null",
+        "Result types ignored silently"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Refactor a controller + service that uses exceptions for \"not found\" and \"invalid state\" into a Result<T> type with a single mapping to ProblemDetails."
+      },
+      "interviewQ": "Your API returns 500 for \"not found\". How should errors flow from the service to the HTTP response?",
+      "phase": 1,
+      "onTheJob": [
+        "Controllers full of try/catch translating exceptions",
+        "Choosing how services report validation failures"
+      ]
+    },
+    {
+      "id": "boss-5",
+      "week": 5,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 5: The Bounded Context Cartographer",
+      "theme": "Map-maker's quest — chart an unknown continent",
+      "objectives": [
+        "Design a new module end-to-end"
+      ],
+      "mustCover": [
+        "Week 5: architecture styles, modular monolith, DDD"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design a new \"Policy Attestations\" module for a modular monolith (staff must read and attest to company policies yearly): a glossary of terms, aggregates and invariants, the project layout, the public service interface, domain events and which other modules subscribe, and a context-map diagram. Practical /40."
+      },
+      "interviewQ": "Walk me through how you would design a new module in an existing modular monolith.",
+      "phase": 1,
+      "onTheJob": [
+        "Designing a new module inside an existing monolith",
+        "Deciding which modules react to its events"
+      ]
+    },
+    {
+      "id": "sec-oauth-oidc",
+      "week": 6,
+      "type": "lesson",
+      "track": "security",
+      "title": "OAuth 2.0 & OpenID Connect",
+      "theme": "Hotel key cards — reception checks your ID once, then hands you a card that opens specific doors",
+      "objectives": [
+        "Explain roles and flows",
+        "Pick the right flow per client",
+        "Distinguish authentication from authorisation"
+      ],
+      "mustCover": [
+        "Roles: resource owner, client, authorization server, resource server",
+        "Authorization Code + PKCE (SPAs, native, web apps); Client Credentials (M2M); why Implicit and ROPC are deprecated",
+        "OIDC adds identity: ID token, userinfo, nonce, scopes openid/profile/email",
+        "Access vs ID vs refresh tokens; audience",
+        "Refresh token rotation; state parameter for CSRF"
+      ],
+      "pitfalls": [
+        "Sending ID tokens to APIs",
+        "Storing tokens in localStorage in an XSS-prone SPA"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Draw a Mermaid sequenceDiagram of Authorization Code + PKCE for the Next.js app with Auth0, including code_verifier/challenge and where tokens end up."
+      },
+      "interviewQ": "The frontend sends the ID token to your API. Why is that wrong, and what should it send?",
+      "phase": 1,
+      "onTheJob": [
+        "Choosing the right OAuth flow for a SPA, a backend service and a CLI",
+        "Working out why an API rejects the token the frontend sends"
+      ]
+    },
+    {
+      "id": "sec-jwt",
+      "week": 6,
+      "type": "lesson",
+      "track": "security",
+      "title": "JWTs: anatomy & validation",
+      "theme": "Wax-sealed letters — anyone can read it, only the king can seal it",
+      "objectives": [
+        "Decode a JWT by hand",
+        "List every validation step",
+        "Spot JWT setups that can be forged, replayed or never revoked"
+      ],
+      "mustCover": [
+        "Header.payload.signature, base64url, signed not encrypted (JWS vs JWE)",
+        "RS256 vs HS256; JWKS and key rotation (kid)",
+        "Validate: signature, alg allow-list, iss, aud, exp/nbf with clock skew",
+        "Claims: sub, scope, permissions, custom namespaced claims (Auth0)",
+        "Revocation problem: short lifetimes, refresh tokens, deny-lists",
+        "ASP.NET Core JwtBearer configuration"
+      ],
+      "pitfalls": [
+        "alg:none / alg confusion",
+        "Not validating audience",
+        "Putting PII in tokens"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a Node script (no libraries except crypto) that verifies an RS256 JWT against a JWK and checks iss/aud/exp; test with a token you generate."
+      },
+      "interviewQ": "Your API started returning 401s right after the identity provider rotated keys. What is likely wrong?",
+      "phase": 1,
+      "onTheJob": [
+        "The API returns 401 right after a key rotation",
+        "Deciding what goes in custom claims"
+      ]
+    },
+    {
+      "id": "sec-auth0",
+      "week": 6,
+      "type": "lesson",
+      "track": "security",
+      "title": "Auth0 in practice: tenants, orgs, actions, RBAC",
+      "theme": "A city's passport office — departments, embassies (orgs), stamps (permissions)",
+      "objectives": [
+        "Map Auth0 concepts to a B2B SaaS setup",
+        "Explain Organizations for B2B multi-tenancy",
+        "Manage Auth0 config as code"
+      ],
+      "mustCover": [
+        "Tenants per environment; applications (SPA/regular web/M2M) vs APIs (audiences)",
+        "Organizations: membership, org_id claim, org-level connections, invitations",
+        "Roles & permissions → permissions claim in the access token (RBAC + 'add permissions in token')",
+        "Actions (post-login) for custom claims; Management API via M2M",
+        "Deploy CLI / config-as-code across dev/qa/prod; drift",
+        "Session vs token lifetimes; logout (local, Auth0, federated)"
+      ],
+      "pitfalls": [
+        "Trusting org_id from the client instead of the token",
+        "Changing prod in the dashboard so code and tenant drift"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Design the Auth0 setup for a B2B SaaS with many customer organisations: tenants per environment, applications and APIs, Organizations, roles/permissions, a post-login Action adding a tenant claim, and config-as-code. Then draw a Mermaid sequence diagram of an invited user logging in: Auth0 org → Action → token claims → Next.js session → BFF proxy → .NET API policy."
+      },
+      "interviewQ": "How would you set up Auth0 so each B2B customer is isolated and can use their own SSO?",
+      "phase": 1,
+      "onTheJob": [
+        "Onboarding a B2B customer who wants their own SSO",
+        "Adding a tenant claim to access tokens"
+      ]
+    },
+    {
+      "id": "sec-authz",
+      "week": 6,
+      "type": "lesson",
+      "track": "security",
+      "title": "Authorisation & tenant isolation",
+      "theme": "Apartment block — your key opens your flat, the caretaker's opens corridors, nobody's opens the neighbour's",
+      "objectives": [
+        "Compare RBAC, ABAC, ReBAC",
+        "Implement policy-based authorisation in ASP.NET Core",
+        "Design layered tenant isolation"
+      ],
+      "mustCover": [
+        "RBAC vs ABAC vs ReBAC (Zanzibar/OpenFGA)",
+        "ASP.NET Core policies, requirements, handlers, resource-based authorisation",
+        "IDOR / broken object-level authorisation — the #1 API risk",
+        "Tenant isolation layers: token claim → tenant context → EF global filters → Postgres RLS",
+        "Pool vs bridge vs silo tenancy models"
+      ],
+      "pitfalls": [
+        "Checking role but not resource ownership",
+        "Background jobs running without tenant context"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a resource-based authorisation handler: a user can edit a Risk only if same tenant AND (risk owner OR has risks:manage). Include tests for the IDOR case."
+      },
+      "interviewQ": "A pen test finds users can read other tenants' data by changing an ID. Where do you fix it, and how do you stop it happening again?",
+      "phase": 1,
+      "onTheJob": [
+        "A user can see another customer's record by changing an ID in the URL",
+        "Background jobs running without tenant context"
+      ]
+    },
+    {
+      "id": "sec-owasp",
+      "week": 6,
+      "type": "lesson",
+      "track": "security",
+      "title": "OWASP Top 10 & web security essentials",
+      "theme": "Castle siege — each attack has its own defence on the walls",
+      "objectives": [
+        "Recognise and fix the Top 10",
+        "Defend against XSS, CSRF, SSRF, injection",
+        "Configure security headers and CORS correctly"
+      ],
+      "mustCover": [
+        "Broken access control, cryptographic failures, injection, insecure design, misconfiguration, vulnerable components, auth failures, integrity failures, logging failures, SSRF",
+        "XSS types and React's escaping (dangerouslySetInnerHTML)",
+        "CSRF and SameSite cookies; when tokens in headers make CSRF moot",
+        "CORS is a browser relaxation, not a security control",
+        "CSP, HSTS; secrets management (SSM/Secrets Manager); dependency scanning"
+      ],
+      "pitfalls": [
+        "Access-Control-Allow-Origin: * with credentials",
+        "Fetching user-supplied URLs server-side (SSRF to the metadata endpoint)"
+      ],
+      "exercise": {
+        "type": "match",
+        "prompt": "Eight vulnerable snippets (C#, TS, SQL, Terraform). Identify the OWASP category and the fix for each."
+      },
+      "interviewQ": "A teammate set CORS to allow any origin to make a bug go away. What do you say?",
+      "phase": 1,
+      "onTheJob": [
+        "Reviewing a PR that builds SQL with string concatenation",
+        "Configuring CORS for a new frontend"
+      ]
+    },
+    {
+      "id": "boss-6",
+      "week": 6,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 6: The Token Heist",
+      "theme": "Heist movie — find every way a crew could steal the crown (tenant data)",
+      "objectives": [
+        "Threat-model an auth system"
+      ],
+      "mustCover": [
+        "Week 6: OAuth/OIDC, JWT, Auth0, authZ, OWASP"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "STRIDE threat-model the login → BFF proxy → API path. Produce the end-to-end sequence diagram from the real code, list 8 threats with likelihood/impact and mitigations, and find one genuine improvement in the current setup. Practical /40."
+      },
+      "interviewQ": "How would you threat-model a new feature?",
+      "phase": 1,
+      "onTheJob": [
+        "Threat-modelling a login flow",
+        "Prioritising security fixes"
+      ]
+    },
+    {
+      "id": "aws-iam",
+      "week": 7,
+      "type": "lesson",
+      "track": "aws",
+      "title": "AWS IAM",
+      "theme": "Festival wristbands — who you are, what you can enter, and temporary passes",
+      "objectives": [
+        "Read and write IAM policies",
+        "Explain policy evaluation",
+        "Use roles over users"
+      ],
+      "mustCover": [
+        "Principals, identities vs resource-based policies; Effect/Action/Resource/Condition",
+        "Evaluation: explicit deny > allow > implicit deny; SCPs and permission boundaries",
+        "Roles + STS AssumeRole; instance/task/Lambda execution roles; OIDC for GitHub Actions",
+        "Least privilege; condition keys (aws:PrincipalTag, aws:SourceArn)",
+        "Cross-account access"
+      ],
+      "pitfalls": [
+        "Resource: * on s3:*",
+        "Long-lived access keys in CI"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a least-privilege IAM policy (Terraform aws_iam_policy_document) for an ETL Lambda that reads one S3 prefix, reads one secret, writes to one RDS via IAM auth, and logs to CloudWatch."
+      },
+      "interviewQ": "A new Lambda needs to read one S3 prefix and one secret. Write and justify its policy.",
+      "phase": 1,
+      "onTheJob": [
+        "Writing the IAM policy for a new Lambda",
+        "Removing long-lived AWS keys from CI"
+      ]
+    },
+    {
+      "id": "aws-vpc",
+      "week": 7,
+      "type": "lesson",
+      "track": "aws",
+      "title": "VPC networking",
+      "theme": "A gated estate — public high street, private gardens, guarded gates",
+      "objectives": [
+        "Design subnets and routing",
+        "Explain SGs vs NACLs",
+        "Connect privately to AWS services"
+      ],
+      "mustCover": [
+        "CIDR, subnets per AZ, route tables",
+        "Public vs private subnets; IGW vs NAT gateway (and its cost)",
+        "Security groups (stateful, reference other SGs) vs NACLs (stateless)",
+        "VPC endpoints (gateway for S3/Dynamo; interface/PrivateLink)",
+        "Lambdas in VPC: ENIs, cold start history, reaching RDS; VPN/bastion/SSM for DB access",
+        "Cross-region considerations: data residency, latency, replication cost"
+      ],
+      "pitfalls": [
+        "Lambda in a private subnet with no NAT/endpoint can't reach AWS APIs",
+        "0.0.0.0/0 on port 5432"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Draw the network for a typical web app in one region: VPC, 2 AZs, public/private subnets, ALB with ECS or Lambda, RDS, NAT, VPC endpoints, and security-group references."
+      },
+      "interviewQ": "Your Lambda in a VPC times out calling AWS APIs. What is going on?",
+      "phase": 1,
+      "onTheJob": [
+        "A Lambda in a private subnet times out calling S3",
+        "Locking down who can reach the database"
+      ]
+    },
+    {
+      "id": "aws-compute",
+      "week": 7,
+      "type": "lesson",
+      "track": "aws",
+      "title": "Compute: Lambda vs ECS/Fargate vs EC2",
+      "theme": "Taxi vs leased car vs owning a car",
+      "objectives": [
+        "Choose compute per workload",
+        "Understand Lambda execution model",
+        "Choose between Lambda, ECS tasks and services for a workload"
+      ],
+      "mustCover": [
+        "Lambda: execution environment reuse, cold starts, init phase, concurrency (reserved/provisioned), 15-min limit, payload limits",
+        ".NET on Lambda: self-contained/Native AOT, SnapStart",
+        "ECS on Fargate: tasks, services, task definitions, ALB target groups, autoscaling",
+        "EC2 when you need control",
+        "Cost shapes: per-invocation vs always-on"
+      ],
+      "pitfalls": [
+        "Static state in a Lambda that leaks between invocations (or tenants)",
+        "Lambda calling Lambda synchronously in chains"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "For 5 workloads (web API, PDF generation, nightly tenant migration, websocket push, AI agent runs) choose compute and justify on latency, duration, cost and ops."
+      },
+      "interviewQ": "When would you choose ECS Fargate over Lambda for a new workload?",
+      "phase": 1,
+      "onTheJob": [
+        "Choosing where a 20-minute PDF job should run",
+        "Cold starts hurting API latency"
+      ]
+    },
+    {
+      "id": "aws-s3-cdn",
+      "week": 7,
+      "type": "lesson",
+      "track": "aws",
+      "title": "S3, CloudFront & static hosting",
+      "theme": "Warehouse and a network of corner shops",
+      "objectives": [
+        "Secure S3 properly",
+        "Serve static apps via CloudFront",
+        "Use presigned URLs"
+      ],
+      "mustCover": [
+        "Buckets, keys/prefixes, storage classes, lifecycle rules, versioning",
+        "Block Public Access, bucket policies; OAC for CloudFront",
+        "Presigned URLs for uploads/downloads",
+        "CloudFront caching: cache policies, TTLs, invalidations, SPA routing fallback",
+        "Event notifications → Lambda/SQS/EventBridge",
+        "Encryption: SSE-S3 vs SSE-KMS"
+      ],
+      "pitfalls": [
+        "Public buckets",
+        "Cache key missing a header so users see each other's content"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design document upload for evidence files: presigned PUT, virus scan, tenant-prefixed keys, KMS, download via presigned GET; draw the flow and list IAM permissions needed."
+      },
+      "interviewQ": "How would you let users upload 500MB files securely without them touching your API servers?",
+      "phase": 1,
+      "onTheJob": [
+        "Letting users upload large files without going through your API",
+        "Users seeing an old frontend after a deploy"
+      ]
+    },
+    {
+      "id": "aws-rds",
+      "week": 7,
+      "type": "lesson",
+      "track": "aws",
+      "title": "RDS/Aurora Postgres in production",
+      "theme": "Running a library: backups, a reading room copy, and a fire drill",
+      "objectives": [
+        "Plan HA and backups",
+        "Use read replicas safely",
+        "Manage connections"
+      ],
+      "mustCover": [
+        "RDS vs Aurora; Multi-AZ (HA) vs read replicas (scale)",
+        "Backups, PITR, snapshots, restore drills; RPO vs RTO",
+        "Connection limits; pooling (RDS Proxy, Npgsql pooling); Lambda connection storms",
+        "Replica lag and read-your-writes",
+        "Parameter groups, VACUUM/autovacuum, bloat; Performance Insights",
+        "Major version upgrades; blue/green deployments"
+      ],
+      "pitfalls": [
+        "Reading from a replica right after a write",
+        "Every Lambda opening its own connections"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Write the runbook outline for restoring one tenant's data to yesterday 14:00 without affecting other tenants, given a shared multi-tenant RDS."
+      },
+      "interviewQ": "Lambdas are exhausting your database connections. What are your options?",
+      "phase": 1,
+      "onTheJob": [
+        "Restoring one customer's data after a bad migration",
+        "Lambdas exhausting database connections"
+      ]
+    },
+    {
+      "id": "boss-7",
+      "week": 7,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 7: The Cloud Blueprint",
+      "theme": "City planner — lay out a whole city before the citizens arrive",
+      "objectives": [
+        "Draw and defend a production AWS architecture"
+      ],
+      "mustCover": [
+        "Week 7: IAM, VPC, compute, S3/CloudFront, RDS"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Design and draw (Mermaid) the AWS architecture for a multi-tenant B2B SaaS: Next.js frontend, .NET API, Postgres, file storage, async jobs, a public static site. Then answer: what is the blast radius if one AZ dies, if RDS fails over, if an IAM key leaks? Practical /40."
+      },
+      "interviewQ": "Draw your system's architecture and tell me its weakest point.",
+      "phase": 1,
+      "onTheJob": [
+        "Drawing your production architecture from memory",
+        "Explaining blast radius to leadership"
+      ]
+    },
+    {
+      "id": "aws-messaging",
+      "week": 8,
+      "type": "lesson",
+      "track": "aws",
+      "title": "SQS, SNS & EventBridge",
+      "theme": "Post office — queues at the counter, newsletters, and a smart sorting room",
+      "objectives": [
+        "Choose between queue, topic and bus",
+        "Handle retries and DLQs",
+        "Understand delivery semantics"
+      ],
+      "mustCover": [
+        "SQS standard (at-least-once, best-effort order) vs FIFO (message groups, dedup)",
+        "Visibility timeout, DLQ, redrive, long polling, batch + partial batch failure with Lambda",
+        "SNS fan-out; SNS→SQS pattern",
+        "EventBridge: rules, patterns, schema registry, archive/replay, scheduler",
+        "Kafka/Kinesis when you need replayable ordered streams",
+        "Azure Service Bus equivalents (queues, topics, sessions)"
+      ],
+      "pitfalls": [
+        "Visibility timeout shorter than processing time → duplicates",
+        "Assuming exactly-once"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design async processing for 'integration sync finished → re-evaluate checks → notify owners' using SQS/SNS/EventBridge; specify ordering, DLQ, idempotency and retry policy."
+      },
+      "interviewQ": "Customers receive the same email twice and your queue is SQS. What is happening, and how do you fix it?",
+      "phase": 1,
+      "onTheJob": [
+        "Doing work asynchronously after an API call",
+        "Duplicate messages causing duplicate emails"
+      ]
+    },
+    {
+      "id": "aws-step-functions",
+      "week": 8,
+      "type": "lesson",
+      "track": "aws",
+      "title": "Step Functions & sagas",
+      "theme": "Wedding planner — orchestrating caterers, venue and band, with cancellation plans",
+      "objectives": [
+        "Model workflows in ASL",
+        "Implement compensation (saga)",
+        "Choose orchestration vs choreography"
+      ],
+      "mustCover": [
+        "States: Task, Choice, Parallel, Map (distributed map), Wait, Pass, Succeed/Fail",
+        "Retry/Catch with backoff; idempotent tasks",
+        "Standard vs Express workflows",
+        "Saga: sequence of local transactions with compensating actions",
+        "Orchestration (central brain) vs choreography (events)",
+        "Passing data: InputPath/ResultPath/OutputPath or JSONata"
+      ],
+      "pitfalls": [
+        "Payload size limits (256KB) — pass S3 pointers",
+        "Compensations that aren't idempotent"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Draw (stateDiagram) a Step Functions workflow that migrates one customer's data between regions in stages (users → records → files → verify → cut over), then add saga compensation paths for a failure halfway through."
+      },
+      "interviewQ": "A five-step process sometimes fails at step 4, leaving data half-changed. How do you design it?",
+      "phase": 1,
+      "onTheJob": [
+        "A multi-step data migration that needs rollback",
+        "A long-running workflow that must survive failures"
+      ]
+    },
+    {
+      "id": "dist-outbox-idempotency",
+      "week": 8,
+      "type": "lesson",
+      "track": "dist",
+      "title": "Outbox pattern & idempotency",
+      "theme": "Recorded delivery — the letter and the receipt are written in the same ink at the same time",
+      "objectives": [
+        "Explain the dual-write problem",
+        "Implement a transactional outbox",
+        "Make consumers idempotent"
+      ],
+      "mustCover": [
+        "Dual write: DB commit + message publish can't be atomic",
+        "Transactional outbox table + relay (polling or CDC/Debezium)",
+        "Inbox / processed-messages table for consumer dedup",
+        "Idempotency keys for APIs (Stripe-style) and natural idempotency",
+        "At-least-once + idempotent = effectively once"
+      ],
+      "pitfalls": [
+        "Publishing inside the transaction before commit",
+        "Using timestamps as dedup keys"
+      ],
+      "exercise": {
+        "type": "sql",
+        "prompt": "In the sandbox, create an outbox table and write the SQL for: insert business row + outbox row atomically, claim a batch with ordering, mark sent. Explain how Postgres FOR UPDATE SKIP LOCKED would make multiple relays safe."
+      },
+      "interviewQ": "You save to the database and then publish an event, and occasionally the event never arrives. Why, and how do you fix it?",
+      "phase": 1,
+      "onTheJob": [
+        "An event sometimes isn't published after the database commit",
+        "A retry creates a duplicate payment"
+      ]
+    },
+    {
+      "id": "dist-resilience",
+      "week": 8,
+      "type": "lesson",
+      "track": "dist",
+      "title": "Retries, backoff, timeouts & circuit breakers",
+      "theme": "Calling a busy restaurant — when to redial, wait, or give up and cook at home",
+      "objectives": [
+        "Design retry policies",
+        "Apply circuit breakers and bulkheads",
+        "Set timeouts deliberately"
+      ],
+      "mustCover": [
+        "Transient vs permanent faults; only retry idempotent operations",
+        "Exponential backoff with jitter (thundering herd)",
+        "Timeouts at every hop; deadline propagation; CancellationToken",
+        "Circuit breaker states (closed/open/half-open); bulkhead isolation; fallbacks and why silent fallbacks can hide real failures",
+        "Polly v8 / Microsoft.Extensions.Http.Resilience",
+        "Retry amplification across layers"
+      ],
+      "pitfalls": [
+        "Retrying at every layer → 3×3×3 = 27 calls",
+        "Retrying 4xx errors"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a resilience pipeline (Polly v8 or hand-rolled TS) for a flaky third-party API: timeout, retry with jittered backoff on 5xx/429 honouring Retry-After, circuit breaker. Simulate failures and log the behaviour."
+      },
+      "interviewQ": "A downstream API is slow and your service falls over with it. How do you protect yourself?",
+      "phase": 1,
+      "onTheJob": [
+        "A flaky third-party API causing cascading timeouts",
+        "Retries hammering a service that is already struggling"
+      ]
+    },
+    {
+      "id": "aws-well-architected",
+      "week": 8,
+      "type": "lesson",
+      "track": "aws",
+      "title": "Well-Architected Framework & cost",
+      "theme": "Home surveyor's report — six areas to inspect before you buy",
+      "objectives": [
+        "Review a real architecture against the six pillars and fix the weakest",
+        "Spot cost traps",
+        "Run a lightweight review"
+      ],
+      "mustCover": [
+        "Operational excellence, security, reliability, performance efficiency, cost optimisation, sustainability",
+        "Common cost traps: NAT gateway data, idle RDS, CloudWatch logs retention, cross-AZ traffic, over-provisioned Lambdas",
+        "Savings Plans/RIs, rightsizing, tagging for cost allocation",
+        "DR strategies: backup/restore, pilot light, warm standby, multi-site (RPO/RTO)"
+      ],
+      "pitfalls": [
+        "Logs retained forever by default",
+        "Multi-AZ everything in dev"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Claude gives you a short description of a SaaS deployment on AWS. Run a mini Well-Architected review: one finding per pillar with a concrete fix and rough GBP impact where relevant."
+      },
+      "interviewQ": "The AWS bill jumped 40%. Where do you look first?",
+      "phase": 1,
+      "onTheJob": [
+        "The AWS bill jumped 40% this month",
+        "Preparing for a security review"
+      ]
+    },
+    {
+      "id": "boss-8",
+      "week": 8,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 8: The Migration Hydra",
+      "theme": "Moving a whole city across a river overnight without dropping anyone",
+      "objectives": [
+        "Design a resilient multi-step data migration"
+      ],
+      "mustCover": [
+        "Week 8: messaging, Step Functions, outbox, resilience, Well-Architected"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design a zero-data-loss migration of every customer of a multi-tenant SaaS from one AWS region to another: orchestration, idempotent ETL steps, retries, compensations, verification, observability, cutover and rollback. Practical /40."
+      },
+      "interviewQ": "How would you migrate customer data between regions with zero data loss?",
+      "phase": 1,
+      "onTheJob": [
+        "Moving every customer between regions",
+        "Planning cutover and rollback"
+      ]
+    },
+    {
+      "id": "dist-cap",
+      "week": 9,
+      "type": "lesson",
+      "track": "dist",
+      "title": "CAP, PACELC & consistency models",
+      "theme": "Two shops sharing one stock book over a bad phone line",
+      "objectives": [
+        "State CAP correctly",
+        "Use PACELC",
+        "Name consistency models"
+      ],
+      "mustCover": [
+        "CAP: during a partition choose consistency or availability",
+        "PACELC: else, latency vs consistency",
+        "Strong/linearizable, sequential, causal, read-your-writes, eventual",
+        "Quorums (R + W > N)",
+        "Where a typical web app sits: a single Postgres primary is CP-ish; caches and read replicas add eventual consistency"
+      ],
+      "pitfalls": [
+        "'CA systems' — partitions aren't optional",
+        "Calling everything 'eventually consistent' without bounds"
+      ],
+      "exercise": {
+        "type": "match",
+        "prompt": "Classify 8 scenarios/systems (Postgres primary, DynamoDB eventually consistent read, CloudFront cache, S3 since 2020, read replica, Redis cache-aside...) by consistency guarantee."
+      },
+      "interviewQ": "A user saves a change and the next page still shows the old value. What could cause it?",
+      "phase": 1,
+      "onTheJob": [
+        "A user saves and the next page still shows old data",
+        "Choosing the consistency level for a new read model"
+      ]
+    },
+    {
+      "id": "dist-caching",
+      "week": 9,
+      "type": "lesson",
+      "track": "dist",
+      "title": "Caching strategies",
+      "theme": "Kitchen mise en place — keep the common stuff within arm's reach, bin it when it goes off",
+      "objectives": [
+        "Choose a caching strategy",
+        "Handle invalidation",
+        "Prevent stampedes"
+      ],
+      "mustCover": [
+        "Cache-aside, read-through, write-through, write-behind",
+        "TTL vs explicit invalidation vs versioned keys",
+        "Stampede protection: locking, request coalescing, stale-while-revalidate",
+        "Layers: browser/HTTP (Cache-Control, ETag), CDN, app (IMemoryCache/HybridCache), Redis, DB",
+        "Tenant-aware keys; caching authorisation-sensitive data",
+        "TanStack Query as a client cache"
+      ],
+      "pitfalls": [
+        "Caching per-user responses at the CDN",
+        "Unbounded in-memory caches"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Implement cache-aside with stampede protection (single-flight) in TS or C#, tenant-scoped keys and invalidation on update; show a test where 100 concurrent misses cause one load."
+      },
+      "interviewQ": "You add a cache and users start seeing each other's data. What went wrong?",
+      "phase": 1,
+      "onTheJob": [
+        "A hot endpoint hammering the database",
+        "Stale permissions after a role change"
+      ]
+    },
+    {
+      "id": "dist-scaling",
+      "week": 9,
+      "type": "lesson",
+      "track": "dist",
+      "title": "Scaling data: replicas, partitioning, sharding",
+      "theme": "Library branches — copies of popular books everywhere, rare books split by subject",
+      "objectives": [
+        "Scale reads and writes",
+        "Choose partition keys",
+        "Use consistent hashing to add nodes without reshuffling everything"
+      ],
+      "mustCover": [
+        "Vertical vs horizontal scaling; stateless services",
+        "Read replicas; CQRS read stores",
+        "Postgres table partitioning (range/list/hash) vs sharding across DBs",
+        "Partition/shard key choice; hot partitions; tenant-based sharding",
+        "Consistent hashing",
+        "Connection pooling & load balancing algorithms"
+      ],
+      "pitfalls": [
+        "Cross-shard queries and transactions",
+        "Monotonic keys creating hot spots"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "audit_log grows 50M rows/month. Propose a partitioning scheme in Postgres (DDL sketch), retention via dropping partitions, and indexes; explain query impact."
+      },
+      "interviewQ": "Your audit table will hit a billion rows next year. What do you do now?",
+      "phase": 1,
+      "onTheJob": [
+        "A table growing by tens of millions of rows a month",
+        "Read load outgrowing the primary database"
+      ]
+    },
+    {
+      "id": "arch-cqrs-es",
+      "week": 9,
+      "type": "lesson",
+      "track": "arch",
+      "title": "CQRS & Event Sourcing",
+      "theme": "Bank statement vs bank balance",
+      "objectives": [
+        "Explain full CQRS",
+        "Explain event sourcing and projections",
+        "Judge when it's worth it"
+      ],
+      "mustCover": [
+        "Separate write model and read models; eventual consistency between them",
+        "Event sourcing: state = fold over events; snapshots; projections; replay",
+        "Event versioning/upcasting",
+        "Audit logs vs event sourcing",
+        "Costs: complexity, GDPR erasure, querying"
+      ],
+      "pitfalls": [
+        "Event sourcing a CRUD domain",
+        "Events that are just 'RowUpdated'"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Event-source a small Control aggregate in TS or C#: events, apply/fold, a command handler with invariant checks, and a projection building a 'controls by status' read model."
+      },
+      "interviewQ": "A product owner wants the full history of every change. Do you reach for event sourcing?",
+      "phase": 1,
+      "onTheJob": [
+        "Complex list pages slowing down the write model",
+        "A compliance requirement for the full history of every change"
+      ]
+    },
+    {
+      "id": "dist-rate-limit",
+      "week": 9,
+      "type": "lesson",
+      "track": "dist",
+      "title": "Rate limiting, throttling & backpressure",
+      "theme": "Nightclub bouncer with a clicker",
+      "objectives": [
+        "Implement common algorithms",
+        "Rate limit in distributed setups",
+        "Apply backpressure"
+      ],
+      "mustCover": [
+        "Fixed window, sliding log, sliding window counter, token bucket, leaky bucket",
+        "Per-user/tenant/IP keys; 429 + Retry-After; headers",
+        "Distributed limiting with Redis (atomic Lua/INCR+EXPIRE)",
+        "ASP.NET Core RateLimiter middleware; API Gateway/WAF throttling",
+        "Backpressure: bounded queues, load shedding",
+        "Respecting third-party limits (Slack, Jira)"
+      ],
+      "pitfalls": [
+        "Fixed-window bursts at boundaries",
+        "In-memory limiter behind a load balancer"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Implement a token bucket in TS or C# with per-tenant buckets and tests for burst and refill; then explain how you'd make it work across 4 instances."
+      },
+      "interviewQ": "One tenant's integration sends 500 requests a second and slows everyone down. What do you build?",
+      "phase": 1,
+      "onTheJob": [
+        "One customer's integration floods your API",
+        "Staying within a third party's rate limits"
+      ]
+    },
+    {
+      "id": "boss-9",
+      "week": 9,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 9: System Design — Notification Platform",
+      "theme": "Mission control broadcasting to a thousand ships",
+      "objectives": [
+        "Full system design interview"
+      ],
+      "mustCover": [
+        "Week 9 + messaging + resilience"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design a multi-tenant notification platform: email/Slack/Teams/in-app, user preferences, digesting, rate limits per channel, retries, dedup, 1M notifications/day, audit. Requirements → API → data model → architecture diagram → scaling and failure modes. Practical /40."
+      },
+      "interviewQ": "Design a notification system.",
+      "phase": 1,
+      "onTheJob": [
+        "Designing a notification platform",
+        "Handling 1M notifications a day"
+      ]
+    },
+    {
+      "id": "delivery-terraform",
+      "week": 10,
+      "type": "lesson",
+      "track": "delivery",
+      "title": "Terraform properly",
+      "theme": "Architect's drawings vs the building — and the surveyor checking they match",
+      "objectives": [
+        "Explain state and plan/apply",
+        "Structure modules and environments",
+        "Handle drift and refactors"
+      ],
+      "mustCover": [
+        "Declarative desired state; providers, resources, data sources",
+        "State: remote backend (S3 + lock), sensitivity, never edit by hand; state locking",
+        "plan/apply, -target dangers, drift detection",
+        "Modules, inputs/outputs, versioning; environments via directories vs workspaces",
+        "moved/import/removed blocks for refactors; lifecycle (prevent_destroy, create_before_destroy)",
+        "for_each vs count (address stability)"
+      ],
+      "pitfalls": [
+        "count over a list → destroy/recreate on reorder",
+        "Secrets in state",
+        "Applying from laptops"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a small reusable Terraform module (e.g. an SQS queue + DLQ + alarm) with variables, outputs and validation; run terraform validate and fmt locally (no apply)."
+      },
+      "interviewQ": "terraform plan says it will destroy and recreate your database after a refactor. What do you do?",
+      "phase": 1,
+      "onTheJob": [
+        "Terraform wants to destroy prod after a rename",
+        "Someone changed infrastructure in the console"
+      ]
+    },
+    {
+      "id": "delivery-docker",
+      "week": 10,
+      "type": "lesson",
+      "track": "delivery",
+      "title": "Containers & Docker",
+      "theme": "Shipping containers — the same box on ship, train and lorry",
+      "objectives": [
+        "Write efficient Dockerfiles",
+        "Understand images and layers",
+        "Run local dependencies with Compose"
+      ],
+      "mustCover": [
+        "Images, layers, caching; multi-stage builds for .NET and Node",
+        "Small, non-root runtime images; chiselled/distroless",
+        ".dockerignore; build args vs env; secrets at build",
+        "Compose for local Postgres/LocalStack; healthchecks; networks",
+        "Containers vs VMs (namespaces, cgroups)"
+      ],
+      "pitfalls": [
+        "COPY . . before restoring packages kills the cache",
+        "Running as root"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Claude gives you a naive multi-project .NET API Dockerfile. List 3 improvements (layering, size, security) and write the improved multi-stage version."
+      },
+      "interviewQ": "Your Docker build reinstalls every package on each code change. Why, and how do you fix it?",
+      "phase": 1,
+      "onTheJob": [
+        "Docker builds take 10 minutes in CI",
+        "Security flags your images for running as root"
+      ]
+    },
+    {
+      "id": "delivery-cicd",
+      "week": 10,
+      "type": "lesson",
+      "track": "delivery",
+      "title": "CI/CD, deployment strategies & feature flags",
+      "theme": "Theatre previews — soft-open to a few seats before opening night",
+      "objectives": [
+        "Design a pipeline",
+        "Choose deployment strategies",
+        "Use feature flags safely"
+      ],
+      "mustCover": [
+        "CI stages: build, lint, test, security scan, artefact; trunk-based development",
+        "Blue/green, canary, rolling; rollback vs roll-forward",
+        "Feature flags: release vs ops vs experiment flags; flag debt",
+        "Database changes and deploy order",
+        "GitHub Actions: jobs, matrices, caching, OIDC to AWS, environments + approvals",
+        "DORA metrics"
+      ],
+      "pitfalls": [
+        "Long-lived feature branches",
+        "Flags never removed"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Design a GitHub Actions pipeline for a monorepo with a .NET API, a Next.js app and Terraform: draw it as a flowchart (PR checks, build, test, scan, deploy dev → qa → prod with approvals) and explain where you'd add a canary or feature flag."
+      },
+      "interviewQ": "How would you release a risky change to 5% of customers first?",
+      "phase": 1,
+      "onTheJob": [
+        "Shipping a risky change safely",
+        "Long-lived branches causing merge pain"
+      ]
+    },
+    {
+      "id": "delivery-testing",
+      "week": 10,
+      "type": "lesson",
+      "track": "delivery",
+      "title": "Testing strategy: pyramid, integration & contracts",
+      "theme": "Car safety testing — component rigs, crash tests, and a test drive",
+      "objectives": [
+        "Design a balanced test portfolio",
+        "Write good integration tests",
+        "Pick the right test double (stub, fake, mock) for each dependency"
+      ],
+      "mustCover": [
+        "Pyramid vs trophy; unit/integration/e2e trade-offs",
+        "Test doubles: dummy, stub, fake, spy, mock",
+        "Testcontainers vs in-memory providers (why EF InMemory lies)",
+        "Architecture tests; contract tests (Pact) for API ↔ frontend; snapshot tests",
+        "Flaky tests: causes and cures; deterministic time/IDs",
+        "Arrange-Act-Assert; testing behaviour not implementation"
+      ],
+      "pitfalls": [
+        "Mocking what you don't own",
+        "Asserting on log strings"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write an integration test using Testcontainers (Postgres) and WebApplicationFactory for a tenant isolation rule: tenant A cannot read tenant B's record via the API."
+      },
+      "interviewQ": "Your tests use an in-memory database and prod keeps breaking. What would you change?",
+      "phase": 1,
+      "onTheJob": [
+        "Tests pass but prod breaks on a real database",
+        "A slow, flaky test suite"
+      ]
+    },
+    {
+      "id": "sql-migrations",
+      "week": 10,
+      "type": "lesson",
+      "track": "sql",
+      "title": "Zero-downtime schema migrations",
+      "theme": "Changing a train's wheels while it's moving",
+      "objectives": [
+        "Use expand/contract",
+        "Decide which DDL locks",
+        "Backfill safely"
+      ],
+      "mustCover": [
+        "Expand → migrate/backfill → contract, across multiple deploys",
+        "Renaming a column safely; adding NOT NULL with default (Postgres 11+ fast)",
+        "Locks: ALTER TABLE ACCESS EXCLUSIVE; CREATE INDEX CONCURRENTLY; lock_timeout",
+        "Batched backfills",
+        "EF Core migrations in CI/CD: idempotent scripts, migration bundles; never auto-migrate on startup in multi-instance"
+      ],
+      "pitfalls": [
+        "Dropping a column the old code still reads",
+        "Index creation locking writes"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Plan renaming controls.owner_id to controls.accountable_person_id with zero downtime: list each deploy, the SQL, the code change, and the rollback at each step."
+      },
+      "interviewQ": "You need to rename a column on a busy table with no downtime. Walk me through the deploys.",
+      "phase": 1,
+      "onTheJob": [
+        "Renaming a column on a busy table",
+        "A migration locked a table during business hours"
+      ]
+    },
+    {
+      "id": "boss-10",
+      "week": 10,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 10: The Release Train",
+      "theme": "Railway signaller — four trains, one track, nobody crashes",
+      "objectives": [
+        "Ship a risky change safely"
+      ],
+      "mustCover": [
+        "Week 10: Terraform, Docker, CI/CD, testing, migrations"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Ship 'split Risks into Risks + RiskTreatments tables' to production: migration plan, feature flag strategy, tests at each layer, pipeline changes, Terraform changes, rollout and rollback. Practical /40."
+      },
+      "interviewQ": "Tell me about a risky release and how you de-risked it.",
+      "phase": 1,
+      "onTheJob": [
+        "Shipping a schema split to production",
+        "Planning rollout and rollback"
+      ]
+    },
+    {
+      "id": "dotnet-async",
+      "week": 11,
+      "type": "lesson",
+      "track": "dotnet",
+      "title": "async/await, the thread pool & cancellation",
+      "theme": "A restaurant waiter who takes other orders while the kitchen cooks",
+      "objectives": [
+        "Explain what await actually does",
+        "Avoid deadlocks and thread-pool starvation",
+        "Propagate cancellation"
+      ],
+      "mustCover": [
+        "State machine, continuations, SynchronizationContext (none in ASP.NET Core)",
+        "I/O-bound vs CPU-bound; Task.Run misuse in ASP.NET",
+        "Sync-over-async (.Result/.Wait) and thread-pool starvation",
+        "ValueTask, ConfigureAwait(false) in libraries",
+        "CancellationToken propagation; HttpContext.RequestAborted",
+        "Task.WhenAll vs sequential; with DbContext (not thread-safe)",
+        "async void, fire-and-forget hazards; Channels for producer/consumer"
+      ],
+      "pitfalls": [
+        "async void event handlers swallowing exceptions",
+        "Task.WhenAll on one DbContext"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a single-file C# program demonstrating thread-pool starvation with sync-over-async under load, then fix it; measure throughput before/after."
+      },
+      "interviewQ": "Under load your API's throughput collapses but CPU is low. What do you suspect?",
+      "phase": 1,
+      "onTheJob": [
+        "API throughput collapses under load while CPU stays low",
+        "Cancelling work when a user navigates away"
+      ]
+    },
+    {
+      "id": "dotnet-aspnet",
+      "week": 11,
+      "type": "lesson",
+      "track": "dotnet",
+      "title": "ASP.NET Core request pipeline & API design in .NET",
+      "theme": "A parcel's journey through a sorting depot",
+      "objectives": [
+        "Trace a request through ASP.NET Core",
+        "Choose controllers vs minimal APIs",
+        "Use filters, model binding and validation"
+      ],
+      "mustCover": [
+        "Kestrel → middleware → routing → endpoint → filters → action → result",
+        "Controllers vs minimal APIs; endpoint filters",
+        "Model binding, validation (DataAnnotations/FluentValidation), ProblemDetails",
+        "Authentication handlers & authorisation policies in the pipeline",
+        "Hosted services/BackgroundService; health checks; OpenAPI generation",
+        "Configuration providers and environments"
+      ],
+      "pitfalls": [
+        "Business logic in filters",
+        "Reading the request body twice"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Draw a sequenceDiagram of a request through an ASP.NET Core API from Kestrel to the database and back, naming each middleware, filter, auth step and service it passes through, and where an exception would be turned into ProblemDetails."
+      },
+      "interviewQ": "Where would you put tenant resolution: middleware, filter or service? Why?",
+      "phase": 1,
+      "onTheJob": [
+        "Adding cross-cutting behaviour to every endpoint",
+        "Working out why an authorisation policy isn't applied"
+      ]
+    },
+    {
+      "id": "frontend-react",
+      "week": 11,
+      "type": "lesson",
+      "track": "frontend",
+      "title": "React rendering, hooks & performance",
+      "theme": "Theatre stage crew — only re-set the props that changed between scenes",
+      "objectives": [
+        "Explain renders and reconciliation",
+        "Use hooks correctly",
+        "Optimise only where it matters"
+      ],
+      "mustCover": [
+        "Render vs commit; what triggers a re-render (state, parent, context)",
+        "Reconciliation and keys",
+        "useEffect is for synchronising with external systems — not derived state",
+        "useMemo/useCallback/memo and the React 19 compiler",
+        "State colocation, lifting state, context pitfalls",
+        "Suspense, transitions (useTransition), useOptimistic"
+      ],
+      "pitfalls": [
+        "Index as key in reorderable lists",
+        "Effects that set state from props (double render, bugs)"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Given a sluggish React component tree (provided), find three unnecessary re-render causes and fix them; justify each with the React DevTools mental model."
+      },
+      "interviewQ": "A page re-renders constantly and feels laggy. How do you find and fix the cause?",
+      "phase": 1,
+      "onTheJob": [
+        "A form re-renders the whole page on every keystroke",
+        "useEffect chains causing flicker"
+      ]
+    },
+    {
+      "id": "frontend-server-state",
+      "week": 11,
+      "type": "lesson",
+      "track": "frontend",
+      "title": "Server state, TanStack Query & the BFF",
+      "theme": "A newsroom — the wire service is truth, the newspaper is a cache with a print date",
+      "objectives": [
+        "Separate server state from client state",
+        "Use query keys, staleness and invalidation",
+        "Explain the BFF pattern"
+      ],
+      "mustCover": [
+        "Server state is a cache of remote data: staleTime vs gcTime, refetch triggers",
+        "queryOptions factories, query key design, select for mapping to feature types",
+        "Mutations: invalidate vs setQueryData vs optimistic updates with rollback",
+        "Push-based invalidation (realtime notifier) instead of polling",
+        "BFF: why the browser never calls .NET directly — tokens stay server-side, one origin"
+      ],
+      "pitfalls": [
+        "Copying query data into useState",
+        "Query keys missing a parameter → wrong cached data"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write queryOptions + a mutation with optimistic update and rollback for toggling a todo item's status, mapping the API DTO to a feature type via select."
+      },
+      "interviewQ": "After a user saves, the list still shows old data. How should you handle it with TanStack Query?",
+      "phase": 1,
+      "onTheJob": [
+        "The UI shows stale data after saving",
+        "API data copied into useState drifting out of sync"
+      ]
+    },
+    {
+      "id": "frontend-next-ts",
+      "week": 11,
+      "type": "lesson",
+      "track": "frontend",
+      "title": "Next.js rendering modes & advanced TypeScript",
+      "theme": "Bakery — baked overnight (SSG), baked to order (SSR), baked in front of you (CSR)",
+      "objectives": [
+        "Choose CSR/SSR/SSG/ISR",
+        "Use advanced TS types",
+        "Model domain types safely"
+      ],
+      "mustCover": [
+        "Pages Router: getServerSideProps / getStaticProps / ISR / API routes; App Router & RSC differences",
+        "Hydration and mismatches",
+        "TS: generics with constraints, conditional & mapped types, infer, template literal types",
+        "Discriminated unions + exhaustive switch (never)",
+        "Branded types for IDs; satisfies; unknown vs any",
+        "Zod at boundaries"
+      ],
+      "pitfalls": [
+        "Date/locale hydration mismatches",
+        "as casts hiding bugs"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write TS types: a branded TenantId/ControlId, a discriminated union for ControlStatus events with an exhaustive reducer, and a mapped type that makes a DTO's dates strings → Date."
+      },
+      "interviewQ": "How would you make sure an OrderId can never be passed where a CustomerId is expected in TypeScript?",
+      "phase": 1,
+      "onTheJob": [
+        "Choosing server or client rendering for a new page",
+        "Typing API responses safely"
+      ]
+    },
+    {
+      "id": "boss-11",
+      "week": 11,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 11: Full-Stack Feature Duel",
+      "theme": "Iron Chef — one secret ingredient, cook it front to back",
+      "objectives": [
+        "Implement a vertical slice"
+      ],
+      "mustCover": [
+        "Week 11: async, ASP.NET, React, server state, TS"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "code",
+        "prompt": "In exercises/, build a mini vertical slice without AI help: a minimal ASP.NET Core endpoint (with a Result type + ProblemDetails + cancellation) and a React component using TanStack Query with optimistic update. Then answer 3 performance/concurrency follow-ups. Practical /40."
+      },
+      "interviewQ": "Walk me through a feature you built end to end.",
+      "phase": 1,
+      "onTheJob": [
+        "Building a feature end to end without AI help",
+        "Handling concurrency and cancellation"
+      ]
+    },
+    {
+      "id": "api-design",
+      "week": 12,
+      "type": "lesson",
+      "track": "arch",
+      "title": "API design: REST, versioning, pagination, idempotency",
+      "theme": "A restaurant menu — clear, stable, and you can't change a dish under a diner",
+      "objectives": [
+        "Design resource-oriented APIs",
+        "Version and evolve without breaking clients",
+        "Paginate and handle idempotency"
+      ],
+      "mustCover": [
+        "Resources, methods & semantics (safe/idempotent), status codes (201/202/204/400/401/403/404/409/412/422/429)",
+        "Versioning strategies; additive change; deprecation",
+        "Offset vs cursor/keyset pagination",
+        "Idempotency-Key header; ETags & If-Match for optimistic concurrency",
+        "OpenAPI-first and generated clients; REST vs GraphQL vs gRPC"
+      ],
+      "pitfalls": [
+        "200 with an error body",
+        "Offset pagination on large, changing tables"
+      ],
+      "exercise": {
+        "type": "sql",
+        "prompt": "Sandbox: implement keyset pagination over audit_log for one tenant ordered by (at, id); show page 1 and page 2 queries, and the index that makes them fast."
+      },
+      "interviewQ": "You need to change an API response that external clients use. How do you do it safely?",
+      "phase": 1,
+      "onTheJob": [
+        "An API change breaks a client you don't control",
+        "Paginating a large list that changes constantly"
+      ]
+    },
+    {
+      "id": "ops-observability",
+      "week": 12,
+      "type": "lesson",
+      "track": "ops",
+      "title": "Observability: logs, metrics, traces",
+      "theme": "A detective's toolkit — diary, vital signs, and CCTV footage",
+      "objectives": [
+        "Instrument the three pillars",
+        "Correlate across services",
+        "Avoid observability anti-patterns"
+      ],
+      "mustCover": [
+        "Structured logging (Serilog/ILogger message templates), levels, correlation IDs",
+        "Metrics: counters, gauges, histograms; RED and USE methods; cardinality",
+        "Distributed tracing: spans, context propagation (W3C traceparent); OpenTelemetry",
+        "CloudWatch logs/metrics/alarms, X-Ray",
+        "Don't log secrets/PII; tenant ID as a dimension carefully"
+      ],
+      "pitfalls": [
+        "High-cardinality metric labels (user ID)",
+        "Log-and-rethrow at every layer"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design the observability for an async document-processing pipeline (upload → queue → worker → AI extraction → notify): which logs, which metrics (with names/labels), which spans, which alarms and dashboards."
+      },
+      "interviewQ": "A customer says \"it's slow sometimes\". How do you find out where?",
+      "phase": 1,
+      "onTheJob": [
+        "A request is slow and you don't know which service is to blame",
+        "Logs too noisy to find anything"
+      ]
+    },
+    {
+      "id": "ops-slo-incidents",
+      "week": 12,
+      "type": "lesson",
+      "track": "ops",
+      "title": "SLIs, SLOs, error budgets & incident response",
+      "theme": "Airline punctuality targets and the crash investigation board",
+      "objectives": [
+        "Define SLIs/SLOs",
+        "Use error budgets",
+        "Run blameless incidents"
+      ],
+      "mustCover": [
+        "SLI (measurement) / SLO (target) / SLA (contract)",
+        "Error budgets and burn-rate alerting",
+        "Alert on symptoms not causes; actionable alerts",
+        "Incident roles (commander, comms), severity levels, runbooks",
+        "Blameless post-mortems; 5 whys and its limits",
+        "Availability maths (nines, serial dependencies)"
+      ],
+      "pitfalls": [
+        "100% SLO",
+        "Alerting on CPU instead of user pain"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Define 3 SLIs/SLOs for a SaaS product (one API, one async job, one frontend), the burn-rate alert thresholds, and write a 1-page post-mortem template."
+      },
+      "interviewQ": "Your team gets paged constantly for things that don't matter. How do you fix alerting?",
+      "phase": 1,
+      "onTheJob": [
+        "Alerts firing all night for nothing",
+        "Running a production incident"
+      ]
+    },
+    {
+      "id": "arch-decisions",
+      "week": 12,
+      "type": "lesson",
+      "track": "arch",
+      "title": "Architecture decisions, ADRs & trade-off thinking",
+      "theme": "A ship captain's log — why we turned north",
+      "objectives": [
+        "Write a good ADR",
+        "Evaluate options with explicit trade-offs",
+        "Influence without authority"
+      ],
+      "mustCover": [
+        "ADR format: context, decision, consequences, alternatives",
+        "Reversible vs irreversible decisions (one-way/two-way doors)",
+        "Quality attributes & trade-off matrices; fitness functions",
+        "Technical debt: deliberate vs accidental; paying it down",
+        "RFCs and getting buy-in"
+      ],
+      "pitfalls": [
+        "ADRs written after the fact with no alternatives",
+        "Bike-shedding reversible choices"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Claude gives you a weak ADR to critique. Then write a good ADR for \"Redis vs in-memory cache for a horizontally scaled API\"."
+      },
+      "interviewQ": "How do you make and record a technical decision the team will still understand in a year?",
+      "phase": 1,
+      "onTheJob": [
+        "Explaining six months later why you chose something",
+        "Getting agreement on a contentious design"
+      ]
+    },
+    {
+      "id": "sysdesign-method",
+      "week": 12,
+      "type": "lesson",
+      "track": "arch",
+      "title": "The system design method",
+      "theme": "Expedition planning — route, supplies, contingencies",
+      "objectives": [
+        "Run a structured design conversation",
+        "Estimate capacity",
+        "Present trade-offs"
+      ],
+      "mustCover": [
+        "Requirements: functional, non-functional, constraints; clarify scope",
+        "Back-of-envelope: QPS, storage, bandwidth (powers of 2, latency numbers)",
+        "API → data model → high-level design → deep dives → bottlenecks",
+        "Single points of failure, scaling each tier",
+        "Communicating: diagrams, naming trade-offs, timeboxing"
+      ],
+      "pitfalls": [
+        "Jumping to boxes before requirements",
+        "Gold-plating for scale you don't have"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Estimate: 2,000 tenants, 50 users each, each user triggers 200 API calls/day, 10% writes, peak 5× average. Compute peak QPS, writes/sec, and audit_log growth per year; then say what breaks first."
+      },
+      "interviewQ": "You have 45 minutes with the team to design a new feature. How do you run it?",
+      "phase": 1,
+      "onTheJob": [
+        "Checking whether a design survives 10× the load",
+        "Leading a design discussion with the team"
+      ]
+    },
+    {
+      "id": "boss-final",
+      "week": 12,
+      "type": "boss",
+      "track": "boss",
+      "title": "FINAL BOSS: The Compliance Platform",
+      "theme": "The final tower — every lesson is a floor",
+      "objectives": [
+        "Everything"
+      ],
+      "mustCover": [
+        "All tracks"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design from scratch a multi-tenant compliance evidence platform: integrations ingest signals from 20 third-party tools, checks evaluate controls, evidence documents stored and versioned, auditors get read-only access, trust centre is public. Cover: bounded contexts, auth (B2B orgs), data model, AWS architecture, async processing, tenant isolation, observability, SLOs, deployment, and 3 ADRs. Defend it against 5 follow-up challenges. Practical /40."
+      },
+      "interviewQ": "Design the system you work on from scratch, knowing what you know now.",
+      "phase": 1,
+      "onTheJob": [
+        "Designing a whole platform from scratch",
+        "Defending it under follow-up questions"
+      ]
+    },
+    {
+      "id": "tf-hcl",
+      "week": 13,
+      "phase": 2,
+      "type": "lesson",
+      "track": "terraform",
+      "title": "HCL fluency: types, expressions, for, dynamic blocks",
+      "theme": "Lego instruction booklet — the same bricks, loops and conditionals building different models",
+      "objectives": [
+        "Read and write non-trivial HCL without docs",
+        "Use for expressions and dynamic blocks",
+        "Validate inputs properly"
+      ],
+      "mustCover": [
+        "Primitive and complex types: list, set, map, object, tuple; type constraints and optional() attributes",
+        "locals vs variables vs outputs; sensitive values and how they propagate",
+        "for expressions over lists and maps, filtering with if, grouping with ...",
+        "dynamic blocks; conditional resources (count = var.x ? 1 : 0) vs for_each with an empty map",
+        "Built-in functions you need daily: merge, lookup, try, coalesce, flatten, setproduct, jsonencode, templatefile",
+        "variable validation blocks, preconditions and postconditions"
+      ],
+      "pitfalls": [
+        "Overusing dynamic blocks until the module is unreadable",
+        "try() hiding real typos",
+        "Sets losing order and breaking indexes"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a variables.tf + locals.tf that take a map of queue definitions (name, fifo, retention, dlq bool) and produce a flattened list for for_each, with validation on names and retention. Run terraform fmt and validate locally (no apply)."
+      },
+      "interviewQ": "You need ten queues with slightly different settings. How do you write it without copy-paste?",
+      "onTheJob": [
+        "Creating ten similar resources from a map of config",
+        "Validating module inputs before they hit AWS"
+      ]
+    },
+    {
+      "id": "llm-fundamentals",
+      "week": 13,
+      "phase": 2,
+      "type": "lesson",
+      "track": "llm",
+      "title": "How LLMs actually work (for engineers)",
+      "theme": "A very well-read improv actor — predicting the next line, shaped by the script you hand them",
+      "objectives": [
+        "Explain tokens, context and sampling",
+        "Choose a model on capability, latency and cost",
+        "Treat the API as stateless"
+      ],
+      "mustCover": [
+        "Next-token prediction, tokens (≈4 chars of English), tokenisation quirks with code and numbers",
+        "Context window: input + output budget; what happens near the limit; long-context degradation",
+        "Sampling: temperature, top-p, max_tokens, stop sequences; determinism isn't guaranteed",
+        "Messages API: system prompt, user/assistant turns, the model is stateless — you resend history",
+        "Model tiers (Haiku/Sonnet/Opus-class): picking by task; cost = input + output tokens (output pricier)",
+        "Training cutoff, hallucination as a property not a bug; grounding"
+      ],
+      "pitfalls": [
+        "Assuming temperature 0 = deterministic",
+        "Stuffing the whole context and paying for it on every call"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Estimate the GBP monthly cost of an AI questionnaire-answering feature: 300 questionnaires/month, 150 questions each, ~6k input tokens of retrieved context + 300 output tokens per question, on two model tiers (look up current prices with the claude-api skill). Then propose two ways to halve it."
+      },
+      "interviewQ": "Product wants an AI feature. How do you estimate what it will cost per month?",
+      "onTheJob": [
+        "Estimating the cost of a new AI feature",
+        "Choosing which model tier to use"
+      ]
+    },
+    {
+      "id": "tf-state",
+      "week": 13,
+      "phase": 2,
+      "type": "lesson",
+      "track": "terraform",
+      "title": "State, locking & state surgery",
+      "theme": "A ship's manifest — the captain trusts it more than their own eyes",
+      "objectives": [
+        "Explain exactly what state holds and why",
+        "Refactor without destroying resources",
+        "Recover from state problems"
+      ],
+      "mustCover": [
+        "State maps resource addresses to real IDs plus cached attributes; refresh vs plan",
+        "Remote backends; S3 native locking (use_lockfile) vs DynamoDB lock table; force-unlock risks",
+        "Refactors: moved blocks, import blocks (config-driven import), removed blocks; terraform state mv/rm as last resort",
+        "Splitting a big state: blast radius, plan speed, team ownership; sharing outputs via data sources/SSM vs terraform_remote_state",
+        "Secrets in state; encryption and access control on the state bucket",
+        "Drift: refresh-only plans, detecting ClickOps"
+      ],
+      "pitfalls": [
+        "Renaming a resource without a moved block → destroy + create",
+        "Two people applying from laptops at once",
+        "terraform state rm on the wrong address"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "You're renaming aws_sqs_queue.events to module.events.aws_sqs_queue.this and importing an existing hand-made bucket. Write the moved and import blocks, and explain what terraform plan should show for zero-risk."
+      },
+      "interviewQ": "How do you refactor Terraform without recreating production resources?",
+      "onTheJob": [
+        "Refactoring Terraform without recreating resources",
+        "Bringing hand-made resources under Terraform"
+      ]
+    },
+    {
+      "id": "llm-prompting",
+      "week": 13,
+      "phase": 2,
+      "type": "lesson",
+      "track": "llm",
+      "title": "Prompt engineering & structured output",
+      "theme": "Briefing a brilliant new contractor on day one — they know everything except your context",
+      "objectives": [
+        "Write prompts that are clear, testable and maintainable",
+        "Get reliable structured output",
+        "Use prompt caching"
+      ],
+      "mustCover": [
+        "Be explicit: role, task, context, constraints, output format; say what good looks like",
+        "Few-shot examples; XML tags to separate instructions from data",
+        "Structured outputs: JSON schema / tool-forced output; validate at the boundary (Zod/System.Text.Json) anyway",
+        "Thinking/reasoning budgets: when step-by-step helps and when it's waste",
+        "Prompt caching: stable prefix first, cache breakpoints, the cost and latency win",
+        "Prompts as code: versioned, reviewed, tested against an eval set"
+      ],
+      "pitfalls": [
+        "Instructions buried after 30k tokens of data",
+        "Parsing free-text output with regex",
+        "Changing a prompt with no regression check"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Claude gives you a vague \"review this document and give feedback\" prompt. Rewrite it for structured output: define a JSON schema for the critique, write the system prompt with tagged sections, and list 5 test inputs you'd keep as a regression set."
+      },
+      "interviewQ": "Your LLM feature returns malformed JSON 2% of the time. How do you fix it?",
+      "onTheJob": [
+        "Getting reliable JSON out of a model",
+        "A prompt tweak silently breaking outputs"
+      ]
+    },
+    {
+      "id": "agile-values",
+      "week": 13,
+      "phase": 2,
+      "type": "lesson",
+      "track": "agile",
+      "title": "Agile: the values, not the rituals",
+      "theme": "Sailing vs train timetables — you adjust to the wind instead of pretending it isn't there",
+      "objectives": [
+        "State the Agile Manifesto values and principles",
+        "Compare Scrum, Kanban, XP and Shape Up",
+        "Spot cargo-cult agile"
+      ],
+      "mustCover": [
+        "The 4 values and the key principles (working software, sustainable pace, simplicity, self-organising teams)",
+        "Empirical process control: transparency, inspection, adaptation",
+        "Scrum vs Kanban vs XP vs Shape Up (appetite, betting table, 6-week cycles) — what each optimises for",
+        "XP engineering practices: TDD, pairing, CI, refactoring, small releases — the bit teams drop",
+        "Cargo cult signs: velocity as a target, ceremonies without outcomes, 'agile' with fixed scope and date",
+        "How AI-assisted coding changes the bottleneck (review, specification, integration)"
+      ],
+      "pitfalls": [
+        "Treating the framework as the goal",
+        "Using velocity to compare teams"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Diagnose your own team's process: list 3 practices that serve the manifesto values and 3 that are rituals; propose one experiment for the next 2 weeks with a measurable outcome."
+      },
+      "interviewQ": "Your team runs every Scrum ceremony but still ships late. What do you look at?",
+      "onTheJob": [
+        "Ceremonies that feel like box-ticking",
+        "Fixed scope with a fixed date"
+      ]
+    },
+    {
+      "id": "boss-13",
+      "week": 13,
+      "phase": 2,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 13: The State Surgeon",
+      "theme": "Operating theatre — move the patient's organs without them waking up",
+      "objectives": [
+        "Refactor infrastructure safely under pressure"
+      ],
+      "mustCover": [
+        "Week 13: HCL, state, LLM fundamentals, prompting, agile values"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "code",
+        "prompt": "A single 1,500-line main.tf manages networking, database and three services in one state. Plan the split into modules and two states with zero resource replacement: target structure, every moved/import/removed block for one service, how outputs cross states, the order of PRs, and how you'd prove \"0 to destroy\" in CI. Then 6 concept questions across the week. Practical /40."
+      },
+      "interviewQ": "Tell me about a risky infrastructure change and how you made it safe.",
+      "onTheJob": [
+        "Splitting a huge Terraform state safely",
+        "Proving a refactor destroys nothing"
+      ]
+    },
+    {
+      "id": "tf-modules",
+      "week": 14,
+      "phase": 2,
+      "type": "lesson",
+      "track": "terraform",
+      "title": "Designing Terraform modules",
+      "theme": "Flat-pack furniture — good kits have few, obvious screws",
+      "objectives": [
+        "Design module interfaces",
+        "Decide when not to make a module",
+        "Version and compose modules"
+      ],
+      "mustCover": [
+        "Root vs child modules; composition over deep nesting",
+        "Interface design: minimal required variables, sane defaults, typed objects, outputs consumers actually need",
+        "Provider configuration belongs in roots; required_providers and version constraints in modules",
+        "Versioning: git tags/registry, pinning, upgrade strategy",
+        "When a module is a bad idea: thin wrappers around one resource, 'god' modules with 80 variables",
+        "Module documentation (terraform-docs) and examples"
+      ],
+      "pitfalls": [
+        "Modules that configure providers",
+        "Passing whole objects through 4 layers of modules"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Claude gives you a Terraform module with a bloated interface (30 variables, provider block inside, untyped maps). Review it: what would you remove, type more tightly or default? Write the improved variables.tf/outputs.tf."
+      },
+      "interviewQ": "A module has 40 variables and every change breaks someone. How would you redesign it?",
+      "onTheJob": [
+        "A module with 40 variables nobody understands",
+        "Sharing infrastructure patterns across services"
+      ]
+    },
+    {
+      "id": "llm-tool-use",
+      "week": 14,
+      "phase": 2,
+      "type": "lesson",
+      "track": "llm",
+      "title": "Tool use, function calling & MCP",
+      "theme": "A chef who can call suppliers — but only from the approved phone list",
+      "objectives": [
+        "Implement the tool-use loop",
+        "Design good tool schemas",
+        "Explain MCP and when to build a server"
+      ],
+      "mustCover": [
+        "The loop: model returns tool_use → your code executes → you send tool_result → repeat until end_turn",
+        "Tool design: few, well-named tools; descriptions are prompts; strict JSON schemas; return concise, model-friendly results and actionable errors",
+        "Parallel tool calls; tool_choice (auto/any/specific)",
+        "MCP: hosts, clients, servers; tools vs resources vs prompts; stdio vs streamable HTTP; auth",
+        "Authorisation: tools run as a user/tenant — never trust the model to pick the tenant",
+        "Idempotency and confirmation for side-effecting tools"
+      ],
+      "pitfalls": [
+        "Tool results that dump 50k tokens of JSON",
+        "Letting the model pass tenantId as a tool argument"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write (in TS or C#) a tool definition + handler for \"list_overdue_controls\" against the dojo SQL sandbox, with a schema, a good description, tenant taken from context (not from tool args) and a compact result format."
+      },
+      "interviewQ": "How do you let an LLM query customer data without it ever seeing another tenant's?",
+      "onTheJob": [
+        "Letting an AI assistant query your data safely",
+        "Designing tools an agent can actually use"
+      ]
+    },
+    {
+      "id": "agile-scrum",
+      "week": 14,
+      "phase": 2,
+      "type": "lesson",
+      "track": "agile",
+      "title": "Scrum done properly",
+      "theme": "A rugby scrum — short, intense, everyone pushing the same direction",
+      "objectives": [
+        "Run each Scrum event so it produces a decision, not a status update",
+        "Write useful sprint goals",
+        "Use DoR/DoD well"
+      ],
+      "mustCover": [
+        "Accountabilities: Product Owner, Scrum Master, Developers",
+        "Events and their purpose: Sprint, Planning, Daily, Review, Retrospective; timeboxes",
+        "Artefacts and commitments: Product Backlog → Product Goal, Sprint Backlog → Sprint Goal, Increment → Definition of Done",
+        "Refinement as an ongoing activity; Definition of Ready (and its dangers)",
+        "Handling unplanned work and support in Scrum",
+        "What seniors contribute: slicing, risk spotting, unblocking, keeping DoD honest"
+      ],
+      "pitfalls": [
+        "Sprint goal = list of tickets",
+        "Daily stand-up as a status report to a manager"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Claude gives you a messy backlog of 15 items. Turn it into a sprint: a one-sentence sprint goal, the items that serve it, what you'd leave out, and a Definition of Done that includes CI gates."
+      },
+      "interviewQ": "Half your sprint is eaten by unplanned support work every time. What do you change?",
+      "onTheJob": [
+        "Sprint goals that are just ticket lists",
+        "Unplanned support work wrecking every sprint"
+      ]
+    },
+    {
+      "id": "tf-environments",
+      "week": 14,
+      "phase": 2,
+      "type": "lesson",
+      "track": "terraform",
+      "title": "Environments, workspaces & promotion",
+      "theme": "Dress rehearsal, preview night, opening night — same set, different audience",
+      "objectives": [
+        "Compare environment strategies",
+        "Promote changes safely",
+        "Build ephemeral environments"
+      ],
+      "mustCover": [
+        "Directory-per-environment vs workspaces vs Terragrunt; trade-offs (isolation, DRY, blast radius)",
+        "tfvars per environment; per-environment backends and accounts",
+        "Promotion: same module version through dev → qa → prod; plan reviews per env",
+        "Ephemeral per-PR environments: create, seed, teardown, orphan cleanup, cost",
+        "Account-level separation (AWS Organizations, SCPs) vs VPC-level",
+        "Config that differs vs config that shouldn't (avoid snowflake prod)"
+      ],
+      "pitfalls": [
+        "Workspaces for prod vs dev with one shared backend and credentials",
+        "Ephemeral envs that never get torn down"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Design the Terraform layout for dev, qa, prod and per-PR ephemeral environments. Draw a Mermaid flowchart of how a change reaches prod, and how a PR environment is created, seeded and torn down (including orphan cleanup)."
+      },
+      "interviewQ": "How would you structure Terraform for dev, qa, prod and per-PR environments?",
+      "onTheJob": [
+        "Setting up dev, qa and prod with minimal duplication",
+        "Per-PR preview environments"
+      ]
+    },
+    {
+      "id": "llm-rag",
+      "week": 14,
+      "phase": 2,
+      "type": "lesson",
+      "track": "llm",
+      "title": "Retrieval-augmented generation (RAG)",
+      "theme": "An open-book exam — the skill is finding the right page fast",
+      "objectives": [
+        "Build a RAG pipeline end-to-end",
+        "Choose chunking and retrieval strategies",
+        "Evaluate retrieval separately from generation"
+      ],
+      "mustCover": [
+        "Why RAG: fresh/private knowledge, grounding, citations vs fine-tuning",
+        "Embeddings and vector similarity (cosine); pgvector: vector columns, HNSW vs IVFFlat indexes",
+        "Chunking: size, overlap, structure-aware (headings, tables), metadata",
+        "Hybrid search (BM25/full-text + vectors), reranking, query rewriting",
+        "Tenant filtering in retrieval — WHERE tenant_id before similarity, never after",
+        "Evaluating retrieval: recall@k, MRR; then answer faithfulness"
+      ],
+      "pitfalls": [
+        "Retrieving across tenants",
+        "Chunks with no context (\"it\", \"the above\")",
+        "Only evaluating final answers"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design RAG for answering security questionnaires from a company's policies and evidence: ingestion, chunking, schema (pgvector DDL), retrieval query with tenant filter, reranking, citation format, and two retrieval metrics."
+      },
+      "interviewQ": "Your RAG feature gives confident wrong answers. How do you work out whether retrieval or generation is the problem?",
+      "onTheJob": [
+        "Answering questions from company documents",
+        "Retrieval returning irrelevant chunks"
+      ]
+    },
+    {
+      "id": "boss-14",
+      "week": 14,
+      "phase": 2,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 14: Build-a-Bot",
+      "theme": "Robot workshop — wire the brain, the hands and the library card",
+      "objectives": [
+        "Combine prompting, tools and retrieval"
+      ],
+      "mustCover": [
+        "Week 14: modules, tool use, Scrum, environments, RAG"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "code",
+        "prompt": "Build a tiny working agent in exercises/boss-14/ (Node or C#): it answers questions about the dojo SQL sandbox using one tool that runs read-only SQL for a fixed tenant. Needs an API key — if none is available, build it against a stubbed model that returns scripted tool calls, so the loop, schema, tenant guard and result formatting are still real. Then defend: what stops it reading another tenant? Practical /40."
+      },
+      "interviewQ": "Walk me through an LLM feature you would be comfortable putting in production.",
+      "onTheJob": [
+        "Building a small agent that uses a tool",
+        "Defending it against cross-tenant access"
+      ]
+    },
+    {
+      "id": "agile-flow",
+      "week": 15,
+      "phase": 2,
+      "type": "lesson",
+      "track": "agile",
+      "title": "Kanban & flow metrics",
+      "theme": "Motorway traffic — add more cars and everyone goes slower",
+      "objectives": [
+        "Use WIP limits",
+        "Measure cycle time, throughput and WIP",
+        "Apply Little's Law"
+      ],
+      "mustCover": [
+        "Kanban principles: visualise, limit WIP, manage flow, explicit policies",
+        "Little's Law: avg cycle time = avg WIP / avg throughput",
+        "Lead time vs cycle time; throughput; work item age",
+        "Cumulative flow diagrams and what bulges mean",
+        "Queues and handoffs (waiting for review/QA) dominate cycle time",
+        "Classes of service; expedite lanes"
+      ],
+      "pitfalls": [
+        "Starting everything, finishing nothing",
+        "Measuring utilisation instead of flow"
+      ],
+      "exercise": {
+        "type": "sql",
+        "prompt": "Sandbox: create a tickets table (id, created_at, started_at, done_at, status) with ~40 rows you insert, then write SQL for weekly throughput, average and 85th-percentile cycle time, and current WIP age. Use Little's Law to sanity-check."
+      },
+      "interviewQ": "Your team starts lots of tickets but finishes few. What do you change?",
+      "onTheJob": [
+        "Lots of work started, little finished",
+        "PRs waiting days for review"
+      ]
+    },
+    {
+      "id": "git-internals",
+      "week": 15,
+      "phase": 2,
+      "type": "lesson",
+      "track": "git",
+      "title": "Git internals: objects, refs & the DAG",
+      "theme": "A family tree of snapshots with sticky-note bookmarks",
+      "objectives": [
+        "Explain how Git stores history",
+        "Reason about refs, HEAD and detached states",
+        "Recover anything with reflog"
+      ],
+      "mustCover": [
+        "Objects: blob, tree, commit, tag; content-addressed by hash",
+        "Commits are snapshots with parent pointers → a DAG",
+        "Refs: branches and tags are pointers; HEAD; detached HEAD",
+        "The index (staging area) as the next tree",
+        "reflog: the safety net; dangling commits; gc",
+        "Worktrees and how they share one object store"
+      ],
+      "pitfalls": [
+        "Believing commits store diffs",
+        "Panicking after a bad reset instead of reading the reflog"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "In a scratch repo, run git cat-file -p on HEAD, its tree and one blob, and explain each output. Then do a hard reset that \"loses\" a commit and recover it with reflog. Paste the commands and outputs."
+      },
+      "interviewQ": "You ran git reset --hard and lost a commit. How do you get it back?",
+      "onTheJob": [
+        "Recovering work after a bad reset",
+        "Understanding what a rebase actually did"
+      ]
+    },
+    {
+      "id": "pg-mvcc",
+      "week": 15,
+      "phase": 2,
+      "type": "lesson",
+      "track": "postgres",
+      "title": "Postgres MVCC, VACUUM & bloat",
+      "theme": "A library that never erases — it stamps old editions \"superseded\" and clears them later",
+      "objectives": [
+        "Explain MVCC row versions",
+        "Understand VACUUM and autovacuum",
+        "Diagnose bloat and long-transaction problems"
+      ],
+      "mustCover": [
+        "Tuples carry xmin/xmax; UPDATE = new tuple + dead old one; snapshots decide visibility",
+        "VACUUM reclaims dead tuples; autovacuum thresholds; VACUUM FULL locks",
+        "Transaction ID wraparound and why it's scary",
+        "Long-running transactions and idle-in-transaction sessions block cleanup",
+        "HOT updates and fillfactor",
+        "Monitoring: pg_stat_user_tables (n_dead_tup, last_autovacuum), pg_stat_activity"
+      ],
+      "pitfalls": [
+        "An open transaction in a forgotten psql session for 3 days",
+        "Mass UPDATE on a big table without batching"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Explain why a nightly job that UPDATEs every row of audit_log makes the table double in size and slow, what you'd see in pg_stat_user_tables, and three fixes."
+      },
+      "interviewQ": "A table keeps growing even though the row count is stable. What is going on?",
+      "onTheJob": [
+        "A table doubled in size after a bulk update",
+        "A forgotten open transaction slowing the database"
+      ]
+    },
+    {
+      "id": "agile-estimation",
+      "week": 15,
+      "phase": 2,
+      "type": "lesson",
+      "track": "agile",
+      "title": "Slicing, estimation & forecasting",
+      "theme": "Weather forecasting — ranges and probabilities, never a promise",
+      "objectives": [
+        "Slice stories vertically",
+        "Estimate sensibly",
+        "Forecast with probabilistic methods"
+      ],
+      "mustCover": [
+        "INVEST stories; vertical slices vs horizontal layers",
+        "Splitting patterns: SPIDR (spikes, paths, interfaces, data, rules), workflow steps, happy path first",
+        "Story points vs time vs counts; relative sizing; planning poker and anchoring",
+        "#NoEstimates and throughput-based forecasting",
+        "Monte Carlo forecasting from historical throughput; confidence levels (50/85/95%)",
+        "Communicating uncertainty to stakeholders; cone of uncertainty"
+      ],
+      "pitfalls": [
+        "Splitting into \"backend ticket / frontend ticket\"",
+        "Converting points to hours"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a small Node script that Monte-Carlo-forecasts \"how many weeks to finish 40 items\" from a list of 12 historical weekly throughputs, printing the 50th/85th/95th percentiles. Then slice a feature Claude gives you into 4+ vertical stories."
+      },
+      "interviewQ": "How do you answer \"when will it be done?\"",
+      "onTheJob": [
+        "Being asked \"when will it be done?\"",
+        "Splitting a big feature into shippable pieces"
+      ]
+    },
+    {
+      "id": "git-history",
+      "week": 15,
+      "phase": 2,
+      "type": "lesson",
+      "track": "git",
+      "title": "Rebase, merge, bisect & history hygiene",
+      "theme": "Film editing — you can recut the footage, but not after it's in cinemas",
+      "objectives": [
+        "Choose merge vs rebase vs squash",
+        "Use interactive history editing safely",
+        "Find regressions with bisect"
+      ],
+      "mustCover": [
+        "Merge commits vs rebase vs squash-merge: history shape and trade-offs",
+        "Golden rule: don't rewrite shared history; --force-with-lease",
+        "Fixup commits and autosquash; cherry-pick; revert vs reset",
+        "git bisect (incl. bisect run with a test script)",
+        "Conflict resolution strategies; rerere",
+        "Trunk-based development vs GitFlow; short-lived branches; conventional commits"
+      ],
+      "pitfalls": [
+        "git push --force on a shared branch",
+        "Huge squash merges that hide what changed"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "In a scratch repo, create 20 commits where one introduces a bug detectable by a script; find it with git bisect run. Paste the session and explain how bisect's binary search scales."
+      },
+      "interviewQ": "A bug appeared somewhere in the last 200 commits. How do you find the culprit fast?",
+      "onTheJob": [
+        "Finding which commit introduced a bug",
+        "Cleaning up a messy branch before review"
+      ]
+    },
+    {
+      "id": "boss-15",
+      "week": 15,
+      "phase": 2,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 15: Sprint Zero",
+      "theme": "Expedition base camp — plan the climb before anyone touches the rope",
+      "objectives": [
+        "Turn a vague ask into a plan stakeholders trust"
+      ],
+      "mustCover": [
+        "Week 15: flow, estimation, git, Postgres MVCC"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Brief: \"Customers want to import their existing risk registers from spreadsheets.\" Produce: a story map (Mermaid or table), 8+ vertically sliced stories with acceptance criteria (Given/When/Then), a walking-skeleton first release, risks/spikes, and a Monte Carlo-style forecast with stated assumptions. Then handle 2 stakeholder curveballs. Practical /40."
+      },
+      "interviewQ": "How do you plan a feature with lots of unknowns?",
+      "onTheJob": [
+        "Planning a feature full of unknowns",
+        "Handling stakeholder curveballs"
+      ]
+    },
+    {
+      "id": "llm-agents",
+      "week": 16,
+      "phase": 2,
+      "type": "lesson",
+      "track": "llm",
+      "title": "Agents & agentic workflows",
+      "theme": "A project manager with a team of specialists — and a rule about when to escalate to a human",
+      "objectives": [
+        "Decide when a workflow beats an agent",
+        "Design agent loops with guardrails",
+        "Orchestrate multiple agents"
+      ],
+      "mustCover": [
+        "Workflows (fixed steps: prompt chaining, routing, parallelisation) vs agents (model chooses steps)",
+        "Agent loop, stopping conditions, budgets (steps, tokens, time, money)",
+        "Orchestrator–workers, evaluator–optimiser (critic loops) patterns",
+        "State and memory: context management, summarising, scratchpads, files",
+        "Human-in-the-loop gates and approval for irreversible actions",
+        "Running agents async: queues, parking/timeouts, resumability, observability per step"
+      ],
+      "pitfalls": [
+        "An agent where a 3-step workflow would do",
+        "No step or cost limit"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Draw a multi-agent pipeline for turning an interview transcript into a product spec (researcher → writer ⇄ critic → human sign-off) as a Mermaid flowchart, labelling each step as workflow or agent; then show where a long-running run can park, time out and resume."
+      },
+      "interviewQ": "When should you not use an agent?",
+      "onTheJob": [
+        "Deciding whether a feature needs an agent or a fixed workflow",
+        "Agents that loop and cost a fortune"
+      ]
+    },
+    {
+      "id": "tf-testing-policy",
+      "week": 16,
+      "phase": 2,
+      "type": "lesson",
+      "track": "terraform",
+      "title": "Testing & policy for infrastructure",
+      "theme": "Building inspector with a checklist — before the concrete sets",
+      "objectives": [
+        "Test Terraform at several levels",
+        "Enforce policy as code",
+        "Review plans effectively"
+      ],
+      "mustCover": [
+        "fmt, validate, tflint; security scanners (checkov, trivy/tfsec)",
+        "terraform test: .tftest.hcl, plan-mode vs apply-mode tests, mocks (mock_provider)",
+        "Policy as code: OPA/Conftest, Sentinel; what rules matter (encryption, public access, tags)",
+        "Plan review in PRs: what to look for (replacements, IAM widening, data loss)",
+        "Drift detection on a schedule",
+        "Cost estimation in PRs (Infracost)"
+      ],
+      "pitfalls": [
+        "Reviewing HCL diff but not the plan",
+        "Policies so noisy everyone ignores them"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write a .tftest.hcl for a small module (e.g. your queue module from tf-hcl) asserting the DLQ exists and redrive is configured, using plan mode. Run terraform test locally."
+      },
+      "interviewQ": "How would you stop someone shipping a public S3 bucket through Terraform?",
+      "onTheJob": [
+        "Catching a public S3 bucket before it ships",
+        "Testing a module change"
+      ]
+    },
+    {
+      "id": "llm-evals",
+      "week": 16,
+      "phase": 2,
+      "type": "lesson",
+      "track": "llm",
+      "title": "Evals: testing non-deterministic systems",
+      "theme": "Wine judging — blind tastings, a scoring sheet, and judges who are checked against each other",
+      "objectives": [
+        "Build an eval set",
+        "Use code-based and LLM-as-judge graders",
+        "Gate prompt/model changes on evals"
+      ],
+      "mustCover": [
+        "Why unit tests aren't enough; evals as the spec",
+        "Datasets: golden examples, edge cases, adversarial cases, production samples",
+        "Graders: exact/regex/schema checks, code checks, LLM-as-judge with a rubric, pairwise comparison, human review",
+        "Calibrating the judge against humans; judge biases (position, length, self-preference)",
+        "Offline evals in CI vs online metrics (thumbs, edits, acceptance rate)",
+        "Tracking regressions per prompt/model version"
+      ],
+      "pitfalls": [
+        "A judge prompt that's vaguer than the task",
+        "Eval sets that never get new failure cases"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write an eval harness (Node) with 10 cases for the prompt you rewrote in llm-prompting: schema checks plus a rubric-based LLM-as-judge prompt. If there is no API key, implement the harness and judge prompt against a stubbed model."
+      },
+      "interviewQ": "You changed a prompt and users say it's worse. How would you have caught it before shipping?",
+      "onTheJob": [
+        "Knowing whether a prompt change made things better or worse",
+        "Building a regression suite for an AI feature"
+      ]
+    },
+    {
+      "id": "pg-jsonb-search",
+      "week": 16,
+      "phase": 2,
+      "type": "lesson",
+      "track": "postgres",
+      "title": "Postgres power features: JSONB, full-text, advisory locks, LISTEN/NOTIFY",
+      "theme": "A Swiss Army knife you already own but never unfold",
+      "objectives": [
+        "Use JSONB well",
+        "Use built-in full-text search",
+        "Use advisory locks and LISTEN/NOTIFY"
+      ],
+      "mustCover": [
+        "JSONB vs JSON; operators (->, ->>, @>, ?); GIN indexes (jsonb_ops vs jsonb_path_ops)",
+        "When JSONB is right (sparse, schemaless payloads, audit diffs) and when columns are",
+        "Full-text: tsvector, tsquery, ranking, GIN; vs trigram (pg_trgm) for fuzzy match",
+        "Advisory locks: session vs transaction-level; singleton jobs",
+        "LISTEN/NOTIFY: payload limits, not durable, one connection per listener",
+        "Generated columns; partial and expression indexes"
+      ],
+      "pitfalls": [
+        "Querying JSONB fields with no index",
+        "Using NOTIFY as a durable queue"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Read PostgresControlRefreshLock and PostgresRealtimeListener. Explain what each Postgres feature guarantees and doesn't, and one failure mode for each (e.g. connection drop)."
+      },
+      "interviewQ": "When would you store data as JSONB instead of columns?",
+      "onTheJob": [
+        "Storing flexible metadata per customer",
+        "Adding search to a list page without Elasticsearch"
+      ],
+      "short": "Postgres power features"
+    },
+    {
+      "id": "agile-requirements",
+      "week": 16,
+      "phase": 2,
+      "type": "lesson",
+      "track": "agile",
+      "title": "Requirements: stories, acceptance criteria & PRDs",
+      "theme": "An architect's brief — the client wants a \"nice house\", you need room counts",
+      "objectives": [
+        "Write testable acceptance criteria",
+        "Use BDD-style examples",
+        "Review a PRD critically"
+      ],
+      "mustCover": [
+        "User stories as conversation placeholders (3 Cs: card, conversation, confirmation)",
+        "Acceptance criteria: Given/When/Then, examples over rules (specification by example)",
+        "Story mapping: backbone, walking skeleton, release slices",
+        "PRDs: problem, users, goals/non-goals, success metrics, constraints, open questions",
+        "Non-functional requirements as first-class",
+        "Ubiquitous language in tickets: the same terms in code, stories and conversations"
+      ],
+      "pitfalls": [
+        "Acceptance criteria that restate the title",
+        "PRDs with no non-goals"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Claude gives you a weak one-page PRD. Score it against a rubric you write (problem, users, goals/non-goals, metrics, NFRs, open questions), then write 5 Given/When/Then acceptance criteria for its riskiest story."
+      },
+      "interviewQ": "A ticket says \"improve the export\". What do you do before writing code?",
+      "onTheJob": [
+        "A ticket with vague acceptance criteria",
+        "Writing a PRD for a new feature"
+      ]
+    },
+    {
+      "id": "boss-16",
+      "week": 16,
+      "phase": 2,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 16: The Agent Arena",
+      "theme": "Gladiator arena — your agent versus a crowd of adversarial inputs",
+      "objectives": [
+        "Design, evaluate and defend an agent"
+      ],
+      "mustCover": [
+        "Week 16: agents, evals, infra testing, Postgres features, requirements"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design an agent that drafts a Data Protection Impact Assessment from a product description: workflow vs agent decision, steps and tools, a clarification gate with a human, eval set and graders, cost budget in GBP, and failure handling. Practical /40."
+      },
+      "interviewQ": "Design an AI feature that drafts compliance documents.",
+      "onTheJob": [
+        "Designing an agent that drafts documents",
+        "Building its evals and guardrails"
+      ]
+    },
+    {
+      "id": "llm-security",
+      "week": 17,
+      "phase": 2,
+      "type": "lesson",
+      "track": "llm",
+      "title": "LLM security: prompt injection & guardrails",
+      "theme": "A very helpful butler who'll follow instructions written on any letter he opens",
+      "objectives": [
+        "Explain direct and indirect prompt injection",
+        "Design defence in depth for agents",
+        "Spot the OWASP LLM Top 10 risks in an AI feature design"
+      ],
+      "mustCover": [
+        "Direct vs indirect injection (instructions hidden in documents, tickets, web pages, tool results)",
+        "Why you can't prompt your way out: treat model output as untrusted input",
+        "Least-privilege tools, tenant/user context outside the model, allow-lists, confirmation for writes",
+        "Data exfiltration channels: links, images, tool args; output filtering",
+        "OWASP LLM Top 10: injection, sensitive info disclosure, supply chain, excessive agency, system prompt leakage, vector/embedding weaknesses, unbounded consumption…",
+        "Token exchange & scoped credentials for agents"
+      ],
+      "pitfalls": [
+        "An agent with write tools reading untrusted documents",
+        "Secrets in the system prompt"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Threat-model an AI agents feature (user token exchanged for an agent token → agent gateway → agent service → MCP tools that read customer documents): 6 threats including two indirect prompt injections via uploaded files, with mitigations."
+      },
+      "interviewQ": "Your AI assistant summarises uploaded files. How could a malicious file make it leak data, and how do you stop it?",
+      "onTheJob": [
+        "An AI feature reads uploaded files that might contain instructions",
+        "Giving an agent write access"
+      ]
+    },
+    {
+      "id": "tf-pipelines",
+      "week": 17,
+      "phase": 2,
+      "type": "lesson",
+      "track": "terraform",
+      "title": "Terraform in CI/CD & day-2 operations",
+      "theme": "Air traffic control for infrastructure — one runway, clearance required",
+      "objectives": [
+        "Run Terraform safely in CI",
+        "Handle provider upgrades and imports",
+        "Operate infra over time"
+      ],
+      "mustCover": [
+        "Plan on PR, apply on merge; saved plan artefacts so you apply what was reviewed",
+        "OIDC to AWS (no static keys), per-environment roles, manual approval for prod",
+        "Concurrency control in CI; locked state errors",
+        "Provider/Terraform version upgrades: lock file (.terraform.lock.hcl), changelogs, plan diffs",
+        "Lifecycle meta-arguments: prevent_destroy, ignore_changes (and abuse), create_before_destroy, replace_triggered_by",
+        "Bringing ClickOps resources under management; break-glass procedures"
+      ],
+      "pitfalls": [
+        "Applying a fresh plan rather than the reviewed one",
+        "ignore_changes as a permanent drift silencer"
+      ],
+      "exercise": {
+        "type": "diagram",
+        "prompt": "Read terraform-plan-prod.yml, terraform-apply-prod.yml and _terraform.yml. Draw the flow as a sequenceDiagram (GitHub → OIDC → AWS → state) and identify one safety gap or confirm there isn't one."
+      },
+      "interviewQ": "How do you make sure what gets applied to prod is exactly what was reviewed?",
+      "onTheJob": [
+        "Running plan and apply safely from CI",
+        "Upgrading a provider version"
+      ]
+    },
+    {
+      "id": "lead-code-review",
+      "week": 17,
+      "phase": 2,
+      "type": "lesson",
+      "track": "lead",
+      "title": "Code review as a senior",
+      "theme": "Mountain guide checking ropes — calm, specific, and focused on what could kill you",
+      "objectives": [
+        "Review for what matters",
+        "Write feedback people act on",
+        "Make your own PRs easy to review"
+      ],
+      "mustCover": [
+        "What to look for, in order: correctness, design/boundaries, security, tests, operability; style last (automate it)",
+        "Comment taxonomy: blocking / suggestion / question / nit (Conventional Comments)",
+        "Small PRs, stacked PRs, self-review, PR descriptions that tell the story",
+        "Reviewing AI-generated code: plausible-but-wrong, missing edge cases, over-engineering",
+        "Turnaround time as a team metric; review as teaching",
+        "Disagreeing well; escalating to a synchronous chat"
+      ],
+      "pitfalls": [
+        "50 nits and no design comment",
+        "Rubber-stamping big PRs"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Claude writes a realistic 200-line PR into exercises/lead-code-review/. Review it with 5 Conventional Comments (at least one about design and one about tests); Claude compares with what a staff engineer would flag."
+      },
+      "interviewQ": "You get a 1,500-line PR mostly written by AI. How do you review it?",
+      "onTheJob": [
+        "Reviewing a big AI-generated PR",
+        "Giving feedback that doesn't start an argument"
+      ]
+    },
+    {
+      "id": "pg-performance",
+      "week": 17,
+      "phase": 2,
+      "type": "lesson",
+      "track": "postgres",
+      "title": "Postgres performance tuning",
+      "theme": "Pit-stop telemetry — find the one tyre that's costing you a second a lap",
+      "objectives": [
+        "Find the slow queries",
+        "Read EXPLAIN ANALYZE in depth",
+        "Tune connections and memory"
+      ],
+      "mustCover": [
+        "pg_stat_statements: total vs mean time; the top-N that matter",
+        "EXPLAIN (ANALYZE, BUFFERS): estimated vs actual rows, loops, shared hits vs reads",
+        "Statistics: ANALYZE, default_statistics_target, extended statistics for correlated columns",
+        "work_mem, shared_buffers, effective_cache_size basics; sorts spilling to disk",
+        "Connection pooling (PgBouncer/RDS Proxy) and transaction vs session pooling caveats",
+        "Performance Insights on RDS; slow query log"
+      ],
+      "pitfalls": [
+        "Optimising the slowest single query instead of the highest total time",
+        "Huge work_mem × many connections → OOM"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Given an EXPLAIN ANALYZE output (Claude provides one with a misestimate and a nested loop), explain each node, find the root cause, and propose the fix."
+      },
+      "interviewQ": "A query is fast locally but slow in production. Why might that be?",
+      "onTheJob": [
+        "Finding the queries that actually cost the most",
+        "A query that is fast locally but slow in prod"
+      ]
+    },
+    {
+      "id": "agile-retros",
+      "week": 17,
+      "phase": 2,
+      "type": "lesson",
+      "track": "agile",
+      "title": "Retros, metrics & continuous improvement",
+      "theme": "A sports team watching the match tape on Monday",
+      "objectives": [
+        "Run retros that change things",
+        "Use DORA and SPACE sensibly",
+        "Understand team topologies"
+      ],
+      "mustCover": [
+        "Retro formats (start/stop/continue, 4Ls, sailboat, timeline); safety; one or two actions with owners",
+        "DORA four keys (+ reliability): deployment frequency, lead time, change failure rate, MTTR",
+        "SPACE framework; why individual productivity metrics backfire (Goodhart)",
+        "Team Topologies: stream-aligned, platform, enabling, complicated-subsystem; interaction modes; cognitive load",
+        "Kaizen: small experiments, measuring before/after"
+      ],
+      "pitfalls": [
+        "Retro actions nobody owns",
+        "Lines of code or PR count as performance metrics"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Claude gives you a team's deploy and incident history for a quarter. Calculate the DORA metrics, name the weakest, and design a 4-week improvement experiment with a measurable target."
+      },
+      "interviewQ": "Your manager wants to measure developer productivity. What do you suggest?",
+      "onTheJob": [
+        "Retros producing the same actions every time",
+        "Being asked to measure team productivity"
+      ]
+    },
+    {
+      "id": "boss-17",
+      "week": 17,
+      "phase": 2,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 17: The Difficult PR",
+      "theme": "Courtroom drama — the evidence is in the diff",
+      "objectives": [
+        "Review, secure and ship a contentious change"
+      ],
+      "mustCover": [
+        "Week 17: LLM security, Terraform pipelines, code review, Postgres tuning, retros"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "code",
+        "prompt": "Claude writes a deliberately flawed PR into exercises/boss-17/ (a C# endpoint + Terraform + an LLM tool handler) containing ~10 issues: an IDOR, a tenant passed via tool args, a prompt-injection path, an IAM wildcard, an N+1, a missing index, a lost-update race, poor naming, missing tests. Review it with Conventional Comments; score is issues found × severity. Then write the summary comment you'd post. Practical /40."
+      },
+      "interviewQ": "Tell me about a time you pushed back on a PR.",
+      "onTheJob": [
+        "Reviewing a deliberately flawed PR",
+        "Writing the summary comment"
+      ]
+    },
+    {
+      "id": "llm-production",
+      "week": 18,
+      "phase": 2,
+      "type": "lesson",
+      "track": "llm",
+      "title": "LLMs in production: cost, latency, reliability, observability",
+      "theme": "Running a restaurant kitchen at Saturday-night volume — prep, timing and waste",
+      "objectives": [
+        "Operate LLM features reliably",
+        "Control cost",
+        "Observe and debug them"
+      ],
+      "mustCover": [
+        "Streaming for perceived latency; time-to-first-token vs total",
+        "Rate limits and 429/529 handling: retries with backoff, queues, concurrency caps",
+        "Cost levers: model routing (small first), prompt caching, batch API, trimming context, output limits",
+        "Provider choice: direct API vs Bedrock/Vertex (data residency, quotas, features lag)",
+        "Observability: log prompts/responses safely, per-step token and cost metrics, traces per agent run, user feedback",
+        "Fallbacks between models: when they help and when they hide real failures"
+      ],
+      "pitfalls": [
+        "No per-tenant cost attribution",
+        "Logging full prompts with PII"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design the cost and reliability controls for an agents service running on a hosted LLM API: per-customer budgets, model routing, caching, retry policy, provider choice (direct vs Bedrock), and the 3 dashboards/alarms you'd add."
+      },
+      "interviewQ": "Your LLM bill tripled last month. How do you find out why and bring it down?",
+      "onTheJob": [
+        "An AI feature's cost spiking",
+        "Handling provider rate limits and outages"
+      ],
+      "short": "LLMs in production"
+    },
+    {
+      "id": "lead-tech-debt",
+      "week": 18,
+      "phase": 2,
+      "type": "lesson",
+      "track": "lead",
+      "title": "Technical debt: naming it, pricing it, paying it",
+      "theme": "House maintenance — a leaky gutter today is a rotten wall next year",
+      "objectives": [
+        "Classify tech debt",
+        "Make a business case",
+        "Run a sustainable paydown"
+      ],
+      "mustCover": [
+        "Fowler's debt quadrant (reckless/prudent × deliberate/inadvertent)",
+        "Interest vs principal: debt only matters where you keep paying interest (hotspots = churn × complexity)",
+        "Making the case in business terms: lead time, incidents, onboarding, risk",
+        "Strategies: boy-scout rule, debt budget per sprint, strangler fig, big rewrite (and why it usually fails)",
+        "Tracking debt: ADRs, debt register, fitness functions",
+        "Legacy-to-new migrations as a debt paydown strategy"
+      ],
+      "pitfalls": [
+        "\"Refactoring sprint\" with no measurable outcome",
+        "Rewriting stable code nobody touches"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Run a hotspot analysis on any git repo (git log --format=format: --name-only | sort | uniq -c | sort -rn | head) and pick one hotspot. Write a 1-page business case for paying down its debt."
+      },
+      "interviewQ": "How do you convince product to prioritise tech debt?",
+      "onTheJob": [
+        "Convincing product to fund a refactor",
+        "Choosing which debt to pay first"
+      ]
+    },
+    {
+      "id": "lead-mentoring",
+      "week": 18,
+      "phase": 2,
+      "type": "lesson",
+      "track": "lead",
+      "title": "Mentoring, feedback & delegation",
+      "theme": "A climbing instructor — sets the route, holds the rope, lets you do the climbing",
+      "objectives": [
+        "Mentor vs coach vs sponsor",
+        "Give feedback that lands",
+        "Delegate for growth"
+      ],
+      "mustCover": [
+        "Mentoring (advice), coaching (questions), sponsoring (opportunities)",
+        "Feedback models: SBI (situation-behaviour-impact); timely, specific, private for criticism",
+        "Delegation levels (tell → sell → consult → agree → advise → inquire → delegate)",
+        "Pairing and ensemble programming as teaching; pairing with AI vs humans",
+        "Growing juniors in the AI era: making them reason, not just prompt",
+        "Psychological safety"
+      ],
+      "pitfalls": [
+        "Taking the hard tickets yourself forever",
+        "Feedback sandwiches that bury the message"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Write SBI feedback for two scenarios Claude gives (one positive, one difficult), and a 6-week growth plan for a junior who relies heavily on AI-generated code."
+      },
+      "interviewQ": "A junior keeps submitting AI-written code they can't explain. What do you do?",
+      "onTheJob": [
+        "A junior who submits AI-written code they can't explain",
+        "Delegating work you could do faster yourself"
+      ]
+    },
+    {
+      "id": "lead-writing",
+      "week": 18,
+      "phase": 2,
+      "type": "lesson",
+      "track": "lead",
+      "title": "Technical writing & influence",
+      "theme": "A lighthouse keeper — clear signals, so ships steer themselves",
+      "objectives": [
+        "Write design docs/RFCs that get decisions made",
+        "Explain technical trade-offs to non-engineers",
+        "Influence without authority"
+      ],
+      "mustCover": [
+        "Design doc structure: context, goals/non-goals, proposal, alternatives, risks, rollout",
+        "Bottom line up front; one idea per paragraph; diagrams",
+        "Audience: exec summary vs engineering detail",
+        "Pre-wiring decisions; disagree-and-commit",
+        "Explaining risk and cost in GBP and customer terms",
+        "Saying no with options"
+      ],
+      "pitfalls": [
+        "A 20-page doc with the decision on page 17",
+        "Jargon to non-technical stakeholders"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Write a one-page RFC for \"introduce a distributed cache\" (or a real decision you care about), plus a 5-sentence version for the CEO."
+      },
+      "interviewQ": "How do you explain a serious technical risk to a CEO in two minutes?",
+      "onTheJob": [
+        "Getting a design approved",
+        "Explaining a technical risk to non-technical leadership"
+      ]
+    },
+    {
+      "id": "lead-staff-path",
+      "week": 18,
+      "phase": 2,
+      "type": "lesson",
+      "track": "lead",
+      "title": "Senior → Staff: scope, impact & glue work",
+      "theme": "Moving from playing the instrument to arranging for the orchestra",
+      "objectives": [
+        "Understand the staff+ archetypes",
+        "Choose high-leverage work",
+        "Make impact visible"
+      ],
+      "mustCover": [
+        "Archetypes: tech lead, architect, solver, right hand (Will Larson)",
+        "Scope: team → multi-team → org; leverage over output",
+        "Glue work: valuable, often invisible — make it visible and recognised",
+        "Picking problems: what's important, urgent, and only you can do",
+        "Brag documents and promotion packets",
+        "Staying technical: hands-on time, reading code, prototypes"
+      ],
+      "pitfalls": [
+        "Being the best coder and the bottleneck",
+        "Doing glue work that nobody sees"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Write a brag document draft covering your last 3 months of work, framed around impact and leverage rather than tasks."
+      },
+      "interviewQ": "You're asked to lead a cross-team change with no authority over the other teams. How do you get it done, and what does that say about the step from senior to staff?",
+      "onTheJob": [
+        "Spending all your time on glue work nobody sees",
+        "Choosing what to work on next quarter"
+      ]
+    },
+    {
+      "id": "boss-18",
+      "week": 18,
+      "phase": 2,
+      "type": "boss",
+      "track": "boss",
+      "title": "Boss 18: The Staff Loop",
+      "theme": "The final interview panel — four rooms, four interviewers",
+      "objectives": [
+        "Pass a staff-level interview loop"
+      ],
+      "mustCover": [
+        "All of Phase 2"
+      ],
+      "pitfalls": [],
+      "exercise": {
+        "type": "design",
+        "prompt": "Four rounds in one session: (1) system design: an AI-assisted evidence review platform with RAG, agents and evals; (2) infra: its Terraform layout, environments and pipeline; (3) delivery: slice and forecast the first quarter; (4) leadership: a behavioural question on pushing back and on growing someone. Practical /40 across the rounds."
+      },
+      "interviewQ": "Why are you ready for a staff role?",
+      "onTheJob": [
+        "A full staff-level interview loop",
+        "Switching between design, delivery and leadership"
+      ]
+    }
+  ],
+  "bonus": [
+    {
+      "id": "bonus-graphql",
+      "week": 13,
+      "type": "lesson",
+      "track": "arch",
+      "title": "GraphQL deep dive (resolvers, N+1, DataLoader)",
+      "theme": "Buffet vs set menu",
+      "objectives": [
+        "Compare to REST",
+        "Solve N+1 with DataLoader"
+      ],
+      "mustCover": [
+        "Schema, resolvers, DataLoader batching, persisted queries, authorisation per field, complexity limits"
+      ],
+      "pitfalls": [
+        "Unbounded query depth"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design a GraphQL schema for a blog (posts, authors, comments) and show where N+1 queries appear and how DataLoader fixes them."
+      },
+      "interviewQ": "When is GraphQL a better fit than REST?"
+    },
+    {
+      "id": "bonus-realtime",
+      "week": 13,
+      "type": "lesson",
+      "track": "dist",
+      "title": "Realtime: WebSockets, SSE, SignalR & push",
+      "theme": "Walkie-talkies vs a radio broadcast",
+      "objectives": [
+        "Choose a realtime transport",
+        "Scale connections"
+      ],
+      "mustCover": [
+        "Polling vs long polling vs SSE vs WebSockets",
+        "Backplanes, sticky sessions, API Gateway WebSockets",
+        "Push-to-invalidate vs push-the-data"
+      ],
+      "pitfalls": [
+        "Sending full data over pushes and leaking tenants"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Compare polling, SSE, WebSockets and SignalR for a live dashboard, then design how your choice scales to 10× connections."
+      },
+      "interviewQ": "How would you add live updates to a dashboard?"
+    },
+    {
+      "id": "bonus-kubernetes",
+      "week": 13,
+      "type": "lesson",
+      "track": "delivery",
+      "title": "Kubernetes fundamentals",
+      "theme": "A shipping port's harbour master",
+      "objectives": [
+        "Know pods, deployments, services, ingress"
+      ],
+      "mustCover": [
+        "Control loop, pods, ReplicaSets, Deployments, Services, Ingress, ConfigMaps/Secrets, probes, HPA",
+        "EKS vs ECS trade-off"
+      ],
+      "pitfalls": [
+        "No resource requests/limits"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Write Kubernetes manifests for a .NET API with readiness/liveness probes, resource requests/limits and an HPA."
+      },
+      "interviewQ": "ECS or EKS — how do you choose?"
+    },
+    {
+      "id": "bonus-dr-multiregion",
+      "week": 13,
+      "type": "lesson",
+      "track": "aws",
+      "title": "Multi-region & disaster recovery",
+      "theme": "Twin cities with a bridge",
+      "objectives": [
+        "Design active-passive and active-active"
+      ],
+      "mustCover": [
+        "Route 53 failover, Aurora Global Database, S3 CRR, data residency (UK/EU)",
+        "RPO/RTO testing, game days"
+      ],
+      "pitfalls": [
+        "Untested DR plans"
+      ],
+      "exercise": {
+        "type": "design",
+        "prompt": "Design disaster recovery for a SaaS in eu-west-2 with a UK data-residency constraint: RPO/RTO targets, strategy, and how you'd test it."
+      },
+      "interviewQ": "How do you test a DR plan?"
+    },
+    {
+      "id": "bonus-data-structures",
+      "week": 13,
+      "type": "lesson",
+      "track": "dist",
+      "title": "Probabilistic data structures & algorithms seniors use",
+      "theme": "A bouncer with a fuzzy memory",
+      "objectives": [
+        "Know Bloom filters, HyperLogLog, consistent hashing, tries"
+      ],
+      "mustCover": [
+        "Big-O refresher with real examples",
+        "Bloom filters, HyperLogLog, count-min sketch",
+        "Heaps for top-K, LRU via hashmap + linked list"
+      ],
+      "pitfalls": [
+        "False positive rates misunderstood"
+      ],
+      "exercise": {
+        "type": "code",
+        "prompt": "Implement an LRU cache in TS with O(1) get/put and tests."
+      },
+      "interviewQ": "Implement an LRU cache."
+    }
+  ],
+  "phases": [
+    {
+      "id": 1,
+      "name": "Senior Foundations",
+      "weeks": "1-12"
+    },
+    {
+      "id": 2,
+      "name": "Staff Toolkit",
+      "weeks": "13-18"
+    }
+  ]
+}

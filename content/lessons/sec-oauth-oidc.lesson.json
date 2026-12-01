@@ -1,0 +1,85 @@
+{
+  "oneLiner": "OAuth hands your app a key card that opens specific doors, OpenID Connect adds the passport check at reception, and your API should only ever accept the key card, never the passport.",
+  "onTheJob": [
+    {
+      "title": "Three clients, one tenant, no clear flow",
+      "story": "You're adding a nightly export Lambda and an internal CLI next to the Next.js dashboard, and all three need to call the orders API. Someone suggests reusing the dashboard's login for everything. The Lambda has no user and the CLI has no browser form, so each needs a different flow, and picking wrong means shipping a client secret to a browser or a password prompt into a script."
+    },
+    {
+      "title": "The API says 401 to a token that looks fine",
+      "story": "The dashboard shows a valid, unexpired JWT in the network tab, yet the API returns 401 after audience validation is switched on in production. Nobody can say why, because the same token worked in staging. The answer is in two claims, `aud` and `scope`, and in which token the frontend actually grabbed."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**The problem.** Your orders dashboard needs to call the orders API as a specific user. The dashboard must not hold the user's password, and the API must not trust whatever the browser says. So the user logs in at a separate login provider (Auth0), and the dashboard gets a limited, short-lived pass to carry. That arrangement is **OAuth 2.0**: a standard for handing out limited access without sharing passwords.\n\nThink of a hotel. Reception checks your passport once. Then you get a key card that opens room 412 and the gym, not the staff office, and it dies at checkout.\n\n**The four roles.** Every OAuth conversation has the same four actors.\n\n| Role | Hotel | Your system |\n|---|---|---|\n| Resource owner | The guest, who owns the booking | The user, who owns their orders |\n| Client | An assistant carrying the guest's card | The Next.js app, the Lambda, the CLI |\n| Authorization server | Reception | Auth0 |\n| Resource server | The doors | Your orders API |\n\n**Authentication vs authorisation.** Authentication answers 'who are you?'. Authorisation answers 'what may you do?'. Reception checking your passport is authentication. The key card, which says which doors open, is authorisation. A key card doesn't have to carry your name at all. OAuth only does the authorisation half. **OpenID Connect (OIDC)** is a thin layer on top that adds the authentication half.\n\n**Tokens.** A token is just a string the authorization server gives you to show later. There are three kinds.\n\n| Token | Hotel | Who reads it | Lives for |\n|---|---|---|---|\n| Access token | The key card | The API | Minutes |\n| ID token | A receipt: 'Ana checked in at 14:02' | The client app | Read once at login |\n| Refresh token | A slip that gets you a new card without showing your passport again | Only the authorization server | Days or weeks |\n\nAccess tokens are **bearer** tokens: whoever holds the card can open the door. If a malicious script runs on your page (that's **XSS**, cross-site scripting), it can read anything in `localStorage` and copy the card. Where you keep tokens matters.\n\n**Inside a token.** Most tokens are a **JWT** (JSON Web Token): a signed block of JSON. Each fact inside is a **claim**. The signature proves the provider wrote it and nobody edited it.\n\n| Claim | Access token | ID token |\n|---|---|---|\n| `iss` (issuer: who made it) | `https://login.example.com/` | `https://login.example.com/` |\n| `sub` (subject: which user) | `u_7f3a` | `u_7f3a` |\n| `aud` (audience: who it's for) | `https://api.example.com` | `orders-web` (the app's client ID) |\n| `scope` | `read:orders` | not present |\n| `email` | not present | `ana@example.com` |\n\n**Scope and audience.** A **scope** is one named permission the card carries, like `read:orders`. The **audience** is which API the card is for, like a card coded for this hotel only. An API must refuse any token whose `aud` isn't itself.\n\nHere's what your API sees:\n\n| Token sent | `aud` | Is it my audience? | Result |\n|---|---|---|---|\n| Access token | `https://api.example.com` | Yes | 200 |\n| ID token | `orders-web` | No | 401 |"
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Two terms first. The **front channel** is the browser being redirected around: anything in a URL, visible to the user, history and logs. The **back channel** is a direct server-to-server HTTPS call that the browser never sees.\n\n**Authorization Code + PKCE.** This is the flow for SPAs, native apps and web apps. It never puts a token in a URL. It puts a one-time **code** there, then swaps the code for tokens on the back channel.\n\n1. The app makes a random `state`, a random `nonce`, and a random secret called the `code_verifier`. It hashes the verifier with SHA-256 to get the `code_challenge`.\n2. It redirects the browser to Auth0's `/authorize` with those values, plus `scope` and `audience`.\n3. The user logs in at Auth0.\n4. Auth0 redirects back to the app with `?code=...&state=...`.\n5. The app checks that `state` is exactly what it sent.\n6. The app POSTs the code and the original `code_verifier` to `/oauth/token`. Auth0 hashes the verifier, compares it to the challenge from step 2, and only then returns tokens.\n\n**PKCE** (Proof Key for Code Exchange, said 'pixie') is the verifier/challenge pair. A browser or phone app can't keep a client secret, so anyone who steals the code from the redirect could swap it for tokens. With PKCE the thief has the code but not the verifier. Use it for every client now, including server-rendered ones.\n\n**State.** The `state` value is a random string you send out and must get back unchanged. Without it, an attacker can trick a victim's browser into completing the attacker's login response, which logs the victim into the attacker's account. That attack is **CSRF** (cross-site request forgery: a request the user didn't mean to make, sent from another site). Checking `state` kills it.\n\n**Client Credentials.** For machine-to-machine (M2M) calls with no user. The Lambda POSTs its `client_id` and `client_secret` to `/oauth/token` and gets an access token with scopes. There's no ID token and no refresh token, because there's no one to identify and the client can just ask again. Cache the token until shortly before `exp`.\n\n**CLI and devices.** A CLI can't host a login form. The **device authorization flow** shows the user a short code and a URL. They open it in any browser, log in, and the CLI polls until Auth0 hands it tokens.\n\n**Why Implicit and ROPC are deprecated.**\n\n- **Implicit** returned the access token straight in the URL after redirect. It landed in browser history, logs, referrer headers and any script on the page. It existed because browsers couldn't call the token endpoint cross-origin. They can now, so code + PKCE replaced it.\n- **ROPC** (Resource Owner Password Credentials) has the app collect the username and password and post them to Auth0. The app sees the password, and MFA, SSO and passkeys stop working. It defeats the entire point of OAuth.\n\n**OIDC adds identity.** Plain OAuth never says who logged in. OIDC fixes that with three standard scopes:\n\n- `openid`: required. It switches on OIDC and gets you an **ID token**.\n- `profile`: name, picture and similar.\n- `email`: email address and whether it's verified.\n\nThe ID token is a JWT for the client. The client validates its signature, `iss`, `aud` (must be its own client ID), `exp` and the `nonce`. The **nonce** is a random value sent in step 2 that must reappear inside the ID token. It ties that ID token to this login attempt, so a stolen older one can't be replayed. `state` protects the redirect round-trip, `nonce` protects the ID token.\n\nThe **userinfo endpoint** is an API on Auth0. Call it with the access token and it returns profile claims fresh, useful when you keep the ID token slim.\n\n**Refresh token rotation.** Access tokens live for minutes so a leak is short-lived. The refresh token (in Auth0, ask for the `offline_access` scope) quietly gets new ones. But it lives long, so it's the juiciest thing to steal. **Rotation** fixes that: every time you use a refresh token you get a new one back, and the old one dies. If an old one is ever presented again, someone has a copy. Auth0 sees the reuse and revokes the whole chain, forcing a fresh login.\n\n**Picking the flow.**\n\n| Client | Flow | Where tokens live |\n|---|---|---|\n| Next.js with the Auth0 SDK | Code + PKCE | Server-side session cookie, never JS |\n| Pure SPA, no server | Code + PKCE | In memory, with refresh rotation |\n| Mobile or desktop app | Code + PKCE in the system browser | OS secure storage |\n| Lambda, ECS task, Step Functions | Client Credentials | In memory, cached until near `exp` |\n| CLI | Device authorization | OS keychain or a protected file |"
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use OAuth/OIDC:**\n\n- More than one kind of client calls the same API: web, mobile, a service, a CLI.\n- Customers want to sign in with their own company login (single sign-on, SSO). In B2B SaaS this comes up quickly.\n- You need different permissions per client or per API, not one all-powerful key.\n- You don't want to own passwords, MFA, password resets and breach response.\n\n**When something simpler is enough:**\n\n- One server-rendered web app talking to its own database. A normal session cookie is fine.\n- One internal service calling another inside a private network, with a rotated secret in Secrets Manager. An API key may be all you need. Client Credentials adds value once you want scopes, expiry and one central place to revoke.\n- Never build your own authorization server. Use Auth0, Cognito or similar. Writing your own token endpoint is how subtle security bugs get shipped.\n\n**What seniors argue about:**\n\n- **Tokens in the browser vs a BFF.** A BFF (backend for frontend) is a small server layer between the browser and your APIs. It holds the tokens and the browser only has a session cookie. It's safer against XSS, but it's one more thing to run. Next.js route handlers make it cheap.\n- **JWT vs opaque tokens.** A JWT can be checked offline with the provider's public keys, so it's fast, but you can't revoke it before `exp`. An opaque token is a random string the API checks by calling the provider (**introspection**). That's revocable but adds a network hop. Short lifetimes plus rotation is the usual compromise.\n- **Scopes vs permissions.** A scope says what the app may do on the user's behalf. It doesn't say what this particular user may do. Per-user rules (can Ana refund order 8812?) belong in your API's own policy, backed by roles or permissions."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B ordering platform has a Next.js dashboard, a .NET 10 API on ECS, and Auth0. In staging, audience validation was left off, so the API accepted any validly signed token. A frontend dev wired the dashboard to send the ID token, because `useUser()` exposed it and it had Ana's email in it. It worked everywhere.\n\nThen security hardening turned on issuer and audience validation in production. Every call returned 401 at once. The token looked fine in DevTools: signed, unexpired, right issuer. Decoding it locally (never paste production tokens into a public decoder site) showed `aud: orders-web`. That's the dashboard's own client ID, not the API's.\n\nThe fix had three parts. First, the Auth0 config asks for `audience=https://api.example.com`. Without an audience, Auth0 issues an access token that's only good for its own userinfo endpoint, which is another classic cause of this 401. Second, the browser stopped touching tokens at all. It calls a Next.js route handler with its session cookie, and the handler pulls the access token from the server-side session and forwards it. Third, the API requires the `read:orders` permission for the orders endpoints, so a token for some other API fails even if it's validly signed.\n\nThe same week, a nightly export Lambda started failing with 429s from Auth0. It was requesting a fresh Client Credentials token on every invocation and hitting the M2M rate limit. Caching the token until about a minute before `exp` fixed it."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Sending the ID token to an API.** It's addressed to the client, with the client's ID as `aud`. The API should reject it, and if it accepts it, anyone who can get an ID token for any app on your tenant can call you.\n- **Tokens in `localStorage` in an SPA.** Any XSS can read them and the attacker keeps the card. Prefer a server-side session (BFF) or in-memory tokens with refresh rotation.\n- **Validating only the signature.** A valid signature proves Auth0 issued it, not that it's for you. Always check `iss`, `aud`, `exp` and the needed scope or permission.\n- **Skipping `state` or `nonce` checks.** The flow still works, which is exactly why this gets missed. It's also exactly the hole CSRF and replay attacks use.\n- **Forgetting `audience` in the authorize request.** You get a token for userinfo, not your API, and you debug a 401 for an hour.\n- **A client secret in a SPA or mobile app.** Anything shipped to a device is public. Public clients use PKCE and no secret.\n- **Copying an old tutorial that uses Implicit or ROPC.** Both are deprecated for good reasons.\n- **Treating scope as user permission.** Scope limits the client. It doesn't replace per-user authorisation in your API.\n- **Loose redirect URIs.** Wildcards or open callback URLs let attackers steal codes. Register exact URLs.\n- **Logging tokens.** Bearer means anyone who reads the log can use them. Strip `Authorization` headers from logs."
+    }
+  ],
+  "code": [
+    {
+      "file": "orders-client.ts",
+      "lang": "ts",
+      "caption": "before: the browser keeps the ID token in localStorage and sends it to the API",
+      "source": "// orders-client.ts — runs in the browser\nconst idToken = localStorage.getItem('id_token');\n\nexport async function getOrders() {\n  const res = await fetch('https://api.example.com/orders', {\n    headers: { Authorization: `Bearer ${idToken}` },\n  });\n  if (!res.ok) throw new Error('Orders request failed');\n  return res.json();\n}",
+      "bad": [
+        2,
+        6
+      ],
+      "good": []
+    },
+    {
+      "file": "lib/auth0.ts",
+      "lang": "ts",
+      "caption": "after (1/3): ask Auth0 for the API's audience; tokens stay in the server-side session",
+      "source": "import { Auth0Client } from '@auth0/nextjs-auth0/server';\n\nexport const auth0 = new Auth0Client({\n  authorizationParameters: {\n    audience: process.env.AUTH0_AUDIENCE,\n    scope: 'openid profile email offline_access read:orders',\n  },\n});",
+      "bad": [],
+      "good": [
+        5,
+        6
+      ]
+    },
+    {
+      "file": "app/api/orders/route.ts",
+      "lang": "ts",
+      "caption": "after (2/3): a route handler forwards the access token; the browser only has a session cookie",
+      "source": "import { NextResponse } from 'next/server';\nimport { auth0 } from '@/lib/auth0';\n\nexport async function GET() {\n  const { token } = await auth0.getAccessToken();\n  const res = await fetch(`${process.env.API_URL}/orders`, {\n    headers: { Authorization: `Bearer ${token}` },\n  });\n  return NextResponse.json(await res.json(), { status: res.status });\n}",
+      "bad": [],
+      "good": [
+        5,
+        7
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after (3/3): the API checks issuer, audience and permission, so an ID token fails at aud",
+      "source": "builder.Services\n    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(options =>\n    {\n        options.Authority = \"https://login.example.com/\";\n        options.Audience = \"https://api.example.com\";\n    });\n\nbuilder.Services.AddAuthorizationBuilder()\n    .AddPolicy(\"orders:read\", policy =>\n        policy.RequireClaim(\"permissions\", \"read:orders\"));\n\napp.MapGet(\"/orders\", GetOrders).RequireAuthorization(\"orders:read\");",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        10,
+        11,
+        13
+      ]
+    }
+  ],
+  "soundbite": "The ID token is addressed to the client app: it proves who logged in, and its audience is the app, so an API shouldn't accept it. The frontend should send the access token issued for the API's audience, and the API should validate signature, issuer, audience and the required scope or permission."
+}

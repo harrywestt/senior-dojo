@@ -1,0 +1,92 @@
+{
+  "oneLiner": "Review a saved plan, apply that exact file through a short-lived, per-environment role, and let only one run touch state at a time.",
+  "onTheJob": [
+    {
+      "title": "The apply that wasn't the plan",
+      "story": "A PR for a small security-group change gets approved on Monday. It merges on Wednesday, after someone else's PR changed a shared module. The merge pipeline re-plans from scratch and applies with `-auto-approve`, and the extra change nobody read goes straight to prod. Two weeks later you're asked 'who approved that?' and the honest answer is 'nobody, we approved something similar'."
+    },
+    {
+      "title": "The provider bump that touched everything",
+      "story": "Renovate opens a PR bumping the AWS provider by a major version. It looks like a one-line change in `versions.tf`. The plan on dev shows 40 in-place updates because a default changed. If you merge on green checks, that plan lands on prod, and you find out which defaults changed from a customer. You need a repeatable way to upgrade and read the diff."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Every idea in this lesson sits on seven small ideas. Here they are with tiny examples.\n\n**Plan vs apply.** `terraform plan` compares three things: your code, Terraform's record of what it built (the *state*), and what really exists in AWS. It prints the difference and changes nothing. `terraform apply` makes those changes.\n\n| In code | In state | Plan says |\n|---|---|---|\n| `instance_class = \"db.r6g.large\"` | `db.r6g.medium` | `~ update in-place: medium -> large` |\n| bucket `exports` | (nothing) | `+ create` |\n| (block deleted) | bucket `old-exports` | `- destroy` |\n\n**State and the lock.** The state is a file, usually in S3, that maps each resource block to a real thing in AWS. If two runs write it at once, it can be corrupted. So Terraform takes a *lock* (a 'someone is using this' marker) before it writes. A second run fails with `Error acquiring the state lock` and the ID of the holder. That error means the lock is doing its job. (This is mutual exclusion: one holder at a time.)\n\n**A saved plan.** `terraform plan -out=tfplan` writes the plan to a file. `terraform apply tfplan` applies exactly that file and does not re-plan. If the state has changed since, Terraform refuses with 'Saved plan is stale'.\n\n| Command | What gets applied |\n|---|---|\n| `terraform apply` | whatever a fresh plan finds right now |\n| `terraform apply tfplan` | only what was in the file you reviewed |\n\n**Short-lived credentials (OIDC).** A static AWS key in a CI secret is a password that never expires. With OIDC (OpenID Connect), the CI provider signs a token that says 'I am repo X, running environment prod'. AWS checks the signature and your conditions, then hands back credentials that last about an hour. There is nothing to rotate or leak.\n\n**The lock file.** `.terraform.lock.hcl` records the exact provider versions and checksums your project uses. Commit it. Without it, every machine picks 'the newest version that fits `~> 5.0`', so your laptop and CI can disagree.\n\n**Lifecycle block.** A `lifecycle { ... }` block sits inside a resource and changes how Terraform treats that one resource: whether it may be destroyed, which changes it ignores, and in what order it replaces it.\n\n**Import.** You made a bucket by clicking in the console ('ClickOps'). Terraform doesn't know it exists. *Import* tells it: 'the real thing with this ID is this resource block'. Afterwards the plan can manage it.\n\n| AWS has | Code has | State has | Result |\n|---|---|---|---|\n| bucket `exports` | block `aws_s3_bucket.exports` | nothing | plan wants to **create** (and fails: name taken) |\n| bucket `exports` | block `aws_s3_bucket.exports` | linked by import | plan shows only real differences |"
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Think of air traffic control. One runway (the state), one aircraft cleared at a time, and the clearance is for a specific flight plan, not 'whatever the pilot feels like'.\n\n**The pipeline shape.**\n\n- **On the PR:** run `plan` with a *read-only* role. Post the output as a comment. This is early feedback and applies nothing.\n- **On merge:** run `plan -out=tfplan` against the merge commit. Upload `tfplan` as an artefact.\n- **Approval gate (prod only):** the job waits on a protected environment. The approver reads the plan from that artefact.\n- **Apply job:** downloads the same artefact and runs `terraform apply tfplan`. It never plans.\n\nWhy plan again on merge? Between PR approval and merge, `main` can move. The plan that matters is the one for the commit you are about to ship. Some teams also fail the pipeline if the merge plan differs from the PR plan. That is stricter, and a trade-off: more safety, more reruns.\n\nTreat the plan file as sensitive. It can contain secret values from state.\n\n**OIDC and roles.** Create one IAM role per environment. The trust policy checks the token's `sub` claim (who is calling) and `aud` (who the token is for). Prod's role trusts only `environment:prod`. The plan role is read-only, so even a malicious PR that edits the workflow can't change anything. Because the `prod` environment requires manual approval, a job can only get prod credentials after a human says yes.\n\n**Concurrency.** Two applies racing is the runway problem. Use the CI's own queue (in GitHub Actions, a `concurrency` group per environment with `cancel-in-progress: false`) so runs wait their turn. Never cancel an apply mid-flight: it can leave resources half-created and the state out of step. Add `-lock-timeout=5m` so Terraform waits for the state lock instead of failing at once.\n\nIf you do see a locked-state error, find out who holds it first. If a runner crashed, `terraform force-unlock <ID>` is fine. If an apply is still running, forcing the unlock is how you corrupt state.\n\n**Upgrading providers and Terraform.**\n\n1. Change the version constraint in a branch.\n2. Run `terraform init -upgrade`. This rewrites `.terraform.lock.hcl`.\n3. Read the provider changelog and upgrade guide for breaking changes and changed defaults.\n4. Plan against **every** environment. A pure upgrade should show *no* diff. Any diff is a finding to explain before merging.\n5. Commit the lock file with hashes for every platform you use (`terraform providers lock -platform=linux_amd64 -platform=darwin_arm64`), or CI rejects your laptop's checksums.\n\nPin `required_version` for Terraform itself too. Once a newer version writes the state, older versions can't read it. That's a one-way door, so upgrade dev first.\n\n**Lifecycle arguments.**\n\n- `prevent_destroy = true`: any plan that would destroy this resource errors out. It guards databases and buckets. It only works while the block exists. If someone deletes the whole block, Terraform destroys the resource without complaint.\n- `ignore_changes = [attr]`: Terraform stops comparing that attribute. It is right for values something else legitimately owns, such as storage autoscaling. It is wrong as a way to hide drift (see pitfalls).\n- `create_before_destroy = true`: build the replacement first, then delete the old one. It needs names that don't collide, so use `name_prefix` rather than a fixed `name`.\n- `replace_triggered_by = [other.resource]`: force this resource to be replaced when another one changes or is replaced.\n\n**ClickOps and break-glass.** To adopt an existing resource, write the resource block, add an `import { to = ...  id = ... }` block, and run `plan`. Terraform can draft the code with `-generate-config-out`. Adjust until the plan shows no changes, then merge.\n\nFor emergencies, keep a *break-glass* procedure: a separate, highly privileged role that needs a named approver, is time-boxed, and fires an alert when used. Afterwards you must reconcile. The next plan will show the drift. Either codify the console change or revert it, and write down why."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals you need this:**\n\n- Anyone runs `terraform apply` from a laptop against prod.\n- CI holds `AWS_ACCESS_KEY_ID` as a secret.\n- Your merge workflow runs `apply -auto-approve`.\n- Two people ever said 'did you just apply?' in chat.\n- Provider versions float because `.terraform.lock.hcl` is gitignored.\n\n**The simpler version that is often enough.** A small team with one environment doesn't need a custom pipeline. A hosted runner such as HCP Terraform, Atlantis or Spacelift gives you plan comments, locking and approval out of the box. Rolling your own on GitHub Actions is fine when you want OIDC into several AWS accounts and full control, but you then own every safety property yourself.\n\n**What seniors argue about:**\n\n- **Auto-apply on dev, gate on prod.** Gating everything slows people down. Gating nothing is a gamble. Most teams gate where a mistake costs money or data.\n- **One workflow per environment, or a matrix.** A shared reusable workflow keeps the logic in one place. Separate triggers and roles per environment keep blast radius small. You usually want both.\n- **`ignore_changes` vs fixing the code.** If autoscaling owns a value, ignore it narrowly. If a person keeps clicking a value, fix the process.\n- **`prevent_destroy` everywhere?** It also blocks legitimate teardown of ephemeral stacks, so put it on stateful resources only.\n- **Re-plan on merge or trust the PR plan.** Covered above. Know which one you chose and why."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking platform runs three environments: dev, staging, prod. Each has its own state, its own IAM role, and its own `environment` in GitHub. The PR workflow plans all three with a read-only role and comments the diffs. The merge workflow plans prod with `-out`, uploads the file, and stops at the `prod` approval gate. The apply job downloads that artefact and runs `terraform apply tfplan`.\n\nOne Tuesday, two PRs merge four minutes apart. The first run plans, waits for approval, and applies. The second run was queued by the `concurrency` group, so it waits. When it eventually plans, it sees the first change already in state, and its approver reads a diff that includes it. Had the second run planned *before* the first applied, Terraform would have refused its plan as stale. Either way, nothing unreviewed reaches prod.\n\nThe next week, Renovate bumps the AWS provider. The engineer runs `init -upgrade`, reads the upgrade guide, and plans all three environments. Staging shows 12 in-place updates from a changed default. They set the argument explicitly in the shared module so the diff disappears, then merge. Dev goes first, prod last.\n\nA month later, an on-call engineer uses the break-glass role to raise an RDS instance class during an incident. The alert fires, the approver is on record, and the next morning's plan shows the drift. The team updates `instance_class` in code, and the plan goes back to zero diff.\n\nWhen you read a pipeline, ask one question of the apply job: does it **download a plan** or **create one**? Everything else in the safety story depends on that."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Applying a fresh plan instead of the reviewed one.** `apply -auto-approve` after merge reviews nothing. Save the plan, gate on it, apply the file.\n- **Static AWS keys in CI.** They never expire and can be copied out of logs or forks. Use OIDC with per-environment roles and a trust policy that pins the `sub` claim.\n- **One role for plan and apply.** A PR that edits the workflow could then change prod. Plan roles must be read-only.\n- **`cancel-in-progress: true` on apply jobs.** Cancelling mid-apply can leave half-built resources. Queue, don't cancel.\n- **`force-unlock` without checking the holder.** If an apply is still running, you have just opened the runway to two aircraft.\n- **`ignore_changes` as a permanent drift silencer.** `ignore_changes = all`, or ignoring an attribute because 'it keeps showing in the plan', hides real divergence. Ignore narrowly, with a comment saying who owns the value.\n- **Gitignoring the lock file.** Then provider versions float between laptops and CI, and upgrades happen by accident.\n- **Upgrading providers without planning every environment.** A changed default shows up as a diff in some environments and not others.\n- **Relying on `prevent_destroy` alone.** Deleting the resource block bypasses it. Pair it with code review rules and cloud-side deletion protection.\n- **Leaving break-glass changes unreconciled.** The next unrelated apply either reverts the fix or fails mysteriously."
+    }
+  ],
+  "code": [
+    {
+      "file": "apply-prod.sh",
+      "lang": "bash",
+      "caption": "before: the merge job plans again, so it applies something nobody reviewed",
+      "source": "# job: apply (runs on merge to main)\nset -euo pipefail\ncd infra/prod\nterraform init -input=false\n# plans again, against whatever main and AWS look like right now\nterraform apply -auto-approve -input=false\n# nothing ties this to what the reviewer read on the PR",
+      "bad": [
+        6
+      ],
+      "good": []
+    },
+    {
+      "file": "apply-prod.sh",
+      "lang": "bash",
+      "caption": "after: plan once, approve that file, apply that file",
+      "source": "# workflow: apply-prod (on merge to main)\n# job 1: plan, on the merge commit\nterraform plan -input=false -lock-timeout=5m -out=tfplan\nterraform show -no-color tfplan > plan.txt   # shown to the approver\n# upload tfplan as an artefact keyed to github.sha\n\n# job 2: apply, environment 'prod', waits for a human\n# download the same artefact, then:\nterraform init -input=false\nterraform apply -input=false -lock-timeout=5m tfplan",
+      "bad": [],
+      "good": [
+        3,
+        10
+      ]
+    },
+    {
+      "file": "database.tf",
+      "lang": "hcl",
+      "caption": "before: ignore_changes = all silences every kind of drift",
+      "source": "resource \"aws_db_instance\" \"orders\" {\n  identifier     = \"orders-prod\"\n  engine         = \"postgres\"\n  instance_class = \"db.r6g.large\"\n  # ...\n  lifecycle {\n    ignore_changes = all   # 'stop the noise in the plan'\n  }\n}",
+      "bad": [
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "database.tf",
+      "lang": "hcl",
+      "caption": "after: protect the database, ignore only the attribute autoscaling owns",
+      "source": "resource \"aws_db_instance\" \"orders\" {\n  identifier     = \"orders-prod\"\n  engine         = \"postgres\"\n  instance_class = \"db.r6g.large\"\n  # ...\n  lifecycle {\n    prevent_destroy = true\n    # storage autoscaling grows allocated_storage outside Terraform\n    ignore_changes  = [allocated_storage]\n  }\n}",
+      "bad": [],
+      "good": [
+        7,
+        9
+      ]
+    },
+    {
+      "file": "oidc-prod-role.tf",
+      "lang": "hcl",
+      "caption": "after: the prod role only trusts jobs running in the prod environment",
+      "source": "data \"aws_iam_policy_document\" \"prod_trust\" {\n  statement {\n    actions = [\"sts:AssumeRoleWithWebIdentity\"]\n    principals {\n      type        = \"Federated\"\n      identifiers = [aws_iam_openid_connect_provider.github.arn]\n    }\n    condition {\n      test     = \"StringEquals\"\n      variable = \"token.actions.githubusercontent.com:sub\"\n      values   = [\"repo:acme-co/platform-infra:environment:prod\"]\n    }\n  }\n}",
+      "bad": [],
+      "good": [
+        9,
+        10,
+        11
+      ]
+    }
+  ],
+  "soundbite": "I save the plan with `plan -out`, put that exact file in front of the approver, and the apply job runs `apply tfplan` rather than planning again, so Terraform refuses anything that has drifted since. Credentials come from OIDC into a per-environment role, and a concurrency group keeps one run on the state at a time."
+}

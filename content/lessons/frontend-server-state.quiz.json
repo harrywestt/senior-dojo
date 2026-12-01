@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Yesterday's Edition",
+    "taunt": "Your readers trust my headlines. Shame the wire changed an hour ago and nobody stopped the presses."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "A support agent cancels an order. The network tab shows the orders query refetching, and the fresh response says \"Cancelled\". The row on screen still says \"Open\" until a full page reload. Click the line that causes it.",
+      "code": {
+        "file": "app/customers/[id]/OrderList.tsx",
+        "lang": "tsx",
+        "source": "function OrderList({ customerId }: { customerId: string }) {\n  const { data } = useQuery(ordersQuery(customerId));\n  const [orders, setOrders] = useState(data ?? []);\n\n  const cancel = useMutation({\n    mutationFn: cancelOrder,\n    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['orders'] }),\n  });\n\n  return orders.map(o => <OrderRow key={o.id} order={o} onCancel={() => cancel.mutate(o.id)} />);\n}"
+      },
+      "answerLine": 3,
+      "explanation": "useState only reads its initial value on the first render. After that, the component keeps its own private copy, and later updates to the cache never reach it. The invalidation works and the cache gets the new data, but the list renders from the frozen copy. Render from data directly. If you need derived data, derive it during render or use select. Don't copy server state into client state."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "On the billing page, switching the filter from Unpaid to Paid keeps showing unpaid invoices for about 30 seconds. After that, the list corrects itself. What's the fix?",
+      "code": {
+        "file": "features/billing/queries.ts",
+        "lang": "ts",
+        "source": "export const invoicesQuery = (tenantId: string, status: InvoiceStatus) =>\n  queryOptions({\n    queryKey: ['invoices', tenantId],\n    queryFn: () =>\n      api.get<InvoiceDto[]>(`/invoices?tenant=${tenantId}&status=${status}`),\n    staleTime: 30_000,\n  });"
+      },
+      "options": [
+        "Set staleTime to 0 so the list refetches whenever the filter changes",
+        "Call refetch() in a useEffect that depends on status",
+        "Add status to the key: ['invoices', tenantId, { status }]",
+        "Keep one cached list per tenant and filter by status in select"
+      ],
+      "answer": 2,
+      "explanation": "The key is the cache's address. Every input that changes the query function's result must be in the key. Here Paid and Unpaid share one entry, so the cache hands back whichever was fetched last until it goes stale. With status in the key, each filter gets its own entry. A filter change also becomes a key change, and TanStack Query fetches the new key automatically.",
+      "tempting": "staleTime 0 still serves the wrong cached list first, then refetches. Both filters keep overwriting one shared entry, so you've hidden the bug, not fixed it."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the cache update you'd reach for.",
+      "pairs": [
+        {
+          "left": "Renaming a project; the PATCH response returns the full updated project",
+          "right": "setQueryData with the response for that project's detail key"
+        },
+        {
+          "left": "Placing an order changes totals, stock counts and several lists owned by other features",
+          "right": "invalidateQueries on a broad key prefix and let active queries refetch"
+        },
+        {
+          "left": "Starring an email; users expect the star to light up instantly",
+          "right": "Optimistic update with a snapshot and rollback in onError"
+        },
+        {
+          "left": "Another user books a slot, which changes availability on this user's calendar",
+          "right": "Server push event (e.g. WebSocket) that calls invalidateQueries"
+        }
+      ],
+      "explanation": "If the server hands you the exact new state, write it into the cache with setQueryData. That saves a round trip. If one write ripples into many queries you can't list reliably, invalidate them and let the server recompute. Optimistic updates are for cheap, very likely to succeed actions where the delay is visible. You pay for them with rollback code. A change made by someone else never goes through your mutation. A push notifier tells the client which keys to invalidate, which beats polling every N seconds."
+    },
+    {
+      "type": "order",
+      "prompt": "You're implementing an optimistic toggle on a todo list with useMutation. Put these steps in the order they run.",
+      "items": [
+        "cancelQueries on the list key so an in-flight fetch can't overwrite the change",
+        "Read the current list with getQueryData and keep it as a snapshot",
+        "Write the toggled item into the cache with setQueryData",
+        "Return the snapshot from onMutate as mutation context",
+        "In onError, put the snapshot back with setQueryData",
+        "In onSettled, invalidate the list key to resync with the server"
+      ],
+      "explanation": "First cancel, or a refetch that was already in flight can land after your optimistic write and undo it. Snapshot before you change anything, or you'll have nothing to roll back to. Returning the snapshot from onMutate is how it reaches onError. onError runs before onSettled. onSettled runs on success and on failure, so it's the right place to invalidate and let the server have the final say."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're moving the Next.js app from calling the .NET API directly (Auth0 access token held in the browser) to a backend-for-frontend (BFF) in Next.js server routes. Which are genuine gains? Select all that apply.",
+      "options": [
+        "Access and refresh tokens stay on the server; the browser only holds an HttpOnly session cookie",
+        "The browser talks to one origin, so the .NET API needs no CORS setup for it",
+        "An XSS bug can no longer do anything harmful, because there's no token to steal",
+        "The BFF can combine and reshape .NET responses into what each page needs",
+        "The .NET API can drop its own authorisation checks, since the BFF already did them",
+        "The .NET API can sit in a private network, unreachable from the public internet"
+      ],
+      "answers": [
+        0,
+        1,
+        3,
+        5
+      ],
+      "explanation": "The main win is that tokens never reach JavaScript. An HttpOnly cookie can't be read by script. One origin removes CORS and makes cookies simple, though you now need CSRF protection (SameSite cookies, an anti-forgery header). The BFF is also a natural place to shape data per page, and it lets the API live off the internet. XSS is still dangerous: injected script can call your BFF using the user's cookie. It just can't steal a long-lived token and use it from elsewhere. The API must keep its own authorisation checks. Defence in depth, and the BFF is not the only possible caller."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A receptionist opens the bookings for 23 November. She goes to Settings for two minutes, so the bookings component unmounts, then comes back. What does she see?",
+      "code": {
+        "file": "features/bookings/queries.ts",
+        "lang": "ts",
+        "source": "export const bookingsQuery = (date: string) =>\n  queryOptions({\n    queryKey: ['bookings', date],\n    queryFn: () => fetchBookings(date),\n    staleTime: 60_000,\n    gcTime: 5 * 60_000,\n  });"
+      },
+      "options": [
+        "A loading spinner while the bookings are fetched again from scratch",
+        "Cached bookings appear instantly, and a background refetch fires because they're stale",
+        "Cached bookings appear instantly, with no request until five minutes have passed",
+        "Cached bookings appear, with no refetch until the browser window regains focus"
+      ],
+      "answer": 1,
+      "explanation": "These are two separate clocks. staleTime says how long data counts as fresh. After 60 seconds it's stale, so a new component mounting will trigger a background refetch. gcTime says how long an unused cache entry is kept before it's thrown away. Two minutes is under five, so the entry still exists. She sees the old bookings instantly, and they update when the refetch returns. No spinner.",
+      "tempting": "That reading treats gcTime as 'how long data stays fresh'. gcTime only decides when unused data gets deleted. Freshness is staleTime's job."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Write todosQuery(listId) using queryOptions. Use select to map TodoDto[] to the feature type Todo[]. Then write useToggleTodo(listId): a mutation that flips a todo between OPEN and DONE optimistically, rolls back if the request fails, and resyncs with the server afterwards. Remember that select only shapes what components see. The cache itself holds whatever queryFn returned.",
+    "starter": "import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query';\n\ntype TodoDto = { id: number; title: string; status: 'OPEN' | 'DONE'; updated_at: string };\nexport type Todo = { id: number; title: string; done: boolean };\n\ndeclare function fetchTodos(listId: string): Promise<TodoDto[]>;\ndeclare function setTodoStatus(id: number, status: TodoDto['status']): Promise<TodoDto>;\n\nexport const todoKeys = {\n  // TODO: key factory\n};\n\n// 1. Cached as TodoDto[], exposed to components as Todo[]\nexport const todosQuery = (listId: string) => {\n  // TODO\n};\n\n// 2. Optimistic toggle with rollback, then resync\nexport function useToggleTodo(listId: string) {\n  const queryClient = useQueryClient();\n  // TODO\n}\n",
+    "rubric": [
+      "Query key includes listId and is built from a shared key factory (3)",
+      "select maps TodoDto to Todo (status to done) and the cache keeps the raw DTO (3)",
+      "onMutate awaits cancelQueries for the list key before writing (3)",
+      "Snapshots with getQueryData and writes the toggled item immutably, in DTO shape, with setQueryData (4)",
+      "onError restores the snapshot taken in onMutate, passed through the mutation context (3)",
+      "onSettled invalidates the list key so the server has the final say (2)",
+      "Cache reads and writes are typed via todosQuery(listId).queryKey, with no casts to any (2)"
+    ],
+    "max": 20
+  }
+}

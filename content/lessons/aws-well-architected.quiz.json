@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Subsidence Spectre",
+    "taunt": "The foundations look lovely from the drive. Wait until you open next month's bill."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "The bill is up 40%. Cost Explorer shows 'EC2-Other' up about £1,400, all of it usage type NatGateway-Bytes. The only new workload is this nightly import. What's the fix?",
+      "code": {
+        "file": "TenantImportFunction.cs",
+        "lang": "cs",
+        "source": "// Nightly tenant import. Runs in private subnets (writes to RDS).\n// VPC: one NAT gateway, no VPC endpoints. Reads ~40 TB a month.\npublic async Task Handle(ImportRequest req, ILambdaContext ctx)\n{\n    var pages = _s3.Paginators.ListObjectsV2(\n        new ListObjectsV2Request { BucketName = \"tenant-exports\", Prefix = req.Prefix });\n\n    await foreach (var obj in pages.S3Objects)\n    {\n        using var file = await _s3.GetObjectAsync(\"tenant-exports\", obj.Key);\n        await _importer.ImportAsync(file.ResponseStream, req.TenantId);\n    }\n}"
+      },
+      "options": [
+        "Move the Lambda out of the VPC so S3 calls go straight to the public endpoint",
+        "Add an S3 gateway VPC endpoint to the private route tables so S3 traffic bypasses the NAT",
+        "Raise the Lambda's memory so the import finishes faster and burns fewer NAT hours",
+        "Add a second NAT gateway in another AZ to spread the data across both"
+      ],
+      "answer": 1,
+      "explanation": "Every byte that goes through a NAT gateway is charged as it passes through, at roughly 4–5p per GB. At 40 TB a month that comes to about £1,400. Traffic between your VPC and S3 doesn't need to touch the NAT at all. An S3 gateway endpoint is a route-table entry that sends S3 traffic over AWS's own network. It costs nothing, needs no code change, and that line item drops to near zero.",
+      "tempting": "Taking the Lambda out of the VPC does remove the NAT cost. It also cuts the function off from RDS in the private subnets. The only ways back are a public database or a lot of extra plumbing. The endpoint gets the same saving and loses nothing."
+    },
+    {
+      "type": "spot",
+      "prompt": "CloudWatch storage cost for the dev and prod accounts has grown every month for two years and never levels off. The worker's log group levelled off long ago. Click the line that causes it.",
+      "code": {
+        "file": "logging.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_cloudwatch_log_group\" \"api\" {\n  name              = \"/ecs/orders-api-${var.env}\"\n  retention_in_days = 0\n  kms_key_id        = aws_kms_key.logs.arn\n  tags              = local.common_tags\n}\n\nresource \"aws_cloudwatch_log_group\" \"worker\" {\n  name              = \"/ecs/notifications-worker-${var.env}\"\n  retention_in_days = 30\n  kms_key_id        = aws_kms_key.logs.arn\n  tags              = local.common_tags\n}"
+      },
+      "answerLine": 3,
+      "explanation": "In the AWS provider, retention_in_days = 0 means 'never expire'. That is the same as AWS's default when you set nothing. So every API log line since launch is still stored and billed per GB-month. That's why the curve only goes up. The worker deletes anything older than 30 days, so its storage settled at about one month's worth. Pick a retention per environment, for example 7–14 days in dev and 30–90 in prod. Send anything you must keep longer to S3 with a lifecycle rule."
+    },
+    {
+      "type": "multi",
+      "prompt": "This is the dev environment. Nobody uses it outside office hours and no customer data lives in it. Which changes cut cost without hurting what dev is for? Select all that apply.",
+      "code": {
+        "file": "envs/dev/main.tf",
+        "lang": "hcl",
+        "source": "module \"vpc\" {\n  source             = \"terraform-aws-modules/vpc/aws\"\n  azs                = [\"eu-west-2a\", \"eu-west-2b\", \"eu-west-2c\"]\n  enable_nat_gateway = true\n  single_nat_gateway = false # one NAT per AZ\n}\n\nresource \"aws_db_instance\" \"orders\" {\n  identifier              = \"orders-dev\"\n  instance_class          = \"db.r6g.xlarge\"\n  multi_az                = true\n  backup_retention_period = 7\n}"
+      },
+      "options": [
+        "Set single_nat_gateway = true so dev pays for one NAT gateway instead of three",
+        "Buy a 1-year Reserved Instance for the dev db.r6g.xlarge to get the discount",
+        "Set multi_az = false on the dev database",
+        "Move the dev database to a burstable class such as db.t4g.medium",
+        "Set backup_retention_period = 0 to stop paying for backup storage",
+        "Scale dev ECS services to zero and stop the database outside working hours"
+      ],
+      "answers": [
+        0,
+        2,
+        3,
+        5
+      ],
+      "explanation": "Dev doesn't need to survive losing an Availability Zone (one of the separate data centres in a region). Three NAT gateways and a Multi-AZ database pay for exactly that, roughly doubling the cost of each. A burstable instance class fits dev's spiky, mostly idle load. Scheduling dev off at nights and weekends removes about 70% of its running hours. Buying a Reserved Instance commits you for a year to the oversized instance you should be shrinking. Turning backups off saves very little, because backup storage up to the database's size is free. It also means a bad migration costs you the whole dev dataset."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each service's recovery target to the disaster-recovery strategy you'd choose.",
+      "pairs": [
+        {
+          "left": "Internal reporting tool: down for a day is fine, losing last night's data is fine, minimal spend",
+          "right": "Backup and restore"
+        },
+        {
+          "left": "Booking site: back within an hour, lose at most minutes of data, keep standby spend low",
+          "right": "Pilot light (data replicated, compute off)"
+        },
+        {
+          "left": "Payments API: back within ten minutes; failover can't wait for infrastructure to be built",
+          "right": "Warm standby (scaled-down full copy running)"
+        },
+        {
+          "left": "Card authorisation: near-zero downtime and data loss; budget allows roughly double the infra",
+          "right": "Multi-site active/active"
+        }
+      ],
+      "explanation": "Two numbers drive the choice. RPO (recovery point objective) is how much data you can afford to lose, measured in time. RTO (recovery time objective) is how long you can afford to be down. Restoring from backups is cheap but slow, and you lose everything since the last backup. Pilot light keeps the database replicated to the second region, so data loss is minutes, but the app servers still have to start. Warm standby already has everything running at small scale, so you only scale up. Active/active serves traffic from both regions all the time. Each step down the list cuts downtime and roughly multiplies the standby bill."
+    },
+    {
+      "type": "order",
+      "prompt": "Your manager asks why the AWS bill jumped 40%. Put these investigation steps in the order you'd do them.",
+      "items": [
+        "Compare this month with last month in Cost Explorer, grouped by service",
+        "Drill into the service that moved, grouped by usage type (e.g. NatGateway-Bytes, DataTransfer-Regional-Bytes)",
+        "Group that usage by cost-allocation tags to find the environment, team and workload",
+        "Line the change up against deploys and config changes from the same days",
+        "Fix the cause and confirm the daily cost line drops",
+        "Add a budget alert and Cost Anomaly Detection on that service"
+      ],
+      "explanation": "Narrow it down from wide to specific. First find which service moved. Then find which kind of usage inside that service. Then use tags to find who owns it. Each step cuts the search space, so you aren't guessing from the architecture diagram. Matching it to the change timeline usually gives you the 'why': a new import job, a dropped endpoint, logging set to debug. Only then fix it. Prove the fix with daily granularity, not the monthly total. Finish with an alert so next time you hear about it in two days, not at month end. Tagging has to exist before any of this works, which is why it belongs in the baseline."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "Fargate and Lambda cost a steady £4k/month. Tasks average 25% CPU, and a move to Graviton (ARM) is planned for next quarter. Finance wants the biggest discount now. What do you recommend?",
+      "options": [
+        "Buy a 3-year all-upfront EC2 Instance Savings Plan for today's spend to lock in the deepest rate",
+        "Commit a Compute Savings Plan to 100% of today's peak hourly spend so nothing runs on-demand",
+        "Rightsize the tasks and finish the Graviton move first, then buy a 1-year Compute Savings Plan for the new baseline",
+        "Skip commitments and run every Fargate service, including the API, on Fargate Spot"
+      ],
+      "answer": 2,
+      "explanation": "A Savings Plan is a promise to spend a fixed amount per hour in return for a discount. If you buy it now, you're committing to pay for waste you're about to remove. At 25% CPU, rightsizing the tasks and moving to Graviton could take a quarter or more off the bill. Do that first, then commit to the smaller steady baseline. A Compute Savings Plan covers Fargate, Lambda and EC2, whatever the instance family or architecture, so it survives the ARM move. One year keeps you flexible while the platform is still changing.",
+      "tempting": "Three years all-upfront does give the deepest rate. But an EC2 Instance Savings Plan doesn't cover Fargate or Lambda at all. It's also tied to one instance family. You'd be paying up front for a discount that applies to almost none of this spend."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Run a mini Well-Architected review of the SaaS deployment in the starter. Give one finding per pillar: operational excellence, security, reliability, performance efficiency, cost optimisation and sustainability. For each, state the risk in a sentence, a concrete fix (name the service or setting), and a rough GBP monthly impact where cost is involved. End by naming the single finding you'd fix first and why.",
+    "starter": "DEPLOYMENT: 'Bookly' — B2B booking SaaS, ~300 tenants, eu-west-2\n\n- Next.js frontend on ECS Fargate (x86), .NET 10 API on ECS Fargate (x86), 3 tasks each, ~20% average CPU\n- Postgres on RDS db.r6g.xlarge, single-AZ in prod. Automated snapshots on; a restore has never been tried\n- Dev is a full copy of prod: same instance sizes, Multi-AZ RDS, runs 24/7 (~£600/month for the dev DB alone)\n- Three NAT gateways per environment; image uploads go from private subnets to S3 through the NAT (~15 TB/month)\n- Thumbnail Lambda: 128 MB memory, p95 duration 9 s, users complain uploads feel slow\n- Booking confirmations go through SQS to a worker; no dead-letter queue, and failed messages retry forever\n- Tenant invoice PDFs in an S3 bucket with a public-read bucket policy 'so email links work'\n- Auth0 M2M client secret stored as a plain Lambda environment variable; the API connects to RDS as the master user\n- Deploys: someone runs 'terraform apply' from their laptop; the only alarm is ECS CPU > 90%\n- CloudWatch log groups: no retention set, 2.1 TB stored\n- S3: 8 TB of tenant exports older than a year, all in S3 Standard, no lifecycle rules\n- No cost-allocation tags\n\nRough prices: NAT data processing ~£0.04/GB; NAT gateway ~£30/month each;\nCloudWatch log storage ~£0.025/GB-month; S3 Standard ~£0.018/GB-month, Glacier Instant Retrieval ~£0.004/GB-month;\ndb.t4g.medium ~£50/month single-AZ.\n\nYOUR REVIEW\nOperational excellence:\nSecurity:\nReliability:\nPerformance efficiency:\nCost optimisation:\nSustainability:\nFix first, and why:",
+    "rubric": [
+      "One distinct, concrete finding for each of the six pillars (6)",
+      "Fixes are specific: a named service, setting or change, not 'improve monitoring' (4)",
+      "Security: public bucket made private with pre-signed URLs, and/or secret moved to Secrets Manager with a least-privilege DB user (3)",
+      "Reliability: Multi-AZ prod RDS, a DLQ with a max receive count, or a tested restore with a stated RPO/RTO (3)",
+      "GBP impacts are plausible and show the working, e.g. S3 endpoint saving ~£600/month on 15 TB (2)",
+      "Prioritises sensibly (e.g. public tenant invoices first) and justifies it in a sentence (2)"
+    ],
+    "max": 20
+  }
+}

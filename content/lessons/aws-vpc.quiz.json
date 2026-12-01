@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Unlatched Gatekeeper",
+    "taunt": "Every gate on this estate opens to 0.0.0.0/0. Come in, everyone's welcome, especially to the gardens."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "The invoice export Lambda was moved into the private subnets so it could reach RDS. Database queries work, but every run now times out after 30 s on S3 PutObject and SQS SendMessage. What do you do?",
+      "code": {
+        "file": "infra/invoice_export.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_route_table\" \"private\" {\n  vpc_id = aws_vpc.main.id\n  # no routes declared: only the implicit 10.0.0.0/16 -> local\n}\n\nresource \"aws_lambda_function\" \"invoice_export\" {\n  function_name = \"invoice-export\"\n  role          = aws_iam_role.invoice_export.arn\n  timeout       = 30\n  vpc_config {\n    subnet_ids         = [aws_subnet.private_a.id, aws_subnet.private_b.id]\n    security_group_ids = [aws_security_group.invoice_export.id]\n  }\n}"
+      },
+      "options": [
+        "Raise the timeout to 120 s and add retries with exponential backoff on the S3 and SQS clients",
+        "Grant the role s3:PutObject and sqs:SendMessage, because IAM denials inside a VPC show up as timeouts",
+        "Add an S3 gateway endpoint to the private route table and an SQS interface endpoint in both subnets",
+        "Move the Lambda into the public subnets so its traffic can leave through the internet gateway"
+      ],
+      "answer": 2,
+      "explanation": "S3 and SQS are public AWS endpoints. The private route table only knows how to reach 10.0.0.0/16, so packets bound for S3 or SQS have nowhere to go. They are silently dropped and the SDK waits until the function times out. RDS works because it is inside the VPC. You fix this by giving the traffic a path. An S3 gateway endpoint adds a route in the route table and costs nothing. SQS needs an interface endpoint, which is a private IP inside your subnets. A NAT gateway would also work, but it charges per GB on every byte.",
+      "tempting": "Putting the Lambda in a public subnet feels like the obvious fix, but Lambda's network interfaces never get a public IP. Without a public IP, the internet gateway won't carry its traffic, so it still times out. An IAM problem would come back quickly as a 403 AccessDenied, not a hang."
+    },
+    {
+      "type": "spot",
+      "prompt": "A penetration test reports that the orders database accepts connections from far more than the API tier. The database sits in a private subnet. Click the line that causes it.",
+      "code": {
+        "file": "infra/orders_db_sg.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_vpc_security_group_ingress_rule\" \"db_from_api\" {\n  security_group_id            = aws_security_group.orders_db.id\n  referenced_security_group_id = aws_security_group.api.id\n  ip_protocol                  = \"tcp\"\n  from_port                    = 5432\n  to_port                      = 5432\n}\nresource \"aws_vpc_security_group_ingress_rule\" \"db_temp_debug\" {\n  security_group_id = aws_security_group.orders_db.id\n  cidr_ipv4         = \"0.0.0.0/0\"\n  ip_protocol       = \"tcp\"\n  from_port         = 5432\n  to_port           = 5432\n}"
+      },
+      "answerLine": 10,
+      "explanation": "Security groups only ever allow traffic. Rules add together, so the careful SG-to-SG rule above does nothing once a second rule opens 5432 to every address. 'It's in a private subnet' is not a control. That rule still lets in every workload in the VPC, every peered VPC, everyone on the VPN, and the whole internet the day someone sets publicly_accessible or changes a route. The fix is to delete the debug rule. For one-off access, use SSM port forwarding into an allowed security group, not a wider CIDR range."
+    },
+    {
+      "type": "multi",
+      "prompt": "Your NAT gateway data-processing bill has tripled. VPC flow logs show most of the bytes are ECS tasks pulling images from ECR, writing to S3 and shipping logs to CloudWatch. Which changes cut the bill without weakening security or availability? Select all that apply.",
+      "options": [
+        "Route AZ b's private subnets through AZ a's NAT gateway and delete the one in AZ b",
+        "Add an S3 gateway endpoint to the private route tables, since ECR serves image layers from S3",
+        "Add interface endpoints for ecr.api and ecr.dkr in the private subnets",
+        "Point the private route tables' 0.0.0.0/0 at the internet gateway instead of the NAT gateway",
+        "Add a CloudWatch Logs interface endpoint, since the tasks ship a lot of logs",
+        "Run the tasks in public subnets with assign_public_ip = true and drop the NAT gateways"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "A NAT gateway charges per hour and per GB it processes. Traffic that goes through a VPC endpoint never touches the NAT. The S3 gateway endpoint is free, and the image layers ECR serves come from S3, so this is usually the biggest saving. Interface endpoints have their own hourly charge per AZ and a smaller per-GB charge. They pay off when the traffic is heavy, as ECR pulls and log shipping are here. Sharing one NAT gateway saves the hourly fee but makes AZ b depend on AZ a, and you pay cross-AZ transfer on top. Pointing private subnets at the internet gateway makes them public subnets in all but name, and tasks without public IPs still can't get out. Public IPs on tasks cut cost by exposing them directly to the internet."
+    },
+    {
+      "type": "order",
+      "prompt": "A customer's browser calls your booking API, and the API reads from RDS. Put these in the order the request passes through them.",
+      "items": [
+        "Route 53 resolves api.example.com to the ALB's public addresses",
+        "The VPC's internet gateway accepts the inbound packet",
+        "The public subnet's network ACL checks the packet against its numbered rules",
+        "The ALB's security group allows 443 from anywhere and the ALB terminates TLS",
+        "The ECS task in a private subnet accepts the call, since its security group allows only the ALB's security group",
+        "RDS in the database subnets accepts 5432, since its security group allows only the ECS task's security group"
+      ],
+      "explanation": "DNS comes first, then the internet gateway, the only way into the VPC. A network ACL guards the subnet boundary and checks every packet in both directions, because it keeps no memory of connections (that's stateless). Security groups sit on each network interface and do remember connections, so replies flow back automatically (that's stateful). Each tier's security group names the tier in front of it rather than a CIDR range. That chain of references is how only the API can reach the database."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the networking tool you'd reach for.",
+      "pairs": [
+        {
+          "left": "An engineer needs a one-off psql session to production RDS, with no inbound ports opened anywhere",
+          "right": "SSM Session Manager port forwarding through an instance in an allowed security group"
+        },
+        {
+          "left": "A Lambda in a private subnet writes to DynamoDB, and the NAT bill is already too high",
+          "right": "Gateway VPC endpoint added to the private route tables"
+        },
+        {
+          "left": "A payments partner exposes their API from their own VPC behind a Network Load Balancer",
+          "right": "Interface endpoint (PrivateLink) to their endpoint service"
+        },
+        {
+          "left": "A single abusive IP range must be blocked for every resource in the public subnets",
+          "right": "Network ACL deny rule on the public subnets"
+        }
+      ],
+      "explanation": "SSM opens the session from the inside out, so there's no bastion host with port 22 open and every session is logged. Gateway endpoints exist only for S3 and DynamoDB. They're route-table entries and they're free. Anything else private, including a partner's service, goes through an interface endpoint: a network card in your subnet that reaches their service without crossing the internet. Blocking needs a NACL, because security groups can only allow. They have no deny rule."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "Your contracts require EU customer data to stay in the EU. The primary database is in eu-west-2. A pull request adds a disaster-recovery replica. What's your review?",
+      "code": {
+        "file": "infra/orders_dr.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_db_instance\" \"orders_dr\" {\n  provider               = aws.us_east_1\n  identifier             = \"orders-dr\"\n  replicate_source_db    = aws_db_instance.orders.arn\n  instance_class         = \"db.r7g.large\"\n  storage_encrypted      = true\n  kms_key_id             = aws_kms_key.orders_dr.arn\n  db_subnet_group_name   = aws_db_subnet_group.orders_dr.name\n  vpc_security_group_ids = [aws_security_group.orders_dr_db.id]\n}"
+      },
+      "options": [
+        "Approve: the replica is encrypted with its own KMS key, which keeps the residency obligation",
+        "Reject: put the replica in an EU region such as eu-west-1, and budget for per-GB transfer and replica lag",
+        "Reject: drop the replica, because Multi-AZ on the primary already survives a whole-region outage",
+        "Request changes: swap the replica for a nightly pg_dump to S3 in us-east-1 to avoid transfer charges"
+      ],
+      "answer": 1,
+      "explanation": "Residency is about where the data physically sits, not whether it's encrypted. A copy in us-east-1 breaks the contract. Keep the replica in another EU region. Then plan for the real costs. AWS bills every GB copied between regions, and every write on the primary gets copied. The replica runs behind the primary, so a failover can lose the last few seconds of writes. Anything that reads from the replica also pays the extra distance on every query.",
+      "tempting": "Encryption feels like it settles compliance, but residency clauses ask where the data lives. An encrypted copy in Virginia is still a copy in Virginia. The pg_dump option breaks residency the same way, and it also lets you lose up to a day of data."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Extend the Mermaid diagram into the network for a typical web app in one region. Include a VPC across 2 AZs, public, private-app and database subnets with sensible CIDRs, an internet gateway, an ALB, ECS tasks or Lambdas, RDS, NAT gateways, VPC endpoints, and the security-group references between tiers. Label edges with what they allow (e.g. 'SG app -> SG db : 5432'), and add a note on how an engineer reaches the database.",
+    "starter": "flowchart TB\n  internet((Internet))\n  subgraph vpc[\"VPC 10.0.0.0/16 - eu-west-2\"]\n    igw[Internet gateway]\n    subgraph aza[\"AZ a\"]\n      pubA[\"public 10.0.0.0/24\"]\n    end\n    subgraph azb[\"AZ b\"]\n      pubB[\"public 10.0.1.0/24\"]\n    end\n  end\n  internet --> igw\n  igw --> pubA\n  igw --> pubB\n  %% add: ALB, NAT gateways, private-app and DB subnets,\n  %% ECS or Lambda, RDS primary + standby, VPC endpoints,\n  %% and security-group reference arrows",
+    "rubric": [
+      "Two AZs, each with public, private-app and database subnets, with CIDRs that don't overlap and leave room to grow (3)",
+      "Internet gateway attached, and the ALB spans the public subnets in both AZs (2)",
+      "A NAT gateway in each AZ's public subnet, with each private route table sending 0.0.0.0/0 to the NAT in its own AZ, and the cost trade-off noted (3)",
+      "ECS tasks or Lambdas only in private subnets; RDS in the database subnets, Multi-AZ, not publicly accessible (3)",
+      "S3 gateway endpoint on the private route tables, plus interface endpoints justified by traffic (e.g. ECR, SQS, Secrets Manager) (3)",
+      "Security-group chain by reference: ALB 443 from the internet, app only from the ALB's SG, database 5432 only from the app's SG, with no CIDR rule on 5432 (4)",
+      "Database access for engineers via SSM port forwarding or similar, with no public endpoint and no open bastion (2)"
+    ],
+    "max": 20
+  }
+}

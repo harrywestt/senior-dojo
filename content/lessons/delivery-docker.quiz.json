@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Bloated Stowaway",
+    "taunt": "Change one line of code and I'll unpack every crate in the hold. As root, naturally."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "CI builds of the orders API take ten minutes. Every one-line code change re-downloads every NuGet package from scratch. Click the line that causes it.",
+      "code": {
+        "file": "Dockerfile",
+        "lang": "dockerfile",
+        "source": "FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build\nWORKDIR /src\nCOPY . .\nRUN dotnet restore \"src/Orders.Api/Orders.Api.csproj\"\nRUN dotnet publish \"src/Orders.Api/Orders.Api.csproj\" -c Release -o /app/publish --no-restore\n\nFROM mcr.microsoft.com/dotnet/aspnet:10.0\nWORKDIR /app\nCOPY --from=build /app/publish .\nENTRYPOINT [\"dotnet\", \"Orders.Api.dll\"]"
+      },
+      "answerLine": 3,
+      "explanation": "Docker builds an image as a stack of layers, one per instruction. It reuses a cached layer only if that instruction and everything before it are unchanged. For a COPY, unchanged means every copied file is byte-identical. COPY . . copies the whole source tree, so any edit invalidates that layer. Every layer after it is invalidated too, including restore. The restore on line 4 is only the victim. The fix is to copy just the .sln and .csproj files (plus nuget.config), run restore, then copy the rest. Package downloads then only rerun when dependencies actually change."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "The security scanner flags this image: 'container runs as root'. You want the finding closed properly before Friday's release. What do you change?",
+      "code": {
+        "file": "Dockerfile",
+        "lang": "dockerfile",
+        "source": "FROM mcr.microsoft.com/dotnet/aspnet:10.0\nWORKDIR /app\nCOPY --from=build /app/publish .\nEXPOSE 80\nENV ASPNETCORE_URLS=http://+:80\nENTRYPOINT [\"dotnet\", \"Orders.Api.dll\"]"
+      },
+      "options": [
+        "Switch the base to an Alpine variant; fewer packages means the root finding goes away",
+        "Keep root but run the task with a read-only root filesystem in ECS",
+        "Add USER $APP_UID after the COPY and listen on 8080 instead of 80",
+        "Add RUN chmod -R 777 /app so any user can run it, and leave USER unset"
+      ],
+      "answer": 2,
+      "explanation": "The .NET aspnet images ship with a non-root 'app' user, and its ID is in the APP_UID variable. Switching to it is one line. A non-root process can't bind to ports below 1024 by default, so move to 8080. That's already the default port in modern .NET images, so you can usually just delete the 80 overrides. This matters more than it would on a virtual machine. Containers share the host's kernel. Linux namespaces only limit what the process can see, and cgroups only cap its CPU and memory. So root inside a container is much closer to root on the host than root inside a VM is. A chiselled image goes further: it runs as non-root by default and has no shell.",
+      "tempting": "Alpine makes the image smaller, but the process still runs as UID 0. The scanner is complaining about the user, not the package count."
+    },
+    {
+      "type": "multi",
+      "prompt": "Your Next.js front-end image is 1.4 GB and rebuilds slowly in CI. Which changes genuinely help? Select all that apply.",
+      "options": [
+        "Copy only package.json and package-lock.json, run npm ci, then copy the source",
+        "Pass the npm registry token as an ARG so npm ci can reach the private registry",
+        "Add a .dockerignore that excludes node_modules, .next and .git",
+        "Add RUN rm -rf node_modules at the end of the single-stage Dockerfile",
+        "Set output: 'standalone' and copy only .next/standalone, .next/static and public into a slim runtime stage",
+        "Use the full node:22 image for the runtime stage so native modules always work"
+      ],
+      "answers": [
+        0,
+        2,
+        4
+      ],
+      "explanation": "Copying the lockfile before the source keeps the npm ci layer cached until dependencies change. A .dockerignore stops your local node_modules and .git being sent to the builder; that upload is often hundreds of MB before a single step runs. Standalone output plus a multi-stage build means the final image carries only the traced server files, not the whole dev toolchain. The traps: deleting node_modules in a later RUN doesn't shrink anything, because the earlier layer still holds the files. An ARG value is recorded in the image history, so the token leaks. Use RUN --mount=type=secret instead. And the full node image is several hundred MB of build tooling you don't need at runtime."
+    },
+    {
+      "type": "order",
+      "prompt": "You're writing a cache-friendly, multi-stage Dockerfile for a multi-project .NET API. Put the steps in the order they should appear.",
+      "items": [
+        "Start a build stage from the .NET SDK image",
+        "Copy the .sln, nuget.config and each project's .csproj file",
+        "Run dotnet restore",
+        "Copy the remaining source code",
+        "Run dotnet publish with --no-restore",
+        "Start a runtime stage from the aspnet or chiselled image",
+        "Copy the publish output from the build stage and set a non-root user"
+      ],
+      "explanation": "Order instructions from least to most frequently changing. Project files change rarely, so restoring from them first gives you a layer that survives everyday code edits. Source comes next, and publish skips the restore it already has. The second FROM throws away the SDK, the source and the NuGet cache. Only the compiled output goes into a small runtime image, and it runs as a non-root user."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the Docker or Compose feature you'd reach for.",
+      "pairs": [
+        {
+          "left": "A private NuGet feed token is needed during restore and must not end up in the image",
+          "right": "RUN --mount=type=secret"
+        },
+        {
+          "left": "The same image must run as staging or production depending on where it's deployed",
+          "right": "A runtime environment variable (ENV / task definition)"
+        },
+        {
+          "left": "Stamp the git commit SHA into the build output for the /version endpoint",
+          "right": "ARG passed with --build-arg"
+        },
+        {
+          "left": "The API crashes on first start because Postgres isn't accepting connections yet",
+          "right": "A healthcheck plus depends_on: condition: service_healthy"
+        }
+      ],
+      "explanation": "Build args exist only while the image is being built, and their values are recorded in the image history. That makes them fine for a commit SHA and wrong for anything secret. Secret mounts give a single RUN step access to a file that is never written into a layer. Environment variables are read when the container starts, so one image can be promoted unchanged from staging to production. Plain depends_on only waits for the Postgres container to start, not for the database to accept connections. A healthcheck such as pg_isready tells Compose when it's actually ready."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A new joiner runs docker compose up. Postgres has been healthy for several minutes, but the API still can't connect. Why?",
+      "code": {
+        "file": "compose.yaml",
+        "lang": "yaml",
+        "source": "services:\n  db:\n    image: postgres:17\n    environment:\n      POSTGRES_PASSWORD: dev\n      POSTGRES_DB: orders\n    ports: [\"5432:5432\"]\n  api:\n    build: .\n    environment:\n      ConnectionStrings__Default: \"Host=localhost;Port=5432;Database=orders;Username=postgres;Password=dev\"\n    depends_on: [db]"
+      },
+      "options": [
+        "depends_on doesn't wait for Postgres to be ready; add a healthcheck and service_healthy",
+        "Inside the api container, localhost is the api container itself; use Host=db",
+        "The api service has no ports mapping, so it can't reach port 5432",
+        "Postgres rejects the login because POSTGRES_USER isn't set"
+      ],
+      "answer": 1,
+      "explanation": "Each container has its own network stack, so localhost means 'this container'. Compose puts both services on a shared network and makes each service name resolvable as a hostname. The API should connect to db:5432. The ports mapping is only for your laptop: it lets a GUI client or a test runner on the host reach localhost:5432. It plays no part in traffic between containers.",
+      "tempting": "The missing healthcheck is a real bug, but it only bites during the first few seconds. A connection that still fails minutes later points at the address, not the timing."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Here's a naive Dockerfile for a three-project .NET API (Orders.Api, Orders.Domain, Orders.Infrastructure) that pulls one package from a private feed. First, in a comment at the top, list three improvements: one for layer caching, one for image size and one for security. Say why each matters. Then rewrite it as an efficient multi-stage Dockerfile. If you change how the feed token is supplied, say in a comment how the build should pass it.",
+    "starter": "# Improvements:\n# 1.\n# 2.\n# 3.\n\nFROM mcr.microsoft.com/dotnet/sdk:10.0\nARG NUGET_PAT\nWORKDIR /src\nCOPY . .\nRUN dotnet nuget add source https://pkgs.example.com/nuget/v3/index.json -n internal -u ci -p $NUGET_PAT --store-password-in-clear-text\nRUN dotnet restore Orders.sln\nRUN dotnet build Orders.sln -c Release\nRUN dotnet publish src/Orders.Api/Orders.Api.csproj -c Release -o /app\nWORKDIR /app\nEXPOSE 80\nENV ASPNETCORE_URLS=http://+:80\nENTRYPOINT [\"dotnet\", \"Orders.Api.dll\"]\n",
+    "rubric": [
+      "Lists three distinct improvements covering caching, size and security, each with a reason (3)",
+      "Copies the .sln, nuget.config and all three .csproj files first, restores, then copies the source (4)",
+      "Uses a multi-stage build: SDK for building, aspnet or chiselled runtime holding only the publish output (4)",
+      "Publishes with --no-restore and drops the redundant separate dotnet build step (2)",
+      "Runs as non-root (USER $APP_UID or chiselled default) and listens on 8080 rather than 80 (3)",
+      "Supplies the feed token via RUN --mount=type=secret, not ARG or ENV, so it never lands in a layer or the history (2)",
+      "Mentions a .dockerignore excluding bin/, obj/ and .git (2)"
+    ],
+    "max": 20
+  }
+}

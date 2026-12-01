@@ -1,0 +1,85 @@
+{
+  "oneLiner": "An index is a sorted shortcut that you pay for on every write, so build the one whose column order matches how the query filters and sorts, and prove it with EXPLAIN.",
+  "onTheJob": [
+    {
+      "title": "The audit page that only hurts one customer",
+      "story": "Support says the audit log page times out for your largest customer, while every other tenant sees it load instantly. The query filters by tenant and the last 30 days, sorted newest first. Nothing in the code changed, so the problem is how the database finds the rows."
+    },
+    {
+      "title": "Is this new index worth it?",
+      "story": "A teammate wants to index orders.status because a dashboard query is slow. The orders table takes thousands of inserts an hour, and it already has five indexes. You have to decide whether the read win beats the extra work on every write, and whether this index would even be used."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What an index is.** Picture a library where books are shelved in the order they arrived. To find every Orwell, you walk every shelf. Now add a card catalogue: a separate list, sorted by author, saying 'Orwell → shelf 12, shelf 40'. You look up the card, then go straight to the shelves.\n\nA database index is that catalogue. It is a separate, sorted copy of one or more columns, and each entry points back to its row in the table. The table itself is called the **heap**: the rows, in no useful order.\n\nHere is a tiny `orders` table:\n\n| id | customer_id | total |\n|---|---|---|\n| 1 | 7 | 20 |\n| 2 | 3 | 55 |\n| 3 | 7 | 12 |\n| 4 | 5 | 90 |\n\nAn index on `customer_id` is a second, sorted list:\n\n| customer_id | points to row |\n|---|---|\n| 3 | 2 |\n| 5 | 4 |\n| 7 | 1 |\n| 7 | 3 |\n\n**Seek vs scan.** Take `WHERE customer_id = 7`. Without the index, the database reads every row and keeps the matches. That is a **scan**. With the index, it jumps to the 7s, reads two entries, and fetches rows 1 and 3. That is a **seek**: jump straight to the right place in a sorted list.\n\nWith four rows, nobody cares. With 40 million, a scan reads 40 million rows and a seek reads a handful.\n\n**Selectivity.** An index only pays off if the filter keeps few rows. That is its **selectivity**: the fewer rows a filter returns, the more selective it is. Look at this:\n\n| id | is_active |\n|---|---|\n| 1 | true |\n| 2 | true |\n| 3 | true |\n| 4 | false |\n\n`WHERE is_active = false` returns 1 row in 4, which is selective. `WHERE is_active = true` returns 3 in 4. Bouncing between the index and the table for 75% of the rows is slower than just reading the table once, so the database ignores the index.\n\n**Two columns in one index.** An index on `(customer_id, created_at)` is sorted by customer first, and by date within each customer. Like a phone book: surname, then first name.\n\n| customer_id | created_at | points to row |\n|---|---|---|\n| 3 | 02 Jan | 2 |\n| 5 | 03 Jan | 4 |\n| 7 | 01 Jan | 1 |\n| 7 | 05 Jan | 3 |\n\nFor `customer_id = 7 AND created_at >= 02 Jan`, the database seeks to the 7s. Inside them the dates are sorted, so it starts at 02 Jan and reads one entry: row 3. It's one tidy slice.\n\nFor `created_at >= 02 Jan` alone, the matching entries are scattered across every customer. There is no slice to jump to. Keep that in mind; it explains the column-order rules later.\n\n**Two costs and one tool.** Every insert, update or delete must also change every index on the table. That is the **write cost**. And to see what the database actually does, you ask it. `EXPLAIN` shows the plan it would use. `EXPLAIN ANALYZE` runs the query and adds real row counts and timings."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The B-tree.** Postgres indexes are B-trees (balanced trees) by default. The sorted entries sit in pages at the bottom, called leaf pages. Above them, a few small pages act as signposts: 'keys up to 500 this way, above 500 that way'. A seek starts at the top and follows signposts down.\n\nEven for hundreds of millions of rows, that is only three or four hops. The leaf pages are chained in order, so a range read finds the start and then walks along. That is why a B-tree handles `=`, `<`, `>`, `BETWEEN` and `ORDER BY`.\n\n**Composite order: equality first, then range.** Take our audit query: `tenant_id = 42` (equality) and `created_at >= now() - 30 days` (range). The index `(tenant_id, created_at)` puts all of tenant 42 together, sorted by time. The last 30 days is one contiguous slice at the end, and the newest-first sort comes free.\n\nFlip it to `(created_at, tenant_id)`. Now the last 30 days covers every tenant's rows. The database walks all of them and throws away other tenants' entries. Equality columns first makes the slice small. A range column ends the useful part of the index, because everything after it is no longer sorted within the slice.\n\nThe **leftmost prefix rule** follows from the sort order. An index on `(a, b, c)` helps queries on `a`, on `a, b`, and on `a, b, c`. It does not help a query on `b` alone, for the same reason the date-only query above found no slice.\n\n**Covering indexes.** Normally the index finds the rows, and then the database fetches each one from the heap. If the index also holds every column the query needs, the heap trip disappears. In Postgres you add payload columns with `INCLUDE`:\n\n`CREATE INDEX ix_orders_customer ON orders (customer_id, created_at) INCLUDE (total);`\n\nThe `INCLUDE` columns can't be searched on. They just ride along in the leaf pages. The plan shows an **Index Only Scan**. The trade-off is a bigger index. Also, Postgres still has to check that each row is visible, so on a table that hasn't been vacuumed recently it may visit the heap anyway.\n\n**Partial and expression indexes.** A **partial index** only contains rows matching a `WHERE`. `CREATE INDEX ... ON notifications (created_at) WHERE sent_at IS NULL` stays tiny, because it holds only the unsent queue. Queries must include a condition that implies it.\n\nAn **expression index** stores the result of a function: `ON users (LOWER(email))`. It is sorted by the lowercased value, so a lowercase lookup can seek.\n\nB-trees can't help with 'which jsonb documents contain this key' or 'which text mentions this word'. For that there is **GIN** (Generalised Inverted Index). It works like a book's back-of-book index: each element, key or word maps to the rows containing it. Use it for `jsonb @>`, arrays and full-text search. Reads are fast, but writes are heavier.\n\n**Sargability.** A filter is **sargable** (search-argument-able) if the database can use an index for it. `WHERE LOWER(email) = 'ana@example.com'` isn't, because the index is sorted by raw `email`, not by the lowercased value. The same happens with `created_at::date = ...` and `date_trunc('month', created_at) = ...`.\n\nTwo fixes: leave the column bare and move the work to the other side (`created_at >= '2026-01-01' AND created_at < '2026-02-01'`), or build an expression index. A leading wildcard (`LIKE '%smith'`) and mismatched types, such as comparing a text column to a number, break it too.\n\n**Reading a plan.** Read from the most indented line outwards. The key nodes:\n\n- **Seq Scan**: reads the whole table. Fine for small tables, a red flag for big ones.\n- **Index Scan**: walks the index, then fetches each row from the heap.\n- **Index Only Scan**: answers from the index alone.\n- **Bitmap Index Scan + Bitmap Heap Scan**: collects all matching row locations, sorts them into table order, then reads the heap in one sweep. It's the middle ground when there are too many matches for an Index Scan but not most of the table. It can also combine two indexes.\n- **Nested Loop**: for each row on one side, look up matches on the other, ideally by index. Great when the outer side is small.\n- **Hash Join**: build an in-memory hash table from one side, then probe it with the other. Great when both sides are big.\n\nIn `EXPLAIN ANALYZE`, look for `Rows Removed by Filter` in the millions (a missing index), and for estimated `rows=` far from actual (stale statistics). Remember it really runs the query, so wrap writes in a transaction and roll back.\n\n**Write cost.** Every index is another structure to update on each insert, update and delete, plus more disk, more memory and more vacuum work. Five indexes means six writes per insert. An index you never read from is pure cost.\n\n**In the sandbox.** SQLite's `EXPLAIN QUERY PLAN` uses different words, `SCAN audit_log` versus `SEARCH audit_log USING INDEX ...`, but it's the same idea: scan means walk everything, search means seek."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say add an index:**\n\n- A list page filters and sorts, and only the big tenants are slow.\n- `EXPLAIN ANALYZE` shows a Seq Scan on a large table with a huge `Rows Removed by Filter`.\n- A foreign key column is used in joins or deletes. Postgres does not index foreign keys for you.\n- `pg_stat_statements` shows one query eating most of the database time.\n\n**Simpler things that are often enough:**\n\n- Make the filter sargable first. It's free.\n- Use keyset pagination (`WHERE created_at < @last_seen LIMIT 50`) instead of a huge `OFFSET`.\n- Add `LIMIT`, cache the result, or run heavy reports on a read replica.\n- For very large append-only tables, partition by time so old data is out of the way.\n\n**When not to:**\n\n- Tiny tables. A Seq Scan over a few thousand rows is faster than a seek plus heap fetches.\n- A low-selectivity column on its own, such as a boolean or a three-value status.\n- Write-heavy tables that already carry many indexes.\n- One-off reports. Run them elsewhere.\n\n**What seniors argue about:**\n\n- One wide composite index that serves several queries, or several narrow ones? Wide ones save writes but only help queries that match the leftmost prefix.\n- Partial indexes for the hot path, versus the simplicity of a plain one.\n- Whether to trust a plan on dev data. Don't. Planners choose by table size and distribution, so test with production-shaped volume.\n\n**In your stack:** EF Core can express most of this: `HasIndex(x => new { x.TenantId, x.CreatedAt })`, with `.IsDescending(false, true)`, `.IncludeProperties(...)` and `.HasFilter(...)`. On a live table, create the index with `CREATE INDEX CONCURRENTLY` so writes aren't blocked. That can't run inside a transaction, so in a migration use `migrationBuilder.Sql(..., suppressTransaction: true)`."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B SaaS has an `audit_log` table: 40 million rows, append-only. The admin page shows a tenant's last 30 days, newest first, 50 at a time. Support reports that one customer's page takes over two seconds. Everyone else's is instant.\n\nThe table has a primary key and a plain index on `tenant_id`. For a small tenant, that index narrows 40 million rows to a few thousand, and the rest is quick. For the largest tenant, `tenant_id = 42` matches around nine million rows. That's too many for the planner to bounce between index and heap, so it chooses a Seq Scan, filters out 39.5 million rows, and sorts what's left.\n\nThe fix is an index that matches the whole question: `(tenant_id, created_at DESC)`. The database seeks to tenant 42, starts at the newest entry, reads 50 entries already in order, and stops. No scan, no sort. The plan goes from about 2.2 seconds to under a millisecond, whatever the tenant's size.\n\nThen the write-cost check. The new index makes the old `tenant_id` index redundant, because it is a leftmost prefix of the new one. Drop it, and inserts do the same amount of index work as before.\n\nShip it with `CREATE INDEX CONCURRENTLY` so ingestion doesn't stall. Then run the same `EXPLAIN (ANALYZE, BUFFERS)` against production-sized data to prove the Seq Scan and Sort have gone."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **`WHERE LOWER(email) = ...` with only a plain index on `email`.** The index is sorted by raw email, so it can't seek. Add an expression index on `LOWER(email)`, or store a normalised column.\n- **An index on a low-cardinality boolean alone.** If it keeps half the table, the planner ignores it. Make it partial, or put it last in a composite after the selective columns.\n- **Indexing every column.** Each one slows every write and eats memory. Index for real queries you've measured.\n- **Range column first.** `(created_at, tenant_id)` reads every tenant's recent rows. Equality columns first, then the range column.\n- **Redundant prefix indexes.** `(a)` is already covered by `(a, b)`. Drop the shorter one.\n- **Forgetting foreign key indexes.** Joins and cascading deletes then scan the child table.\n- **Judging a plan on a tiny dev database.** The planner picks a Seq Scan on small tables, correctly. Test with production-shaped data.\n- **Building an index on a busy table without `CONCURRENTLY`.** A plain `CREATE INDEX` blocks writes until it finishes."
+    }
+  ],
+  "code": [
+    {
+      "file": "audit_log_slow.sql",
+      "lang": "sql",
+      "caption": "before: the biggest tenant forces a Seq Scan, a 40M-row filter and a sort",
+      "source": "-- audit_log: 40M rows, tenant 42 owns about 9M of them\nEXPLAIN (ANALYZE, BUFFERS)\nSELECT id, actor_id, action, created_at\nFROM audit_log\nWHERE tenant_id = 42\n  AND created_at >= now() - interval '30 days'\nORDER BY created_at DESC\nLIMIT 50;\n\n-- Limit  (actual time=2210.4..2210.5 rows=50)\n--   -> Sort  (actual time=2210.4..2210.4 rows=50)\n--        -> Seq Scan on audit_log  (actual time=0.1..1980.2 rows=412000)\n--             Filter: tenant_id = 42 AND created_at >= ...\n--             Rows Removed by Filter: 39588000",
+      "bad": [
+        12,
+        14
+      ],
+      "good": []
+    },
+    {
+      "file": "audit_log_indexed.sql",
+      "lang": "sql",
+      "caption": "after: equality column first, then the range column; no scan, no sort",
+      "source": "CREATE INDEX CONCURRENTLY ix_audit_log_tenant_created\n    ON audit_log (tenant_id, created_at DESC);\n\nEXPLAIN (ANALYZE, BUFFERS)\nSELECT id, actor_id, action, created_at\nFROM audit_log\nWHERE tenant_id = 42\n  AND created_at >= now() - interval '30 days'\nORDER BY created_at DESC\nLIMIT 50;\n\n-- Limit  (actual time=0.04..0.21 rows=50)\n--   -> Index Scan using ix_audit_log_tenant_created on audit_log\n--        Index Cond: tenant_id = 42 AND created_at >= ...",
+      "bad": [],
+      "good": [
+        1,
+        2,
+        13,
+        14
+      ]
+    },
+    {
+      "file": "users_lookup_slow.sql",
+      "lang": "sql",
+      "caption": "before: a function on the column means the index on email can't be used",
+      "source": "-- users.email has an ordinary index, but this ignores it\nSELECT id, name\nFROM users\nWHERE LOWER(email) = 'ana@example.com';\n\n-- Seq Scan on users\n--   Filter: (lower(email) = 'ana@example.com')",
+      "bad": [
+        4,
+        6
+      ],
+      "good": []
+    },
+    {
+      "file": "users_lookup_indexed.sql",
+      "lang": "sql",
+      "caption": "after: an expression index stores the lowercased value, so the lookup can seek",
+      "source": "CREATE INDEX ix_users_email_lower ON users (LOWER(email));\n\n-- Same query, now matching the indexed expression\nSELECT id, name\nFROM users\nWHERE LOWER(email) = 'ana@example.com';\n\n-- Index Scan using ix_users_email_lower on users\n--   Index Cond: (lower(email) = 'ana@example.com')",
+      "bad": [],
+      "good": [
+        1,
+        8,
+        9
+      ]
+    }
+  ],
+  "soundbite": "I'd add a composite index on (tenant_id, created_at DESC): the equality column first, the range column second, so the database seeks to that tenant and reads an already-sorted slice of the last 30 days. Reversed, it would read every tenant's recent rows and filter, so I'd confirm with EXPLAIN ANALYZE that the Seq Scan and Sort become an Index Scan, and drop the old tenant_id index since it's now redundant."
+}

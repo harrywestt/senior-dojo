@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Endless Barista",
+    "taunt": "Another wrapper, another wrapper... by the time your request reaches the database, even you won't know who touched it last."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Postgres's slow-query log shows GetByFrameworkAsync queries taking 800ms. Your metrics dashboard says the repository's p95 is 3ms. The registration is below. What explains the gap?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddMemoryCache();\nbuilder.Services.AddScoped<IControlRepository, SqlControlRepository>();\n\n// Scrutor\nbuilder.Services.Decorate<IControlRepository, CachingControlRepository>();\nbuilder.Services.Decorate<IControlRepository, TimingControlRepository>();\n\n// TimingControlRepository records 'controls_repo_duration_ms'\n// around every call to its inner instance."
+      },
+      "options": [
+        "Scrutor applies decorators in reverse, so timing sits innermost and misses the cache lookup entirely",
+        "Timing wraps the cache, so most samples are sub-millisecond hits and the slow misses sit above p95",
+        "The Stopwatch stops before the awaited task completes; the timing decorator needs ConfigureAwait(false)",
+        "Scoped decorators get a fresh inner per call, so the timing decorator never reaches SqlControlRepository"
+      ],
+      "answer": 1,
+      "explanation": "Each Decorate call wraps whatever is already registered. The last one becomes the outermost layer. So the chain is Timing → Caching → Sql. The timing layer measures every call, including cache hits that take microseconds. If more than 95% of calls are hits, the 800ms misses never show up at p95. Nothing is broken. The metric is answering a different question from the one you asked. If you want database latency, put timing inside the cache, or tag each sample as hit or miss.",
+      "tempting": "Reverse ordering sounds plausible because people often misremember which way Scrutor stacks. But if timing were innermost, it would measure only the SQL calls and would show the 800ms clearly. That is the opposite of what you're seeing."
+    },
+    {
+      "type": "spot",
+      "prompt": "Support ticket: a user at one customer briefly saw another customer's ISO 27001 controls on their dashboard. The SQL repository filters by tenant correctly. Click the line that causes the leak.",
+      "code": {
+        "file": "CachingControlRepository.cs",
+        "lang": "cs",
+        "source": "public sealed class CachingControlRepository(\n    IControlRepository inner, IMemoryCache cache, ITenantContext tenant) : IControlRepository\n{\n    public async Task<IReadOnlyList<Control>> GetByFrameworkAsync(string framework, CancellationToken ct)\n    {\n        var key = $\"controls:{framework}\";\n        if (cache.TryGetValue(key, out IReadOnlyList<Control>? cached))\n            return cached!;\n\n        var result = await inner.GetByFrameworkAsync(framework, ct);\n        cache.Set(key, result, TimeSpan.FromMinutes(5));\n        return result;\n    }\n}"
+      },
+      "answerLine": 6,
+      "explanation": "The inner repository filters by tenant. The cache sits in front of it, so whichever tenant asks first fills the slot for 'controls:iso27001'. Every other tenant then gets that result for five minutes. Notice that ITenantContext is injected but never used. That is the giveaway in review. The key must include everything the inner call depends on, and here that includes the ambient tenant: $\"controls:{tenant.TenantId}:{framework}\". Any input you leave out of the key is a value you've quietly promised never changes."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're adding behaviour to IPaymentGateway without editing the class or its callers. Which of these belong in a decorator around it? Select all that apply.",
+      "options": [
+        "Retrying transient 503s from the provider with jittered backoff",
+        "Recording call duration and outcome as metrics",
+        "Rejecting a refund larger than the original charge",
+        "Checking the current user holds the 'payments:refund' permission before any refund call",
+        "Logging each call with the correlation ID and provider reference",
+        "Applying a special rounding rule for one customer's currency"
+      ],
+      "answers": [
+        0,
+        1,
+        3,
+        4
+      ],
+      "explanation": "A decorator suits behaviour that applies the same way to every call and doesn't care what the payment means. Retries, metrics, logging and a blanket permission check all qualify: they are cross-cutting concerns. The refund limit and the customer rounding rule are business rules. If you hide them in a wrapper, the next person reading the gateway code won't find them, and they'll vanish silently if someone reorders or removes the decorator. Put those in the domain, where they're visible and tested on their own."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each requirement to the place you'd hook it in.",
+      "pairs": [
+        {
+          "left": "Log method, URL and status of every outgoing call from a typed HttpClient",
+          "right": "DelegatingHandler added via AddHttpMessageHandler"
+        },
+        {
+          "left": "Run FluentValidation before every MediatR command handler",
+          "right": "IPipelineBehavior<TRequest, TResponse>"
+        },
+        {
+          "left": "Add caching to an existing IControlRepository already registered in DI",
+          "right": "Scrutor services.Decorate<>"
+        },
+        {
+          "left": "Stamp a correlation ID on every incoming HTTP request before routing",
+          "right": "ASP.NET Core middleware"
+        }
+      ],
+      "explanation": "All four are the same idea: wrap something and add behaviour before and after it. The difference is what gets wrapped. A DelegatingHandler wraps the HTTP send pipeline. A MediatR behaviour wraps a handler. Scrutor's Decorate wraps a service you resolve from DI. Middleware wraps the whole incoming request. Choose the layer whose scope matches the concern. A correlation ID belongs to the request, so it goes in middleware, not on every repository."
+    },
+    {
+      "type": "order",
+      "prompt": "MediatR behaviours are registered in this order: Logging, Validation, Transaction. A CreateBooking command is sent and succeeds. Put the events in the order they happen.",
+      "items": [
+        "Logging behaviour records the command name and starts a timer",
+        "Validation behaviour checks the command and calls next()",
+        "Transaction behaviour opens a database transaction",
+        "CreateBookingHandler saves the booking",
+        "Transaction behaviour commits",
+        "Logging behaviour records the elapsed time and success"
+      ],
+      "explanation": "The behaviour registered first is the outermost layer, like the espresso cup's outer wrapper. On the way in, the order follows registration. On the way out, it reverses. This is why order is a design decision. Validation runs outside the transaction, so a bad command never opens one. Logging sits outermost, so its timing includes validation and the commit. If you swapped Transaction and Validation, every invalid command would pay for a transaction it then rolls back."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A PR adds caching like this. The description says: 'Next sprint I'll add TimingCachingControlRepository for metrics.' What's your review comment?",
+      "code": {
+        "file": "CachingControlRepository.cs",
+        "lang": "cs",
+        "source": "public class CachingControlRepository(AppDbContext db, IMemoryCache cache)\n    : SqlControlRepository(db)\n{\n    public override async Task<IReadOnlyList<Control>> GetByFrameworkAsync(\n        string framework, CancellationToken ct) =>\n        (await cache.GetOrCreateAsync($\"controls:{framework}\", e =>\n        {\n            e.AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5);\n            return base.GetByFrameworkAsync(framework, ct);\n        }))!;\n}\n\n// Program.cs\nbuilder.Services.AddScoped<IControlRepository, CachingControlRepository>();"
+      },
+      "options": [
+        "Approve: inheritance reuses the SQL code and avoids an extra object allocation per request",
+        "Ask for SqlControlRepository to be sealed so nobody else subclasses it by accident",
+        "Approve if caching moves into SqlControlRepository itself, so there's one class to read",
+        "Implement IControlRepository and wrap an injected inner, so caching and timing stack in any order"
+      ],
+      "answer": 3,
+      "explanation": "Inheritance ties caching to one concrete class. It also needs virtual methods. Adding timing then means a new subclass for every combination, and you can't reorder layers without rewriting them. Wrapping the interface keeps each concern in its own small class. You can test it against a fake inner, and you compose the layers in DI. That is composition over inheritance in practice. While you're there, flag the cache key: it has no tenant in it.",
+      "tempting": "Folding caching into the SQL class feels simpler: one file and no wiring. But now the repository can't run uncached. Its tests need both a database and a cache. And timing will end up in the same class next sprint. Sometimes the simple option is right, but not once a second concern is already on its way."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Wrap IControlRepository with two decorators. First, a CachingControlRepository whose cache key includes the tenant and the framework, with a TTL. Second, a TimingControlRepository that measures each call and logs or records the elapsed milliseconds. Wire both in DI, using Scrutor's Decorate or manual factory registration. Add a comment explaining your chosen order. Then write an xUnit test that proves a second call for the same tenant is a cache hit: the inner repository should be called once. For bonus marks, prove that a different tenant misses.",
+    "starter": "public sealed record Control(Guid Id, string TenantId, string Framework, string Title);\n\npublic interface IControlRepository\n{\n    Task<IReadOnlyList<Control>> GetByFrameworkAsync(string framework, CancellationToken ct);\n}\n\npublic interface ITenantContext { string TenantId { get; } }\n\n// TODO: CachingControlRepository (tenant-aware key, TTL)\n\n// TODO: TimingControlRepository (Stopwatch or ILogger/Meter, always calls inner)\n\npublic static class ControlRepositoryRegistration\n{\n    public static IServiceCollection AddControlRepository(this IServiceCollection services)\n    {\n        services.AddMemoryCache();\n        services.AddScoped<IControlRepository, SqlControlRepository>();\n        // TODO: wire decorators and explain the order in a comment\n        return services;\n    }\n}\n\npublic class CachingControlRepositoryTests\n{\n    [Fact]\n    public async Task Second_call_for_same_tenant_hits_cache()\n    {\n        // TODO: fake inner that counts calls; call twice; assert inner called once\n    }\n}",
+    "rubric": [
+      "Caching decorator implements IControlRepository and delegates to an injected inner instance (3)",
+      "Cache key includes both tenant ID and framework (4)",
+      "Cache entries have an explicit TTL (2)",
+      "Timing decorator measures with Stopwatch inside try/finally, so failures are timed too, and always calls inner (3)",
+      "DI wiring is correct, with a comment justifying the order (e.g. timing inside the cache to measure real DB calls) (3)",
+      "Test uses a counting fake inner, makes two same-tenant calls and asserts one inner call (3)",
+      "Extra test or assertion that a different tenant causes a cache miss (2)"
+    ],
+    "max": 20
+  }
+}

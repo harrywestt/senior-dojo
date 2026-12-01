@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Dead Letter Clerk",
+    "taunt": "Wrong address, missing stamp, burning depot: I stamp them all '500' and bin the paperwork that says where it went wrong."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Support reports that requesting an order from another tenant, or a deleted one, returns 500 and pages on-call. What's the right fix?",
+      "code": {
+        "file": "OrdersController.cs",
+        "lang": "cs",
+        "source": "[HttpGet(\"{id:guid}\")]\npublic async Task<OrderDto> Get(Guid id, CancellationToken ct)\n{\n    var order = await _db.Orders\n        .Where(o => o.TenantId == _tenant.Id && o.Id == id)\n        .Select(o => new OrderDto(o.Id, o.Status, o.Total))\n        .FirstAsync(ct);\n\n    return order;\n}"
+      },
+      "options": [
+        "Wrap the query in try/catch (InvalidOperationException) and return NotFound()",
+        "Switch to FirstOrDefaultAsync and return null, so the client gets an empty response",
+        "Use FirstOrDefaultAsync; the service returns a NotFound result; one shared mapper turns it into a 404 ProblemDetails",
+        "Register an IExceptionHandler that maps every InvalidOperationException to 404"
+      ],
+      "answer": 2,
+      "explanation": "A missing order is an expected outcome. It's like a letter to an address that doesn't exist: you send back a returned-to-sender slip, you don't evacuate the sorting office. FirstAsync throws when there's no row, and an unhandled exception becomes a 500. Ask for 'maybe one' with FirstOrDefaultAsync, return a NotFound failure as a value, and let one mapper turn it into a 404 with an application/problem+json body. That body format is RFC 9457 ProblemDetails. Every endpoint then reports 'not found' the same way.",
+      "tempting": "Catching InvalidOperationException looks surgical, but EF Core and LINQ throw that same type for real bugs, such as a sequence with more than one element or a disposed context. You'd be turning genuine faults into a quiet 404, and you'd repeat the try/catch in every controller. Returning null is no better: ASP.NET Core sends 204 No Content, which tells the client the request worked."
+    },
+    {
+      "type": "spot",
+      "prompt": "Every settlement failure in your logs has a stack trace that stops at SettleAsync. None of them show the line inside the payment gateway client that actually failed. Click the line that causes it.",
+      "code": {
+        "file": "PaymentSettlementService.cs",
+        "lang": "cs",
+        "source": "public async Task SettleAsync(Guid paymentId, CancellationToken ct)\n{\n    try\n    {\n        var payment = await _db.Payments.SingleAsync(p => p.Id == paymentId, ct);\n        await _gateway.CaptureAsync(payment.ProviderRef, payment.Amount, ct);\n        await _db.SaveChangesAsync(ct);\n    }\n    catch (Exception ex)\n    {\n        _logger.LogError(ex, \"Settlement failed for {PaymentId}\", paymentId);\n        throw ex;\n    }\n}"
+      },
+      "answerLine": 12,
+      "explanation": "`throw ex;` throws the exception again as if it were brand new. .NET resets its stack trace to this line, so the frames that pointed into the gateway are gone. A bare `throw;` rethrows the same exception with its original trace intact. If you need to add context, wrap it: `throw new SettlementFailedException(paymentId, ex)`. The original then lives on as InnerException, trace and all. Also ask whether this catch is needed at all. Logging and rethrowing means the global handler logs the same failure a second time. Letting it bubble up untouched is often the cleanest choice."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're designing BookingService.CreateAsync. Which of these should come back as a Result failure value rather than a thrown exception? Select all that apply.",
+      "options": [
+        "The Postgres connection times out mid-transaction",
+        "The requested slot was booked by someone else a moment earlier",
+        "A null reference inside your own DTO mapping code",
+        "The venue id doesn't exist for this tenant",
+        "Party size is 0, which fails validation",
+        "The caller disconnects and the request is cancelled (OperationCanceledException)"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "Here's the test. Is this something a well-behaved caller can trigger, and something you'd want to tell them about in a sentence? Validation failures, 'not found' and conflicts all pass. They are part of the contract, like a returned-to-sender slip. A database timeout, a bug in your own code and a cancellation are different. The caller can't fix them by changing the request, and nothing between here and the edge can handle them sensibly. Let those throw. One global handler deals with them. Wrapping infrastructure faults in Result just forces every layer to pass along a failure nobody can act on. Keep cancellation as an exception too, so the framework can stop the work cleanly."
+    },
+    {
+      "type": "match",
+      "prompt": "Your shared error-to-HTTP mapper gets these outcomes from the ordering API. Match each to the response it should produce.",
+      "pairs": [
+        {
+          "left": "Order id doesn't exist for this tenant",
+          "right": "404 ProblemDetails, same shape for 'missing' and 'belongs to another tenant'"
+        },
+        {
+          "left": "Cancelling an order that has already shipped",
+          "right": "409 Conflict ProblemDetails with a stable error type, e.g. order-already-shipped"
+        },
+        {
+          "left": "Quantity is negative and the delivery postcode is blank",
+          "right": "400 ValidationProblemDetails with an errors entry per field"
+        },
+        {
+          "left": "DbUpdateException from a deadlock nobody anticipated",
+          "right": "500 from the global IExceptionHandler: generic title, traceId, no internal details"
+        }
+      ],
+      "explanation": "The request was well formed, but the order's current state forbids the action. That's a conflict (409), not bad input (400). Validation failures get one errors entry per field, so the React form can highlight each input. For 'not found', give the same 404 whether the order is missing or belongs to another tenant, so you don't leak which ids exist. Anything unexpected goes to the global handler. It returns a plain 500 with a traceId you can search your logs for, and never puts SQL or a stack trace in the body."
+    },
+    {
+      "type": "order",
+      "prompt": "An unexpected database failure happens in a .NET 10 API that uses UseExceptionHandler with a registered IExceptionHandler. Put these in the order they happen.",
+      "items": [
+        "OrderRepository throws NpgsqlException because the connection was dropped",
+        "The exception propagates through the service and controller, which have no try/catch",
+        "The UseExceptionHandler middleware catches it",
+        "Registered IExceptionHandler implementations are asked in registration order until one returns true",
+        "The chosen handler logs the exception and writes a ProblemDetails body through IProblemDetailsService",
+        "The client receives a 500 with content type application/problem+json and a traceId"
+      ],
+      "explanation": "This is why controllers don't need a try/catch for faults. Nothing between the repository and the middleware catches the exception, so the original stack trace survives. The middleware hands it to your IExceptionHandler implementations in the order you registered them. The first one that returns true owns the response. That is the one place to log, choose a status code and write the RFC 9457 body. Expected failures never come this way. They travel as Result values and are mapped before any exception exists."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A colleague's PR adds a cancel button to the Next.js orders page. QA reports that cancelling a shipped order shows 'Order cancelled'. What's the root cause?",
+      "code": {
+        "file": "CancelButton.tsx",
+        "lang": "tsx",
+        "source": "type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };\ntype CancelError = { kind: \"not-found\" } | { kind: \"already-shipped\"; shippedAt: string };\n\ndeclare function cancelOrder(id: string): Promise<Result<void, CancelError>>;\n\nexport function CancelButton({ orderId }: { orderId: string }) {\n  const qc = useQueryClient();\n  const onClick = async () => {\n    await cancelOrder(orderId);\n    await qc.invalidateQueries({ queryKey: [\"orders\", orderId] });\n    toast.success(\"Order cancelled\");\n  };\n  return <button onClick={onClick}>Cancel</button>;\n}"
+      },
+      "options": [
+        "cancelOrder isn't wrapped in try/catch, so the failure is swallowed",
+        "It should use useMutation; calling the function directly bypasses TanStack Query's error state",
+        "invalidateQueries runs before the server confirms the cancellation",
+        "The Result is awaited but never inspected; check result.ok and switch on error.kind"
+      ],
+      "answer": 3,
+      "explanation": "cancelOrder doesn't throw. It hands back the failure as a value, and that value is dropped on the floor. Like the C# pitfall, a Result type is only safer if someone actually reads it. Assign the result. If ok is false, switch on error.kind and show a message for each case. Add a default branch that assigns error to a variable typed never. Then TypeScript fails the build if someone adds a new error kind and forgets to handle it here.",
+      "tempting": "try/catch is the reflex. But nothing is thrown, so a catch block never runs and the bug stays. useMutation is a good idea for pending state and retries, but its onError only fires on a rejected promise. A failed Result is a resolved promise, so you'd still need to check ok."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Refactor this controller and service. Expected failures (order not found, order already shipped, missing reason) should travel as a Result<T> instead of exceptions. Write one mapping from your error type to ProblemDetails, then reduce the controller to a single line that calls that mapping. Unexpected exceptions should reach the global IExceptionHandler untouched. Map 'already shipped' to the status code it actually deserves.",
+    "starter": "public sealed class OrderNotFoundException(Guid id) : Exception($\"Order {id} not found\");\npublic sealed class InvalidOrderStateException(string message) : Exception(message);\n\npublic sealed class OrderService(AppDbContext db, TimeProvider clock)\n{\n    public async Task<Order> CancelAsync(Guid id, string reason, CancellationToken ct)\n    {\n        var order = await db.Orders.SingleOrDefaultAsync(o => o.Id == id, ct)\n            ?? throw new OrderNotFoundException(id);\n\n        if (order.Status == OrderStatus.Shipped)\n            throw new InvalidOrderStateException($\"Order {id} has already shipped\");\n        if (string.IsNullOrWhiteSpace(reason))\n            throw new ArgumentException(\"A cancellation reason is required\", nameof(reason));\n\n        order.Cancel(reason, clock.GetUtcNow());\n        await db.SaveChangesAsync(ct);\n        return order;\n    }\n}\n\n[ApiController]\n[Route(\"orders\")]\npublic sealed class OrdersController(OrderService orders) : ControllerBase\n{\n    [HttpPost(\"{id:guid}/cancel\")]\n    public async Task<IActionResult> Cancel(Guid id, CancelRequest body, CancellationToken ct)\n    {\n        try\n        {\n            var order = await orders.CancelAsync(id, body.Reason, ct);\n            return Ok(new OrderDto(order.Id, order.Status));\n        }\n        catch (OrderNotFoundException ex) { return NotFound(ex.Message); }\n        catch (InvalidOrderStateException ex) { return BadRequest(ex.Message); }\n        catch (ArgumentException ex) { return BadRequest(ex.Message); }\n        catch (Exception) { return StatusCode(500); }\n    }\n}\n\npublic sealed record CancelRequest(string Reason);\npublic sealed record OrderDto(Guid Id, OrderStatus Status);\n\n// TODO: define your Error and Result<T> types here,\n// plus one extension that maps a failed Result to ProblemDetails.\n",
+    "rubric": [
+      "Defines a Result<T> and an Error with explicit categories (NotFound, Validation, Conflict) and a stable code per error (4)",
+      "Service returns failure values for not found, already shipped and missing reason; no exceptions are thrown for these expected cases (4)",
+      "A single mapper turns Error into ProblemDetails with correct statuses: 404, 409 for already shipped, 400 ValidationProblemDetails with a per-field errors entry (4)",
+      "Controller has no try/catch and is reduced to a one-line Match/ToActionResult call (3)",
+      "The catch-all is removed, so unexpected exceptions propagate to the global IExceptionHandler with their stack trace intact (2)",
+      "ProblemDetails bodies carry type/title/detail without leaking exception messages or internals (2)",
+      "The Result can't be silently misused, e.g. Value is only reachable via Match or after checking success (1)"
+    ],
+    "max": 20
+  }
+}

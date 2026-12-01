@@ -1,0 +1,89 @@
+{
+  "oneLiner": "A JWT is a readable letter with a tamper-proof seal: your API must check the seal, the issuer, the audience and the expiry every time, and must never trust the letter to say how it should be checked.",
+  "onTheJob": [
+    {
+      "title": "401s right after a key rotation",
+      "story": "The identity provider rotated its signing keys at 02:00. By 02:05 every request to your orders API returns 401, but the tokens look fine when you paste them into a decoder. Someone pinned the old public key in config, or cached the key list and never refreshes it, so the API can't find the key the new tokens were sealed with."
+    },
+    {
+      "title": "Deciding what goes in custom claims",
+      "story": "A teammate wants to add the customer's email, phone number and billing address to the access token so the API can skip a database lookup. Those tokens end up in browser storage, proxy logs and support screenshots, and anyone holding one can read every field. You need a rule for what is safe to put in, and what must stay behind a lookup."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What a JWT is.** Picture a letter with a wax seal. Anyone who picks it up can read it. Only the king's ring can make that seal, so you know it came from him and nobody edited it on the way. A JWT (JSON Web Token) is that letter. It is a string your API receives that says who the caller is and what they may do, with a signature as the seal.\n\n**Three parts, joined by dots.** The shape is `header.payload.signature`. The first two are JSON turned into text. The third is the seal.\n\n| Part | As sent | Decoded |\n|---|---|---|\n| header | `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9` | `{\"alg\":\"HS256\",\"typ\":\"JWT\"}` |\n| payload | `eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ` | `{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}` |\n| signature | more encoded bytes | not JSON, not readable |\n\nTo decode by hand: split on the dots, decode the first two parts, read the JSON. No key needed.\n\n**base64url is a disguise, not a lock.** It is a way to write any bytes using only letters, digits, `-` and `_`, so the token is safe in a URL or header. It hides nothing. Anyone can reverse it.\n\n| Input text | base64url output |\n|---|---|\n| `Hi` | `SGk` |\n| `{\"a\":1}` | `eyJhIjoxfQ` |\n\n**Signed, not encrypted.** The normal token is a JWS (JSON Web Signature). Anyone can read it, but nobody can change it without being caught. A JWE (JSON Web Encryption) is the rarer cousin that actually hides the contents. If your token is a JWS, treat the payload as public.\n\n**The seal: two ways to make it.** The signature is computed over the exact text `header.payload`. Change one character and the seal no longer matches.\n\n| | HS256 | RS256 |\n|---|---|---|\n| Keys | one shared secret | a private key signs, a public key verifies |\n| Who can mint tokens | anyone who can verify | only the private key holder |\n| Typical use | one app talking to itself | an identity provider like Auth0 serving many APIs |\n\nTamper example. Before: payload says `\"role\":\"user\"`, signature matches. After someone edits it to `\"role\":\"admin\"`: signature no longer matches, so you reject it.\n\n**Claims.** A claim is one fact in the payload. Times are Unix seconds (seconds since 1 January 1970).\n\n| Claim | Meaning |\n|---|---|\n| `iss` | issuer: who made this token |\n| `sub` | subject: who it is about |\n| `aud` | audience: which API it is meant for |\n| `exp` | expiry: when it stops being valid |\n| `nbf` | not before: when it starts being valid |\n| `iat` | issued at: when it was made |"
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Where the public key comes from.** With RS256, the provider publishes its public keys at a URL. That list is a JWKS (JSON Web Key Set). Each key has an ID called `kid`, and the token header says which `kid` signed it. Your API looks up the key with that ID and verifies the seal.\n\n**Key rotation.** Providers replace signing keys regularly. They publish the new key, start signing with it, and retire the old one later. For a while, tokens with different `kid` values are both in flight. An API that pins one key, or caches the list forever, breaks the moment the provider switches. The fix is to select by `kid`, and re-fetch the list when you meet a `kid` you don't know (with a rate limit, so a flood of junk tokens can't make you hammer the provider).\n\n**The validation steps, in order.**\n\n1. Split into three parts and decode the header.\n2. Check `alg` against an allow-list **you** chose, such as RS256 only.\n3. Find the key by `kid` and verify the signature.\n4. Check `iss` matches the issuer you expect, exactly.\n5. Check `aud` contains your API's identifier.\n6. Check `exp` is in the future and `nbf` is in the past, allowing a little clock skew. Clock skew means servers' clocks disagree by a few seconds, so allow 30 to 60 seconds of slack.\n\nOnly after all six pass do you read the claims and trust them.\n\n**Why the allow-list matters.** The header is written by the sender, so it can lie. With `alg: none` the sender says \"no signature needed\", and a careless library accepts it. In alg confusion, the attacker sets `alg` to HS256 and signs with your RSA *public* key as if it were a shared secret. A library that obeys the header then uses that public key as the HMAC secret and the forged token verifies. You stop both by deciding the algorithm yourself.\n\n**Auth0 claims.** `sub` identifies the user or client. `scope` is a space-separated string of permissions the user granted to the app. `permissions` is an array of what the user may do, if you turn on RBAC (role-based access control) and add permissions to the access token. Custom claims must be namespaced with a URL you own, for example `https://api.orders.example.com/tenant_id`. Auth0 drops un-namespaced custom claims.\n\n**The revocation problem.** A JWT stays valid until `exp`. Nobody asks the issuer on each request, so you can't take one back. There are three common answers:\n\n- **Short lifetimes:** access tokens live 5 to 15 minutes, so a stolen one dies soon.\n- **Refresh tokens:** a long-lived token the client swaps at the issuer for a fresh access token. The issuer can refuse, which is your real revocation point.\n- **Deny-list:** the API checks each token's `jti` (a unique token ID) or `sub` against a list of revoked ones. It works, but you have brought back a lookup per request.\n\n**ASP.NET Core.** `AddJwtBearer` with `Authority` and `Audience` does most of the work. It reads the provider's discovery document, loads the JWKS, caches it, and refreshes when it sees an unknown `kid`. Set `MapInboundClaims = false` so `sub` stays `sub` instead of being renamed to a long URI. See the code below."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that JWTs fit.**\n\n- Several APIs trust one identity provider, and you don't want each of them calling it on every request.\n- Callers are mobile apps, SPAs or other services, not just a browser on your own domain.\n- You can live with \"revoked within minutes\", not \"revoked instantly\".\n\n**The simpler alternative that is often enough.** One web app, one backend, one domain? A server-side session with a cookie is simpler. The cookie holds a random ID, the server stores the session, and logging someone out is just deleting a row. You get instant revocation for free. Many teams pick JWTs for fashion and then rebuild a session store to get revocation back.\n\n**Opaque tokens.** An opaque token is a random string with no readable content. The API asks the issuer \"is this valid, and who is it?\" (introspection). You pay a network call and get instant revocation and no leaked claims. Good for high-risk operations.\n\n**What seniors argue about.**\n\n- **Fat or thin tokens.** Fat tokens carry roles and permissions, which saves lookups but goes stale until the token expires. Thin tokens carry `sub` only and the API looks up the rest. Most teams settle on stable, non-sensitive facts in the token (tenant ID, permissions) and everything volatile or personal behind a lookup.\n- **Lifetime.** Five minutes means more refreshes and more load on the issuer. An hour means a longer window for a stolen token.\n- **Where the browser keeps it.** Local storage is readable by any injected script. An HttpOnly cookie isn't, but brings CSRF (cross-site request forgery) concerns. There is no free option."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "An orders API sits behind Auth0. It was built months ago by someone who wanted to avoid a network call at startup, so the public key was copied from the JWKS into app settings and used as `IssuerSigningKey`. Everything worked.\n\nAt 02:00 Auth0 rotates its signing key. New tokens now carry a different `kid`. The API still holds only the old key, so every new token fails signature validation and the response is 401. Tokens issued before the rotation keep working until they expire, which makes the incident look intermittent. That confuses the on-call engineer for twenty minutes.\n\nPasting a failing token into a decoder shows a perfectly good payload. That is the clue. Decoding proves nothing, because only the signature check failed. The header's `kid` doesn't match the pinned key.\n\nThe fix is to stop pinning. Set `Authority` and let JwtBearer load the JWKS through discovery. When it sees an unknown `kid`, the handler asks its configuration manager to refresh, and the new key is picked up within minutes. While the team is in the config, they notice `ValidateAudience` is off. A token minted for the billing API would be accepted by orders. They turn it on, restrict `alg` to RS256 and cut `ClockSkew` from the 30 minutes someone once set down to 30 seconds.\n\nThe last change goes into the runbook: after any identity provider change, call an endpoint with a fresh token before you go home."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **`alg: none` and alg confusion.** Never let the token's header choose the algorithm. Allow-list it (RS256 only) in the library config.\n- **Not validating audience.** Without the `aud` check, a token minted for another API that the same issuer serves is valid on yours. Always set and check `Audience`.\n- **Skipping `iss`.** Any issuer whose keys you trust must be the *only* one you accept. Compare the issuer exactly.\n- **Putting PII in tokens.** The payload is public text. Emails, phone numbers and addresses end up in logs, browser storage and screenshots. Keep IDs and coarse permissions only, and look up the rest.\n- **Pinning or never refreshing keys.** Key rotation then looks like a random outage. Select by `kid` and refresh on an unknown one, with a rate limit.\n- **Huge clock skew.** A 30-minute skew silently extends every token's life by 30 minutes. Use 30 to 60 seconds.\n- **Trusting decoded claims before verifying.** Decoding is not validating. Read claims only after the signature, `iss`, `aud` and `exp` checks pass.\n- **Long-lived access tokens with no revocation plan.** If you can't take a token back, make it short-lived and put revocation at the refresh token.\n- **Un-namespaced custom claims.** In Auth0 they get dropped. Use a URL you own as the claim name."
+    }
+  ],
+  "code": [
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "before: a pinned key and checks switched off. Rotation breaks it, and any token from the issuer is accepted.",
+      "source": "builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(o =>\n    {\n        o.TokenValidationParameters = new TokenValidationParameters\n        {\n            IssuerSigningKey = pinnedKey, // copied from the JWKS once\n            ValidateAudience = false,\n            ValidateIssuer = false,\n            ValidateLifetime = true,\n            ClockSkew = TimeSpan.FromMinutes(30)\n        };\n    });",
+      "bad": [
+        6,
+        7,
+        8,
+        10
+      ],
+      "good": []
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after: discovery loads and refreshes the keys; audience, issuer, algorithm and skew are all explicit.",
+      "source": "builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(o =>\n    {\n        o.Authority = \"https://example-tenant.eu.auth0.com/\"; // JWKS via discovery\n        o.Audience = \"https://api.orders.example.com\";\n        o.MapInboundClaims = false; // keep \"sub\" as \"sub\"\n        o.TokenValidationParameters = new TokenValidationParameters\n        {\n            ValidAlgorithms = [SecurityAlgorithms.RsaSha256],\n            ClockSkew = TimeSpan.FromSeconds(30),\n            NameClaimType = \"sub\"\n        };\n    });",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        9,
+        10
+      ]
+    },
+    {
+      "file": "verify.ts",
+      "lang": "ts",
+      "caption": "before: first key in the list, no header check, and claims trusted after only the signature passes.",
+      "source": "import { createPublicKey, createVerify } from \"node:crypto\";\n\nexport function verify(token: string, jwks: JsonWebKey[]) {\n  const [h, p, s] = token.split(\".\");\n  const key = createPublicKey({ key: jwks[0], format: \"jwk\" });\n  const ok = createVerify(\"RSA-SHA256\").update(`${h}.${p}`).verify(key, s, \"base64url\");\n  if (!ok) throw new Error(\"bad signature\");\n  return JSON.parse(Buffer.from(p, \"base64url\").toString());\n}",
+      "bad": [
+        5,
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "verify.ts",
+      "lang": "ts",
+      "caption": "after: algorithm allow-list, key chosen by kid, then iss, aud and the time window.",
+      "source": "import { createPublicKey, createVerify } from \"node:crypto\";\n\ntype Jwk = JsonWebKey & { kid?: string };\n\nexport function verify(token: string, jwks: Jwk[], now = Date.now() / 1000) {\n  const [h, p, s] = token.split(\".\");\n  const header = JSON.parse(Buffer.from(h, \"base64url\").toString());\n  if (header.alg !== \"RS256\") throw new Error(\"alg not allowed\");\n  const jwk = jwks.find((k) => k.kid === header.kid);\n  if (!jwk) throw new Error(\"unknown kid: refetch the JWKS\");\n  const key = createPublicKey({ key: jwk, format: \"jwk\" });\n  const ok = createVerify(\"RSA-SHA256\").update(`${h}.${p}`).verify(key, s, \"base64url\");\n  if (!ok) throw new Error(\"bad signature\");\n  const c = JSON.parse(Buffer.from(p, \"base64url\").toString());\n  if (c.iss !== ISSUER || ![c.aud].flat().includes(AUDIENCE)) throw new Error(\"wrong iss/aud\");\n  if (c.exp < now - 30 || (c.nbf ?? 0) > now + 30) throw new Error(\"outside valid window\");\n  return c;\n}",
+      "bad": [],
+      "good": [
+        8,
+        9,
+        10,
+        15,
+        16
+      ]
+    }
+  ],
+  "soundbite": "Most likely the API has a pinned or cached signing key, so tokens signed with the provider's new key (a new kid) fail the signature check and return 401. The fix is to load keys from the JWKS endpoint through discovery, pick the key by kid, and refresh when an unknown kid appears."
+}

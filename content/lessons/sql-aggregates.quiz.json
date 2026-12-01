@@ -1,0 +1,130 @@
+{
+  "monster": {
+    "name": "The Recount Wraith",
+    "taunt": "Every ballot counted twice. Call it a landslide and nobody checks the turnout."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Finance reports that monthly revenue is higher than the payments ledger, but only for months with many multi-item orders. The join exists only to exclude gift-card lines. What is the right fix?",
+      "code": {
+        "file": "reports/monthly_revenue.sql",
+        "lang": "sql",
+        "source": "SELECT date_trunc('month', o.placed_at) AS month,\n       SUM(o.total_amount)             AS revenue\nFROM orders o\nJOIN order_items oi ON oi.order_id = o.id\nWHERE o.status = 'paid'\n  AND oi.sku NOT LIKE 'GIFT-%'\nGROUP BY 1\nORDER BY 1;"
+      },
+      "options": [
+        "Change SUM(o.total_amount) to SUM(DISTINCT o.total_amount)",
+        "Sum at line level instead: SUM(oi.quantity * oi.unit_price), keeping the join",
+        "Add o.id to the GROUP BY so each order is only counted once",
+        "Switch to LEFT JOIN so orders without items are counted properly"
+      ],
+      "answer": 1,
+      "explanation": "The join creates one row per line item, so an order with three lines contributes its total_amount three times. That is a fan-out. Because the filter is on line items, the totals should be summed at line level. That gives one value per line, and nothing is repeated.",
+      "tempting": "SUM(DISTINCT ...) removes duplicate values, not duplicate orders. Two different orders that both total £49.99 collapse into one, so the report is wrong in the other direction and the error is harder to spot."
+    },
+    {
+      "type": "spot",
+      "prompt": "In the per-customer usage summary for the pricing review, customers with no calls in 30 days show api_calls = 1, so dormant accounts look slightly active. Click the line that causes it.",
+      "code": {
+        "file": "pricing/usage_summary.sql",
+        "lang": "sql",
+        "source": "SELECT c.id,\n       c.name,\n       COUNT(*)            AS api_calls,\n       MAX(u.called_at)    AS last_call\nFROM customers c\nLEFT JOIN usage_events u\n       ON u.customer_id = c.id\n      AND u.called_at >= now() - interval '30 days'\nGROUP BY c.id\nORDER BY api_calls DESC;"
+      },
+      "answerLine": 3,
+      "explanation": "A LEFT JOIN keeps a customer with no matching events as one row, with every u column set to NULL. COUNT(*) counts that row, so the result is 1. COUNT(u.id) skips NULLs and correctly returns 0. Selecting c.name while grouping only by c.id is fine in Postgres: id is the primary key, so name is fixed by it (this is called functional dependency)."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're reviewing this compliance dashboard query in Postgres. All three counts and maturity_score are integers, and maturity_score and owner_id can be NULL. Which statements are true? Select all that apply.",
+      "code": {
+        "file": "dashboards/control_summary.sql",
+        "lang": "sql",
+        "source": "SELECT tenant_id,\n       COUNT(*) FILTER (WHERE status = 'implemented')\n         / COUNT(*) * 100              AS pct_implemented,\n       AVG(maturity_score)             AS avg_maturity,\n       COUNT(owner_id)                 AS owned_controls\nFROM controls\nGROUP BY tenant_id;"
+      },
+      "options": [
+        "pct_implemented is 0 for every tenant that isn't 100% implemented",
+        "avg_maturity treats controls with no score as 0, which drags the average down",
+        "owned_controls leaves out controls that have no owner",
+        "100.0 * COUNT(*) FILTER (WHERE status = 'implemented') / COUNT(*) gives a real percentage",
+        "The FILTER clause also restricts the second COUNT(*), so the ratio is always 1",
+        "Moving status = 'implemented' into WHERE gives the same percentage with less syntax"
+      ],
+      "answers": [
+        0,
+        2,
+        3
+      ],
+      "explanation": "An integer divided by an integer gives an integer in Postgres, so 37/80 becomes 0 before the multiply. Putting 100.0 first makes the whole sum decimal. AVG skips NULLs instead of treating them as 0, so it averages only the scored controls. COUNT(col) skips NULLs too. FILTER applies only to the aggregate it's attached to. WHERE would remove rows before grouping, so the denominator would shrink to the implemented controls only."
+    },
+    {
+      "type": "order",
+      "prompt": "A colleague asks why they can't use a SELECT alias in WHERE, but can use one in ORDER BY. Put these steps in the order Postgres logically evaluates them.",
+      "items": [
+        "FROM and JOINs build the combined rows",
+        "WHERE discards individual rows",
+        "GROUP BY collapses rows into groups",
+        "HAVING discards whole groups",
+        "SELECT computes output columns and their aliases",
+        "ORDER BY arranges the output"
+      ],
+      "explanation": "WHERE runs before any group exists, so it can't see aggregates or SELECT aliases. HAVING runs after grouping, so it can test COUNT(*) and similar. Aliases are created in SELECT, which comes near the end. Only ORDER BY runs after it. The planner can reorder the physical work, but the result must match this logical order."
+    },
+    {
+      "type": "match",
+      "prompt": "Pricing wants a single row per tenant from memberships(tenant_id, user_id, workspace_id, last_login_at). Match each column they asked for to the expression that produces it.",
+      "pairs": [
+        {
+          "left": "Billable seats: every membership row, including people who never logged in",
+          "right": "COUNT(*)"
+        },
+        {
+          "left": "Seats that have ever logged in (last_login_at is set)",
+          "right": "COUNT(last_login_at)"
+        },
+        {
+          "left": "Unique people, even if one person sits in several workspaces",
+          "right": "COUNT(DISTINCT user_id)"
+        },
+        {
+          "left": "Seats active this month, next to total seats in the same row",
+          "right": "COUNT(*) FILTER (WHERE last_login_at >= date_trunc('month', now()))"
+        }
+      ],
+      "explanation": "COUNT(*) counts rows. COUNT(col) counts rows where col isn't NULL. COUNT(DISTINCT col) counts unique non-NULL values. FILTER, or SUM(CASE WHEN ... THEN 1 ELSE 0 END) outside Postgres, counts a subset without removing rows from the other columns. This is conditional aggregation. It's what lets one query return several differently filtered counts side by side."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "Election-night dashboard: list constituencies with more than 1,000 verified ballots. Postgres rejects this with 'column \"ballots.verified\" must appear in the GROUP BY clause'. What change do you approve?",
+      "code": {
+        "file": "election/results.sql",
+        "lang": "sql",
+        "source": "SELECT constituency_id,\n       COUNT(*) AS verified_votes\nFROM ballots\nGROUP BY constituency_id\nHAVING COUNT(*) > 1000\n   AND verified = true;"
+      },
+      "options": [
+        "Add verified to the GROUP BY so the HAVING clause can reference it",
+        "Replace verified = true with bool_and(verified) in the HAVING",
+        "Move verified = true to WHERE, keeping COUNT(*) > 1000 in HAVING",
+        "Move both conditions into WHERE so filtering happens as early as possible"
+      ],
+      "answer": 2,
+      "explanation": "'Verified' describes a single ballot, so it is a row filter and belongs in WHERE. 'More than 1,000' describes a constituency, so it is a group filter and belongs in HAVING. With verified in WHERE, unverified ballots are dropped first, and COUNT(*) counts only verified ones.",
+      "tempting": "bool_and(verified) compiles, but it asks a different question: 'are all ballots in this constituency verified?' One unverified ballot removes the whole constituency, and COUNT(*) still includes the unverified ones."
+    }
+  ],
+  "special": {
+    "kind": "sql",
+    "prompt": "Compliance review for the sandbox. Check the Tables button for exact column names before you start.\n\nQuery 1: return one row per tenant with the tenant name, total controls, separate columns implemented / in_progress / not_started (counts of controls in each status), and pct_implemented rounded to 1 decimal place. Only include tenants with more than 40 controls.\n\nQuery 2: for each tenant, return the average risk score (likelihood * impact) across open risks only, rounded to 2 decimal places, plus how many open risks were averaged. Decide what 'open' means from the data (status and/or closed_at), and say in a comment why.\n\nWatch for integer division in the percentage. Don't let a join multiply rows before you aggregate.",
+    "starter": "-- Query 1: controls by status per tenant\nSELECT t.id,\n       t.name\n       -- total, implemented, in_progress, not_started, pct_implemented\nFROM tenants t\nJOIN controls c ON c.tenant_id = t.id\nGROUP BY t.id, t.name;\n\n-- Query 2: average open-risk score per tenant\n-- 'open' means: ...\nSELECT r.tenant_id\n       -- avg risk score, open risk count\nFROM risks r\nGROUP BY r.tenant_id;",
+    "rubric": [
+      "Status columns built with conditional aggregation (SUM(CASE ...) or FILTER), one row per tenant (4)",
+      "pct_implemented uses real division (e.g. 100.0 * ...), divides by total controls, rounded to 1 dp (4)",
+      "More than 40 controls enforced with HAVING COUNT(*) > 40, not in WHERE (3)",
+      "Tenant name selected without breaking grouping rules (grouped, or covered by the tenant key) (2)",
+      "Open-risk filter in WHERE with a stated, data-backed definition; AVG(likelihood * impact) per tenant (4)",
+      "Risk query avoids fan-out (no join to controls or evidence before averaging) and reports the count alongside the average (3)"
+    ],
+    "max": 20
+  }
+}

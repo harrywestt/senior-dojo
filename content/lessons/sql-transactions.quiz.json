@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Double-Stamp Clerk",
+    "taunt": "Two cashiers, one ledger, and I only remember whoever wrote last."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "The payment provider slows down to 20-second responses. Within minutes, approvals for the same change request start timing out and the connection pool is exhausted. Click the line that causes it.",
+      "code": {
+        "file": "ChangeRequestsController.cs",
+        "lang": "cs",
+        "source": "public async Task<IResult> Approve(Guid id, CancellationToken ct)\n{\n    await using var tx = await db.Database.BeginTransactionAsync(ct);\n    var request = await db.ChangeRequests\n        .FromSql($\"SELECT * FROM change_requests WHERE id = {id} FOR UPDATE\")\n        .SingleAsync(ct);\n    if (request.Status != RequestStatus.Pending) return Results.Conflict();\n    request.Status = RequestStatus.Approved;\n    request.ApprovedBy = currentUser.Id;\n    await billing.ChargeAsync(request.CustomerId, request.Amount, ct);\n    await db.SaveChangesAsync(ct);\n    await tx.CommitAsync(ct);\n    return Results.Ok();\n}"
+      },
+      "answerLine": 10,
+      "explanation": "The row lock from FOR UPDATE lasts until the commit. Line 10 makes an HTTP call while that lock is held, so the transaction lives as long as the slowest network request. Every other approval of that row waits behind it, and every waiting request holds a pooled connection. The lock itself is fine. It just has to be short. Commit the approval first, then call billing afterwards, ideally through an outbox or a queue so a failed charge can be retried."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "In Postgres at the default READ COMMITTED level, seats_left for slot 42 is 1. Both sessions start together. What does Session B's UPDATE do?",
+      "code": {
+        "file": "book-slot.sql",
+        "lang": "sql",
+        "source": "-- Session A\nBEGIN;\nUPDATE slots SET seats_left = seats_left - 1\nWHERE id = 42 AND seats_left > 0;\n-- Session B, same moment\nBEGIN;\nUPDATE slots SET seats_left = seats_left - 1\nWHERE id = 42 AND seats_left > 0;\n-- Session A\nCOMMIT;"
+      },
+      "options": [
+        "Updates 1 row straight away, and seats_left ends at -1 once both commit",
+        "Fails with a serialization error as soon as Session A commits",
+        "Uses its starting snapshot, sees 1, and also writes 0, so one booking is silently lost",
+        "Waits for A's row lock, then re-checks the WHERE against the committed row and updates 0 rows"
+      ],
+      "answer": 3,
+      "explanation": "Readers don't block writers in Postgres, but two writers on the same row do. B waits for A's row lock. When A commits, B doesn't use its old view of the row. It re-reads the latest committed version and checks the WHERE clause again. seats_left is now 0, so B updates 0 rows. Your code checks the affected-row count and tells the user the slot is full. A single conditional UPDATE is often all you need: no explicit lock, no version column.",
+      "tempting": "A serialization error is what REPEATABLE READ or SERIALIZABLE would raise here. READ COMMITTED re-checks the WHERE clause on the new row version and carries on quietly."
+    },
+    {
+      "type": "multi",
+      "prompt": "Three workers poll this job queue every second. Reviewing the design, which statements are true? Select all that apply.",
+      "code": {
+        "file": "claim-jobs.sql",
+        "lang": "sql",
+        "source": "BEGIN;\nWITH next AS (\n  SELECT id FROM jobs\n  WHERE status = 'pending'\n  ORDER BY created_at\n  LIMIT 10\n  FOR UPDATE SKIP LOCKED\n)\nUPDATE jobs SET status = 'running', locked_at = now()\nFROM next WHERE jobs.id = next.id\nRETURNING jobs.id, jobs.payload;\nCOMMIT;"
+      },
+      "options": [
+        "Two workers running this at the same moment never claim the same job",
+        "Jobs are processed in strict created_at order across all workers",
+        "If a worker dies after COMMIT, its jobs stay 'running' until something reclaims stale locked_at rows",
+        "Without SKIP LOCKED, workers would queue up waiting for the same first ten rows",
+        "A partial index on created_at WHERE status = 'pending' keeps the poll cheap as finished jobs pile up",
+        "Processing each job inside this transaction would be safer, because the lock protects it until it's done"
+      ],
+      "answers": [
+        0,
+        2,
+        3,
+        4
+      ],
+      "explanation": "FOR UPDATE locks the rows a worker picks. SKIP LOCKED tells the other workers to step past those rows instead of waiting on them, so each job goes to exactly one worker. The trade-off is ordering: each worker takes the oldest unlocked rows, so global FIFO is only approximate. Claiming in a short transaction and processing outside it is right, but you then need a lease: a sweeper that resets jobs whose locked_at is too old. Doing the work inside the transaction holds locks and a connection for the whole job, which is the long-transaction trap again."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each production incident to the anomaly behind it.",
+      "pairs": [
+        {
+          "left": "Two support agents edit a customer's notes; the second Save wipes out the first agent's changes",
+          "right": "Lost update"
+        },
+        {
+          "left": "Two on-call engineers both go off rota; each first checked that someone else was still on call",
+          "right": "Write skew"
+        },
+        {
+          "left": "A capacity check counts bookings for a slot twice in one transaction and gets different totals because a booking was inserted",
+          "right": "Phantom read"
+        },
+        {
+          "left": "An invoice job reads a balance, reads it again later in the same transaction, and gets a different value after a refund",
+          "right": "Non-repeatable read"
+        }
+      ],
+      "explanation": "Lost update: both read the row, both write back their own version, and the last write wins. Write skew is subtler. Each transaction updates a different row, but each made its decision from a shared fact that the other one changed. Row locks on the rows you write won't catch it, so you need SERIALIZABLE or a lock on the thing you checked. A phantom is a new row that appears in a range you already queried. A non-repeatable read is an existing row that changes between two reads. Postgres's REPEATABLE READ prevents both of those last two, because the whole transaction reads from one snapshot."
+    },
+    {
+      "type": "order",
+      "prompt": "An admin approves a change request that another admin approved a second earlier. ChangeRequest has a uint Version property mapped with IsRowVersion() (Npgsql maps it to xmin). Put these in the order they happen.",
+      "items": [
+        "EF Core loads the row and remembers its xmin as the original value",
+        "The admin sets Status to Approved and the handler calls SaveChangesAsync",
+        "EF Core sends UPDATE … WHERE id = @id AND xmin = @originalXmin",
+        "Postgres updates 0 rows because the other admin's commit gave the row a new xmin",
+        "EF Core throws DbUpdateConcurrencyException",
+        "The handler returns 409 Conflict and the client reloads the latest state"
+      ],
+      "explanation": "Optimistic concurrency doesn't lock anything. It writes conditionally and checks the result. xmin is a system column that Postgres changes every time a row is updated, so it works as a free version number with no migration. If the WHERE matches 0 rows, someone else got there first. EF Core turns that into DbUpdateConcurrencyException, and your job is to turn that into a clear 409. Don't retry blindly: re-applying the same change on top of someone else's decision brings the lost update back."
+    },
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "Admins open a change request in a form and often leave it open for ten minutes before clicking Approve or Reject. Two admins sometimes work the same queue. What do you ship?",
+      "options": [
+        "Open a transaction with SELECT … FOR UPDATE when the form loads, and commit when they click Approve",
+        "Leave it as last write wins, and add an audit log so you can see who overwrote whom",
+        "Send the row version with the form, check it on save, and return 409 with the latest state on a mismatch",
+        "Run the Approve endpoint at SERIALIZABLE so Postgres detects the conflict for you"
+      ],
+      "answer": 2,
+      "explanation": "Conflicts are rare and the gap between reading and writing is long, which is exactly where optimistic concurrency fits. Round-trip the version (the xmin token), let the UPDATE check it, and show the second admin 'this was already approved by Sam'. Nothing is held open while a human thinks. Pessimistic locking suits short, hot, server-side critical sections. It doesn't suit a form that someone might leave open over lunch.",
+      "tempting": "SERIALIZABLE only protects reads and writes inside one transaction. The admin's read happened in a different HTTP request ten minutes ago, so the database can't link it to the approve. It sees one clean UPDATE and lets it through."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Two admins click Approve on the same pending change request at the same moment. Both get 200 OK, two approval emails go out, and the downstream rollout runs twice. Write a short design note: (1) describe the bug as a step-by-step interleaving and name it; (2) show Fix A in EF Core using an optimistic concurrency token, including what the handler does when the conflict fires; (3) show Fix B in SQL using SELECT … FOR UPDATE (or an equivalent conditional UPDATE), inside a short transaction; (4) say which one you'd ship for this admin screen and why, and name what the other approach would be better for.",
+    "starter": "## 1. The bug\nInterleaving (Admin A / Admin B):\n- \n\nName:\n\n## 2. Fix A: optimistic (EF Core)\n```cs\n// entity + config\n\n// handler\n```\n\n## 3. Fix B: pessimistic (SQL)\n```sql\nBEGIN;\n\nCOMMIT;\n```\n\n## 4. What I'd ship and why\n",
+    "rubric": [
+      "Walks through the interleaving (both read Pending, both write Approved) and names it a lost update / check-then-act race (4)",
+      "EF Core fix: version token mapped to xmin via IsRowVersion (or [Timestamp]), catches DbUpdateConcurrencyException, returns 409 rather than retrying blindly (4)",
+      "SQL fix: locks the row with FOR UPDATE and re-checks status after acquiring the lock, or uses UPDATE … WHERE status = 'pending' and checks rows affected (4)",
+      "Keeps the transaction short: emails, rollout and HTTP calls happen after commit (e.g. outbox), never while the lock is held (3)",
+      "Chooses one with real trade-offs: conflict UX, how long the read-to-write gap is, contention, and where each approach fits better (5)"
+    ],
+    "max": 20
+  }
+}

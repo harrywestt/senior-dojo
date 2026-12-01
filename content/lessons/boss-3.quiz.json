@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "Scanwyrm, Hoarder of Full Table Scans",
+    "taunt": "Every row, every time, one by one. Your big customers can wait. I've got all night."
+  },
+  "questions": [
+    {
+      "type": "order",
+      "prompt": "Support says the 'Controls overview' page takes 9 seconds for your largest tenants but feels fine for small ones. Put these steps in the order you should do them.",
+      "items": [
+        "Reproduce it with a big tenant's data and write down the baseline time",
+        "Open the request trace and split the 9 seconds into database, outbound calls and app code",
+        "Capture the exact SQL EF Core sends for the slowest database span",
+        "Run EXPLAIN ANALYZE on that SQL using the big tenant's id",
+        "Fix the single biggest measured contributor",
+        "Measure again against the baseline before starting on the next contributor"
+      ],
+      "explanation": "Measure before you touch anything. If small tenants are fine and big ones are slow, the cost grows with row count, so you must reproduce it with big-tenant data. A local dataset of 20 rows will hide the problem. The trace tells you which bucket to open. Only then does it make sense to pull the generated SQL and ask Postgres how it runs it. Postgres can pick a different plan for a tenant with 40,000 rows than for one with 40, so explain it with the real tenant id. Fix one thing at a time and re-measure each time. Otherwise you can't tell which change actually helped."
+    },
+    {
+      "type": "spot",
+      "prompt": "The trace for one slow request shows a single SQL query taking 600 ms, followed by about 1,200 outbound HTTP spans of roughly 6 ms each, one after another. Click the line that causes the HTTP spans.",
+      "code": {
+        "file": "ControlsOverviewQuery.cs",
+        "lang": "cs",
+        "source": "public async Task<IReadOnlyList<ControlRow>> GetAsync(Guid tenantId, CancellationToken ct)\n{\n    var controls = await db.Controls\n        .Where(c => c.TenantId == tenantId)\n        .Include(c => c.Evidence).ThenInclude(e => e.Owner)\n        .ToListAsync(ct);\n\n    var rows = new List<ControlRow>(controls.Count);\n    foreach (var c in controls)\n    {\n        var status = await integrations.GetStatusAsync(c.IntegrationId, ct);\n        rows.Add(new ControlRow(c.Name, c.Evidence.Count, status));\n    }\n    return rows;\n}"
+      },
+      "answerLine": 11,
+      "explanation": "Line 11 makes one network call per control, and the await inside the loop makes each call wait for the previous one to finish. 1,200 controls × 6 ms is over 7 seconds, before you count any slow responses. It's the N+1 problem, moved from the database to an HTTP API. The fix sits behind an adapter: collect the distinct IntegrationIds and make one batch call if the provider supports it. If it doesn't, run the calls with bounded concurrency. Either way the rest of the code keeps talking to the same interface."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "This is the plan for the overview's main query when run for a big tenant. Which index makes the biggest difference here?",
+      "code": {
+        "file": "explain.txt",
+        "lang": "sql",
+        "source": "-- SELECT id, name, status, updated_at FROM controls\n-- WHERE tenant_id = $1 AND archived_at IS NULL\n-- ORDER BY updated_at DESC LIMIT 50;\nLimit  (actual time=2104.3..2104.4 rows=50)\n  ->  Sort  (actual time=2104.3..2104.3 rows=50)\n        Sort Key: updated_at DESC\n        Sort Method: top-N heapsort\n        ->  Seq Scan on controls  (actual time=0.02..1980.6 rows=41200)\n              Filter: ((archived_at IS NULL) AND (tenant_id = '…'))\n              Rows Removed by Filter: 2890000"
+      },
+      "options": [
+        "CREATE INDEX ON controls (tenant_id);",
+        "CREATE INDEX ON controls (updated_at DESC, tenant_id);",
+        "CREATE INDEX ON controls (tenant_id, updated_at DESC) WHERE archived_at IS NULL;",
+        "CREATE INDEX ON controls (archived_at);"
+      ],
+      "answer": 2,
+      "explanation": "Postgres currently reads all 2.9 million rows, keeps the 41,200 that belong to this tenant, then sorts them to find the top 50. The index on (tenant_id, updated_at DESC) jumps straight to this tenant's rows, which are already stored newest first. Postgres reads 50 index entries and stops, with no scan and no sort. The WHERE clause makes it a partial index: archived rows are left out entirely, so the index is smaller and you don't need a separate filter.",
+      "tempting": "An index on tenant_id alone removes the full table scan, so the plan looks fixed. But Postgres still has to fetch all 41,200 of that tenant's rows and sort them on every page load. The query gets faster, and stays slow for exactly the big tenants who complained."
+    },
+    {
+      "type": "multi",
+      "prompt": "The page shows only each control's name, its evidence count and the distinct owner names. Which changes to this query genuinely reduce the work? Select all that apply.",
+      "code": {
+        "file": "ControlsOverviewQuery.cs",
+        "lang": "cs",
+        "source": "var controls = await db.Controls\n    .Where(c => c.TenantId == tenantId)\n    .Include(c => c.Evidence)\n        .ThenInclude(e => e.Owner)\n    .Include(c => c.Evidence)\n        .ThenInclude(e => e.Attachments)\n    .ToListAsync(ct);\n\nreturn controls.Select(c => new ControlRow(\n    c.Name,\n    c.Evidence.Count,\n    c.Evidence.Select(e => e.Owner.Name).Distinct().ToList()))\n    .ToList();"
+      },
+      "options": [
+        "Turn on lazy loading so evidence and owners load only when the mapping touches them",
+        "Move the Select into the query so SQL returns only name, evidence count and owner names",
+        "Wrap the query in a Serializable transaction so the counts can't change mid-read",
+        "Remove the Attachments include, because the page never reads it",
+        "Add .AsNoTracking() and change nothing else, since change tracking is the main cost here",
+        "If you must keep the Includes, add .AsSplitQuery() so the joined rows don't multiply"
+      ],
+      "answers": [
+        1,
+        3,
+        5
+      ],
+      "explanation": "By default EF Core loads all of these Includes in one SQL query with joins, so every control comes back once per evidence row, multiplied again by every attachment. A control with 30 pieces of evidence and 10 attachments each returns 300 rows. (That's a cartesian explosion.) Removing the unused include stops it. Projecting with Select goes further: Postgres computes the count and the owner names, and only those few columns come back. AsSplitQuery is the fallback if you really need whole entities. Lazy loading turns one query into thousands, which is N+1 again. AsNoTracking alone helps a little, but the real cost is the volume of rows coming back. A read-only page needs no Serializable transaction: it just adds locking work and retry failures, and it doesn't make anything faster."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each finding from the investigation to the fix that addresses it.",
+      "pairs": [
+        {
+          "left": "One HTTP call per row to the integration provider, made one after another",
+          "right": "Adapter that groups ids into one batch call behind the existing interface"
+        },
+        {
+          "left": "The same integration status is requested by 50 users within a few minutes",
+          "right": "Caching decorator keyed by tenant and integration, with a short expiry time"
+        },
+        {
+          "left": "Sequential scan filtering 2.9M rows on tenant_id for one big customer",
+          "right": "Composite index leading with tenant_id, matching the ORDER BY"
+        },
+        {
+          "left": "SQL returns 300 joined rows per control because of nested Includes",
+          "right": "Select projection, or AsSplitQuery if whole entities are needed"
+        }
+      ],
+      "explanation": "Each finding has its own fix, and each fix stays at the boundary it belongs to. Batching lives in the adapter, so callers keep calling GetStatuses and don't care how many requests go out. Caching goes in a decorator: a class that implements the same interface and wraps the real client. You can add it, remove it or tune its expiry without touching the adapter or the query. The cache key must include the tenant, or one customer could be served another customer's status. The index fixes how Postgres finds the rows. The projection fixes how much data comes back. None of these fixes can stand in for another."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "The trace for a 9.1s request shows: SQL 1.4s, integration calls 7.2s (1,200 sequential), JSON serialisation 0.3s, other 0.2s. You have time for one fix this week. Which do you ship?",
+      "options": [
+        "Add the composite index on controls, because full table scans are the classic cause of slow pages",
+        "Batch the integration status calls through the adapter, in parallel chunks if there's no batch endpoint",
+        "Cache the whole rendered page per tenant for 10 minutes",
+        "Rewrite the overview query in Dapper to get rid of EF Core's overhead"
+      ],
+      "answer": 1,
+      "explanation": "Prioritise by measured impact. 7.2 of the 9.1 seconds is spent waiting on the provider, so batching takes the page to around 2 seconds by itself. The index is worth doing next and is cheap, but at best it saves 1.4s. Caching the whole page hides the problem: the first visitor still waits 9s, and every user sees stale data for up to 10 minutes. A Dapper rewrite costs the most effort for the smallest saving, because EF Core's overhead isn't what the trace shows.",
+      "tempting": "The index is the satisfying fix because the plan looks so obviously bad. But even if the query dropped to zero, the page would still take 7.7 seconds. Fix the biggest number first."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "The 'Controls overview' page takes 9s for big tenants. Current state: one EF Core query with Includes across controls → evidence → owners; no index on tenant_id anywhere; one third-party HTTP call per control for integration status. Write: (1) a diagnosis plan that says what you measure and where, before you change anything; (2) your fixes in order of expected impact, with a one-line reason for each position: rewriting the SQL/EF query, the indexes, a caching decorator, and adapter batching; (3) the index fix as CREATE INDEX statements, plus the EXPLAIN ANALYZE evidence you'd show before and after (the plan node names and the timings you expect to change). Sketch the decorator and the batching adapter as short C# signatures, not full implementations.",
+    "starter": "## 1. Diagnosis plan\n- Reproduce:\n- Measure (where, with what):\n- What would make me change my mind:\n\n## 2. Fixes in order of impact\n1. \n2. \n3. \n4. \n\n## 3. Index fix and proof\n```sql\n-- CREATE INDEX ...\n```\nBefore (plan nodes, timing):\nAfter (plan nodes, timing):\n\n## 4. Sketches\n```csharp\n// IIntegrationStatusClient, batching adapter, caching decorator\n```\n\n## 5. Risks / what I'd watch after release\n",
+    "rubric": [
+      "Diagnosis measures before changing anything: reproduces with big-tenant data and splits the time across DB, outbound calls and app code using a trace (8)",
+      "Fixes are ordered by measured impact, with batching the per-row third-party calls first, and each position is justified (6)",
+      "Adapter batching: one interface, distinct ids gathered into a batch call or run with bounded concurrency, timeouts and partial failures handled (6)",
+      "Caching decorator wraps the same interface, cache key includes tenant, short expiry, and it says what happens when the data goes stale (6)",
+      "EF query fix: projection or split query instead of nested Includes, no lazy loading, no unnecessary transaction on the read (6)",
+      "Index proof: composite index leading with tenant_id that matches the filter and ORDER BY (partial if archived rows are excluded), with the before/after plan showing Seq Scan + Sort replaced by an Index Scan (8)"
+    ],
+    "max": 40
+  }
+}

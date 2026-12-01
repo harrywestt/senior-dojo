@@ -1,0 +1,81 @@
+{
+  "oneLiner": "A Docker build is a stack of cached layers, so put the slow, stable steps first, ship only what runs, and never run as root.",
+  "onTheJob": [
+    {
+      "title": "The 10-minute CI build",
+      "story": "Every push to the orders API takes 10 minutes to build, and most of that is `dotnet restore` downloading the same packages it downloaded an hour ago. Someone changed one line in a controller and waited for the whole world to reinstall. The Dockerfile has `COPY . .` above the restore, so any edit throws the cache away."
+    },
+    {
+      "title": "Security flags the image",
+      "story": "The weekly scan reports that the booking service container runs as root and ships a full OS with a shell, a package manager and 200 known vulnerabilities in tools your app never calls. Nobody chose this. It is just what the first tutorial Dockerfile did. Now you have to fix it without breaking the deploy."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**Image vs container.** Think of a shipping container sealed at the factory. The contents don't change whether it sits on a ship, a train or a lorry. A Docker **image** is that sealed box: your app, its runtime and its files, frozen. A **container** is a running copy of the image. You can start ten containers from one image.\n\n| Thing | What it is |\n|---|---|\n| Dockerfile | the recipe, a text file of build steps |\n| image | the built result, read-only |\n| container | a live process started from the image |\n\n**Layers.** Each Dockerfile step that changes files (`RUN`, `COPY`) produces a **layer**: a snapshot of just what that step changed. An image is a stack of layers.\n\n| # | Step | What the layer holds |\n|---|---|---|\n| 1 | `FROM aspnet:10.0` | OS plus .NET runtime |\n| 2 | `RUN apt-get install curl` | the curl files |\n| 3 | `COPY publish/ /app` | your DLLs |\n\n**The cache.** Docker saves every layer. On a rebuild it walks the steps top to bottom. If a step and its input files are identical to last time, it reuses the saved layer. The first step that differs is rebuilt, and so is **every step below it**, even if those steps haven't changed.\n\nHere is a rebuild after you edit one line in `Program.cs`, with the naive order:\n\n| Step | Result |\n|---|---|\n| `COPY . .` | files changed, so it re-runs |\n| `RUN dotnet restore` | below a changed step, so it re-runs (2 min) |\n| `RUN dotnet publish` | re-runs |\n\nAnd with the sensible order:\n\n| Step | Result |\n|---|---|\n| `COPY *.csproj` | project files unchanged, so cached |\n| `RUN dotnet restore` | cached, 0 seconds |\n| `COPY . .` | files changed, so it re-runs |\n| `RUN dotnet publish` | re-runs |\n\nThe rule: slow and stable steps first, fast and changing steps last.\n\n**Multi-stage builds.** Compiling needs the .NET SDK (compiler, build tools, roughly 800 MB). Running needs only the runtime. A **multi-stage build** has several `FROM` lines in one Dockerfile. Early stages build. The last stage starts from a small image and copies in only the output.\n\n| | Single stage | Multi-stage |\n|---|---|---|\n| Final image contains | SDK, source, `obj/`, DLLs | runtime and DLLs |\n| Rough size | around 1 GB | well under 200 MB |\n\n**Containers vs VMs.** A virtual machine (VM) pretends to be a whole computer, with its own **kernel** (the core of the operating system). A container is just an ordinary process on the host's kernel, wrapped in two Linux features:\n\n- **Namespaces** limit what the process can *see*: its own process list, its own network, its own filesystem.\n- **cgroups** (control groups) limit what it can *use*: CPU, memory.\n\n| | VM | Container |\n|---|---|---|\n| Own kernel | yes | no, shares the host's |\n| Start time | tens of seconds | under a second |\n| Isolation | stronger | weaker: one shared kernel |\n\nOn your Windows laptop, Docker Desktop quietly runs a small Linux VM, and your containers live inside it."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Build context and `.dockerignore`.** When you run `docker build .`, the CLI first sends the whole folder to the builder. That folder is the **build context**. A `.dockerignore` file lists what to leave out: `bin/`, `obj/`, `node_modules/`, `.git`, `.env`. Without it, three things go wrong. The upload is slow. Your laptop's `obj/` folder can overwrite the clean one in the image. And any change inside `.git` counts as a changed file, which breaks the cache for `COPY . .`.\n\n**Cache-friendly order for .NET.** With several projects, copy every `.csproj` first, restore, and only then copy the source. The `.csproj` files only change when you add a package or a reference. Source changes on every commit. That is exactly the \"slow and stable first\" rule, and it is the first code sample below.\n\n**Node is the same idea.** Copy the lockfile, install, then copy the source:\n\n```dockerfile\nFROM node:24-slim AS build\nWORKDIR /app\nCOPY package.json package-lock.json ./\nRUN npm ci\nCOPY . .\nRUN npm run build\n\nFROM node:24-slim AS runtime\nWORKDIR /app\nCOPY --from=build /app/.next/standalone ./\nCOPY --from=build /app/.next/static ./.next/static\nUSER node\nCMD [\"node\", \"server.js\"]\n```\n\nThis assumes `output: \"standalone\"` in `next.config`, which makes Next.js emit a self-contained server. `npm ci` installs exactly what the lockfile says, so builds are repeatable.\n\n**Small, non-root runtime images.** The last stage decides your attack surface. Two options go beyond a plain slim image:\n\n- **Chiselled** images (Canonical and Microsoft's Ubuntu-based .NET images, tagged like `10.0-noble-chiseled`) have everything the app doesn't need cut out. There is no shell and no package manager.\n- **Distroless** images (Google's equivalent) are built on the same idea.\n\nNo shell means an attacker who gets in has far less to work with. It also means you can't `docker exec` into the container and poke around, so you debug with logs or a separate debug container. The .NET images ship with a non-root user called `app`. Add `USER $APP_UID` and you're done. Non-root can't bind ports below 1024, which is why modern .NET listens on 8080.\n\n**Build args vs env.** An `ARG` exists only while the image builds. An `ENV` is baked in and is still there when the container runs. Both are readable by anyone with the image, through `docker history` or by inspecting it. So neither is a place for secrets. Runtime config belongs outside the image: ECS injects it from Secrets Manager into the task.\n\n**Secrets needed at build time.** Say restore needs a token for a private NuGet feed. Use a BuildKit secret mount (BuildKit is Docker's modern build engine). In the Dockerfile: `RUN --mount=type=secret,id=nuget_token dotnet restore`. On the command line: `docker build --secret id=nuget_token,src=./token.txt .`. The file is visible to that one step and is never written into a layer.\n\n**Compose for local dependencies.** **Docker Compose** describes several containers in one YAML file, and `docker compose up` starts them all. Typical set: Postgres, plus **LocalStack** (a local fake of AWS services like SQS and S3), plus optionally your API.\n\n- **Networks:** Compose gives the stack a private network. Containers reach each other by *service name*, so the API uses `Host=db`. Inside a container, `localhost` means that container itself.\n- **Healthchecks:** a **healthcheck** is a command Docker runs repeatedly to ask \"are you ready?\". A container that has *started* isn't necessarily *ready*: Postgres takes a few seconds to accept connections. `depends_on` with `condition: service_healthy` makes the API wait for a passing check."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals you need to tidy your Dockerfile:**\n\n- CI rebuilds take minutes after a one-line change.\n- Images are over 500 MB.\n- The scanner reports findings in packages your code never calls.\n- A new starter needs a page of install steps to get Postgres and SQS running locally.\n\n**Simpler alternatives that are often enough:**\n\n- **No Dockerfile at all.** The .NET SDK can build an image itself with `dotnet publish -t:PublishContainer`. It picks a sensible base, runs non-root and layers well. If your service is a standard ASP.NET app, this removes a whole file you'd have to maintain.\n- **Lambda as a zip.** If the function is small and the managed runtime is fine, you don't need a container image. Use images when you need custom native dependencies or the larger size limit.\n- **Run only the dependencies in Compose.** Many teams keep Postgres and LocalStack in Compose but run the API from the IDE with hot reload. It's faster to iterate than rebuilding an image on each change.\n\n**What seniors argue about:**\n\n- *Alpine vs chiselled/distroless.* Alpine is tiny, but it uses a different C library (musl), which can cause odd .NET and native-package bugs. Chiselled is usually the safer small choice for .NET.\n- *Tags vs digests.* `postgres:17` moves when the maintainers publish a patch. Pinning to a digest (the image's exact content hash) is repeatable but needs a bot to keep it updated.\n- *Compose in production.* Don't. It's a local tool. Production is ECS or similar, with its own health checks, scaling and secret injection."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "The orders API has seven projects. Its Dockerfile uses the SDK image, runs `COPY . .`, then `dotnet restore`, then `publish`, and sets the database connection string with an `ENV` line. Every push takes about 10 minutes. The image is 1.1 GB. ECS tasks take a while to pull it when the service scales out at lunchtime. The security scan flags root, a shell, and a pile of OS-package vulnerabilities.\n\nThe fix is four changes, in order of payoff:\n\n1. **Layer order.** Copy the seven `.csproj` files, restore, then copy the source. A code-only change now skips the restore entirely.\n2. **Make the cache survive in CI.** CI runners are usually brand new on every run, so their local Docker cache is empty and the fix above does nothing by itself. Export the cache to a registry or the CI cache and import it on the next run (`--cache-to` and `--cache-from` in `docker buildx build`).\n3. **Multi-stage with a chiselled runtime.** The final image drops to a fraction of its size, with no shell and no package manager. `USER $APP_UID` ends the root finding.\n4. **Take the secret out of the image.** The connection string moves out of `ENV` and into the ECS task definition, pulled from Secrets Manager at start. The old password also gets rotated, because it has been sitting in every image layer ever pushed.\n\nA typical result is a code-only build in 2 to 3 minutes instead of 10, an image around a tenth of the size, faster scale-out, and a clean scan. For local work, a Compose file brings up Postgres and LocalStack with a healthcheck, so `docker compose up` gives a new starter a working stack in one command."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **`COPY . .` before restore.** Any source edit invalidates the layer, and restore re-runs every time. Copy only the `.csproj` files (or `package*.json`) first.\n- **Running as root.** It's the default. If the app is compromised, the attacker has root inside the container. Add `USER $APP_UID` (or `USER node`) in the final stage.\n- **Shipping the SDK.** A single-stage build carries the compiler, source and `obj/` into production. Use multi-stage and copy only the output.\n- **Secrets in `ENV` or `ARG`.** Both are readable from the image. Inject at runtime, or use `--mount=type=secret` at build time.\n- **No `.dockerignore`.** Slow uploads, a local `obj/` or `node_modules/` leaking into the image, and an unstable cache.\n- **Cold cache in CI.** Fresh runners have no layers. Export and import the cache, or your careful ordering helps nobody.\n- **Treating started as ready.** `depends_on` alone only waits for the container to start. Add a healthcheck and `service_healthy`.\n- **Using `localhost` between containers.** Inside a container it points at itself. Use the Compose service name.\n- **Unpinned `:latest`.** Builds change under you. Pin a version tag at least."
+    }
+  ],
+  "code": [
+    {
+      "file": "Dockerfile",
+      "lang": "dockerfile",
+      "caption": "before: SDK image as runtime, cache-busting COPY, secret in ENV, runs as root",
+      "source": "FROM mcr.microsoft.com/dotnet/sdk:10.0\nWORKDIR /src\nCOPY . .\nRUN dotnet restore\nRUN dotnet publish Orders.Api -c Release -o /app\nWORKDIR /app\nENV ConnectionStrings__Db=\"Host=prod-db;Password=hunter2\"\nEXPOSE 8080\nENTRYPOINT [\"dotnet\", \"Orders.Api.dll\"]",
+      "bad": [
+        1,
+        3,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "Dockerfile",
+      "lang": "dockerfile",
+      "caption": "after: csproj-first restore, multi-stage, chiselled non-root runtime, no secret baked in",
+      "source": "FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build\nWORKDIR /src\nCOPY Orders.Api/Orders.Api.csproj Orders.Api/\nCOPY Orders.Core/Orders.Core.csproj Orders.Core/\nCOPY Orders.Data/Orders.Data.csproj Orders.Data/\nRUN dotnet restore Orders.Api/Orders.Api.csproj\nCOPY . .\nRUN dotnet publish Orders.Api -c Release --no-restore -o /out\n\nFROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime\nWORKDIR /app\nCOPY --from=build /out .\nUSER $APP_UID\nEXPOSE 8080\nENTRYPOINT [\"dotnet\", \"Orders.Api.dll\"]",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        5,
+        6,
+        10,
+        13
+      ]
+    },
+    {
+      "file": "compose.yaml",
+      "lang": "yaml",
+      "caption": "local stack: Postgres with a healthcheck, LocalStack, and an API that waits for the database",
+      "source": "services:\n  db:\n    image: postgres:17\n    environment:\n      POSTGRES_PASSWORD: dev-only\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U postgres\"]\n      interval: 5s\n      retries: 10\n  localstack:\n    image: localstack/localstack:4\n  api:\n    build: .\n    depends_on:\n      db:\n        condition: service_healthy\n    environment:\n      ConnectionStrings__Db: Host=db;Username=postgres;Password=dev-only",
+      "bad": [],
+      "good": [
+        6,
+        7,
+        8,
+        9,
+        15,
+        16,
+        18
+      ]
+    }
+  ],
+  "soundbite": "Docker caches each build step as a layer, and once one layer changes, every layer after it is rebuilt. If `COPY . .` comes before the restore, every code edit reinstalls every package. Copy only the project or lock files first, restore, then copy the source, and make sure CI exports its cache because its runners start empty."
+}

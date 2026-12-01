@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Smudged Border Wyrm",
+    "taunt": "Why chart borders, cartographer? One DbContext, every table shared, and the whole continent is yours."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "The new Attestations module shows each overdue attestation with the employee's name and department. That data lives in the Staff module. What do you do?",
+      "options": [
+        "Map the Staff tables into AttestationsDbContext and join to them directly",
+        "Copy the Staff module's Employee entity class into Attestations so the types match",
+        "Keep a small local copy of name and department, updated from Staff's EmployeeChanged events",
+        "Add a nightly SQL job that copies the whole staff table into the attestations schema"
+      ],
+      "answer": 2,
+      "explanation": "Attestations needs a few fields, read often, for display. It can keep its own copy of name and department, updated whenever Staff publishes a change. Staff stays free to reshape its tables, and Attestations never reaches into them. (That local copy is a read model, kept current by subscribing to the other module's events.) If you truly need fresh data at the moment of an action, call Staff's public interface. For display, a slightly stale copy is fine.",
+      "tempting": "Joining straight to Staff's tables is quick and feels harmless. But the day Staff renames a column, Attestations breaks, and nobody on the Staff side knew they had a consumer. The border has quietly disappeared."
+    },
+    {
+      "type": "spot",
+      "prompt": "The architecture test that stops Attestations referencing another module's internals has just gone red on this pull request. Click the line that causes it.",
+      "code": {
+        "file": "Attestations/Application/AssignPolicyHandler.cs",
+        "lang": "cs",
+        "source": "public sealed class AssignPolicyHandler(AttestationsDbContext db, IStaffDirectory staff, TimeProvider clock)\n{\n    public async Task Handle(AssignPolicy cmd, CancellationToken ct)\n    {\n        var policy = await db.Policies.SingleAsync(p => p.Id == cmd.PolicyId, ct);\n        var people = await staff.ActiveInDepartment(cmd.DepartmentId, ct);\n        var managers = await db.Set<Staff.Domain.Employee>()\n            .Where(e => e.IsManager).ToListAsync(ct);\n        foreach (var person in people)\n            db.Attestations.Add(Attestation.Assign(policy, person.EmployeeId, managers, clock.GetUtcNow()));\n        await db.SaveChangesAsync(ct);\n    }\n}"
+      },
+      "answerLine": 7,
+      "explanation": "Line 6 does it properly. It asks Staff through IStaffDirectory, the interface Staff publishes for other modules. Line 7 skips that and queries Staff's own Employee entity through Attestations' DbContext. That ties Attestations to Staff's internal model and its table layout. The fix is to add a 'managers in department' query to IStaffDirectory, or to keep a local read model. The architecture test exists precisely to catch this before it spreads."
+    },
+    {
+      "type": "multi",
+      "prompt": "A colleague has drafted the Attestations.Contracts project. That's the only assembly other modules are allowed to reference. Which members belong in it? Select all that apply.",
+      "code": {
+        "file": "Attestations.Contracts/IAttestationsModule.cs",
+        "lang": "cs",
+        "source": "namespace Dojo.Attestations.Contracts;\n\npublic interface IAttestationsModule\n{\n    Task<Guid> Record(RecordAttestation cmd, CancellationToken ct);\n    Task<ComplianceStatusDto> GetStatus(Guid employeeId, CancellationToken ct);\n    AttestationsDbContext Db { get; }\n    IQueryable<Attestation> Attestations { get; }\n}\n\npublic sealed record PolicyAttested(Guid EmployeeId, Guid PolicyVersionId, DateTimeOffset At);\npublic sealed record AttestationOverdue(Guid EmployeeId, Guid PolicyId, DateOnly DueBy);"
+      },
+      "options": [
+        "The Attestations IQueryable<Attestation> property",
+        "Record(RecordAttestation, ct)",
+        "The PolicyAttested event record",
+        "The Db property exposing AttestationsDbContext",
+        "GetStatus(employeeId, ct) returning a DTO",
+        "The AttestationOverdue event record"
+      ],
+      "answers": [
+        1,
+        2,
+        4,
+        5
+      ],
+      "explanation": "The contract should describe what other modules can ask for and what they can listen to. Here that's one command, one query that returns a plain data object (a DTO), and two events that carry only ids and facts. The DbContext and the IQueryable both hand out the internals. Once another module writes its own LINQ against your Attestation entity, you can't change that entity without breaking them. An IQueryable is a DbContext in disguise."
+    },
+    {
+      "type": "order",
+      "prompt": "You've been asked to add a Policy Attestations module to the monolith. Put these design steps in the order you should do them.",
+      "items": [
+        "Sit with HR and compliance and write a glossary: policy, version, cycle, attestation, overdue",
+        "Find the aggregates and the rules each one must always keep true",
+        "Draw a context map of how Attestations relates to Staff, Notifications and Reporting",
+        "Define the public interface and the events it publishes",
+        "Create the project layout and add an architecture test that enforces the boundaries",
+        "Build one thin vertical slice behind the interface, end to end"
+      ],
+      "explanation": "Start with the words people use. If HR says 'acknowledgement' and you code 'attestation', you'll be translating for ever. (That shared vocabulary is the ubiquitous language.) The words lead you to the aggregates and the rules they protect. Next, map the neighbours, so you know what you need and what you offer. That gives you the contract. Then lay out the projects so the build itself enforces the borders, and only then write behaviour. If you design the interface before you understand the rules, it ends up mirroring the tables."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation in the Attestations design to the integration you'd choose.",
+      "pairs": [
+        {
+          "left": "Notifications must email staff when an attestation passes its due date",
+          "right": "Notifications subscribes to an AttestationOverdue event"
+        },
+        {
+          "left": "Assigning a policy needs the exact list of active staff in a department right now",
+          "right": "Synchronous call to the Staff module's public interface"
+        },
+        {
+          "left": "Overdue lists show staff names, which change rarely and may be a few seconds stale",
+          "right": "Local read model updated from Staff's EmployeeChanged events"
+        },
+        {
+          "left": "An old compliance export uses 'ACK' rows with cryptic status codes you must import",
+          "right": "Anti-corruption layer that translates at the edge"
+        }
+      ],
+      "explanation": "Use an event when the publisher shouldn't care who reacts. Attestations shouldn't know that Notifications exists. Use a synchronous call when you need an answer that's correct at the moment of the action. Use a local read model when you read the data often and slight staleness is fine. When you have to consume someone else's messy model, translate it at the boundary so their oddities never leak into your domain. (That translation layer is an anti-corruption layer.)"
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Deadline week, 6,000 staff attesting. The logs are full of DbUpdateConcurrencyException, raised when SaveChanges finds someone else changed the row first. What's the right fix?",
+      "code": {
+        "file": "Attestations/Domain/AttestationCycle.cs",
+        "lang": "cs",
+        "source": "public sealed class AttestationCycle : AggregateRoot\n{\n    private readonly List<Attestation> _attestations = [];\n    public Guid PolicyVersionId { get; private set; }\n    public uint Version { get; private set; } // concurrency token\n\n    public void Attest(Guid employeeId, Guid policyVersionId, DateTimeOffset at)\n    {\n        if (policyVersionId != PolicyVersionId)\n            throw new DomainException(\"Attest the version currently in force.\");\n        _attestations.Add(new Attestation(employeeId, at));\n        Raise(new PolicyAttested(employeeId, PolicyVersionId, at));\n    }\n}"
+      },
+      "options": [
+        "Wrap SaveChanges in a retry loop with up to five attempts and jittered backoff",
+        "Make each employee's attestation its own aggregate; enforce one per cycle with a unique index",
+        "Remove the concurrency token from AttestationCycle so the writes stop colliding",
+        "Push attestations onto an SQS queue and process them one at a time"
+      ],
+      "answer": 1,
+      "explanation": "Every attestation updates the same cycle row, so 6,000 people are fighting over one lock. But the rule the cycle protects is only 'attest the current version'. That fact can be checked when the attestation is created. The rule 'one attestation per employee per cycle' is handled by a unique index on (CycleId, EmployeeId). Make the aggregate as small as the rule it guards, and the contention goes away. A big aggregate is a bottleneck waiting for its busiest week.",
+      "tempting": "Retries feel like the safe, quick fix. But with thousands of writers on one row, retries just add more collisions, and the queue of waiting requests gets longer as the deadline gets closer. The SQS option also forces one-at-a-time processing, which adds infrastructure without fixing the shape of the aggregate."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Design a new 'Policy Attestations' module for the modular monolith. Staff must read and attest to each company policy once a year, and policies get new versions. Fill in the skeleton: a glossary, aggregates with their invariants (rules that must always hold), the project layout, the public service interface, domain events with the modules that subscribe to them and why, and a Mermaid context map showing Attestations' relationships with Staff, Notifications, Reporting and Identity (Auth0).",
+    "starter": "# Policy Attestations module\n\n## Glossary\n- Policy:\n- Policy version:\n- Attestation cycle:\n- Attestation:\n- Overdue:\n\n## Aggregates and invariants\n- Aggregate:\n  - Invariant:\n\n## Project layout\n```\nAttestations.Contracts/\nAttestations.Domain/\n...\n```\n\n## Public interface (C#)\n```cs\npublic interface IAttestationsModule\n{\n}\n```\n\n## Domain events and subscribers\n| Event | Payload | Subscribers | Why |\n|---|---|---|---|\n\n## Context map\n```mermaid\nflowchart LR\n  Attestations[Policy Attestations]\n  Staff[Staff]\n```\n",
+    "rubric": [
+      "Glossary defines policy vs policy version, cycle, attestation and overdue precisely enough to code against (5)",
+      "Aggregates are small and each one names real invariants, e.g. attest only the version in force, one per employee per cycle, no edits after attesting (8)",
+      "Project layout separates Contracts from internals, keeps a private DbContext/schema and mentions an architecture test enforcing references (6)",
+      "Public interface exposes intent-named commands and DTO-returning queries, with no DbContext, entities or IQueryable leaking (6)",
+      "Events carry ids and facts only, name their subscribers (e.g. Notifications, Reporting) and say why an event fits better than a call; the read model fed by Staff events is mentioned (8)",
+      "Context map shows direction of dependency and labels relationships (upstream/downstream, published events, anti-corruption layer where needed) (7)"
+    ],
+    "max": 40
+  }
+}

@@ -1,0 +1,98 @@
+{
+  "oneLiner": "A status field is already a state machine whether you admit it or not, so write the allowed moves down in one place and make every change go through it.",
+  "onTheJob": [
+    {
+      "title": "Five writers, five sets of rules",
+      "story": "The bookings screen, a payment webhook, a nightly clean-up job and two admin scripts all set `Status` directly. Last week a late webhook flipped a cancelled booking back to 'confirmed', because that code didn't know cancelled was final. Support spent a morning working out how it got there, because nothing recorded the path."
+    },
+    {
+      "title": "Incidents need a lifecycle, and people will want to reopen them",
+      "story": "Product describes it as 'reported, triaged, investigating, resolved, closed. Oh, and people can reopen, and some reports aren't incidents.' If you start with a string column and a couple of booleans, the first reopen request produces a row that is both closed and investigating, and every screen shows something different."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**State: where the thing is right now.** A traffic light is red, amber or green. Never two at once, never none. A state is one named answer to 'what situation is this thing in?'\n\n**Event: something happens.** The timer fires. A coin goes into a vending machine. Someone presses 'resolve'. Events are the only reason anything changes.\n\n**Transition: the move an event causes.** The simplest way to write transitions down is a table: current state, event, next state.\n\n| State | Event | Next state |\n|---|---|---|\n| Red | timer fires | Green |\n| Green | timer fires | Amber |\n| Amber | timer fires | Red |\n\nIf a pair isn't in the table, it isn't allowed. Nothing says Red can jump straight to Amber. That absence is the whole point.\n\n**Guard: a yes/no check on a transition.** A vending machine only dispenses when the credit covers the price.\n\n| State | Event | Guard | Next state |\n|---|---|---|---|\n| HasCredit | select item | credit ≥ price | Dispensing |\n| HasCredit | select item | credit < price | HasCredit (stay put) |\n\nSame state, same event, different outcome. The guard decides which row applies.\n\n**Side-effect: work done as part of the move.** Dispensing drops the can and subtracts the price. An order moving to 'shipped' sends an email. The side-effect belongs to the transition, not to whichever caller happened to remember it.\n\nPut those together and you have a **state machine**: a fixed list of states, the events it understands, and the transitions allowed between them.\n\n**Why not just use flags?** Suppose an order has three booleans.\n\n| isPaid | isShipped | isCancelled | Meaning |\n|---|---|---|---|\n| false | false | false | New |\n| true | false | false | Paid |\n| true | true | false | Shipped |\n| false | true | false | Shipped but never paid (impossible) |\n| true | true | true | Shipped and cancelled? (impossible) |\n\nThree booleans give eight combinations. You meant maybe four of them. Nothing stops the other four from being written, so sooner or later one is. One `status` value replaces the three flags, and only the states you named can exist."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "There are three common ways to build it. They differ in where the rules live.\n\n**Enum + guard method.** A `Status` enum and one method on the entity, say `Apply(event)`, with the rules inside it. Fewest moving parts. It's right when there are a handful of states and the rules fit on a screen.\n\n**Transition table.** The rules are data: a dictionary keyed by (current state, event) that returns the next state. You can loop over it in a test, print it as a diagram, and show it to a product owner. Guards sit next to it as small checks.\n\n**State pattern.** One class per state, all sharing the same interface (`Resolve()`, `Close()`, `Reopen()`). A state that doesn't allow a move throws or returns a failure. It earns its keep when behaviour and data really differ per state. The cost is many small classes, and EF Core still needs a way to turn a status column back into the right class.\n\n**Make illegal states unrepresentable.** In TypeScript, a **discriminated union** is a union of object types that each carry a literal tag, here `status`. Checking the tag tells the compiler which other fields exist. A `resolved` incident has a `summary`; a `reported` one doesn't have the field at all. So 'resolved without a summary' can't even be written. Functions can then demand a specific variant as input, and the compiler rejects wrong calls.\n\n**Persisting it.** Store the status in one column. Add a history table (from, to, event, who, when) and write to it in the same transaction as the status change. That table answers 'how did it get here?' in seconds.\n\nIf a transition must also send an email, don't send it inside the transaction. The transaction might roll back after the email has gone. Write an **outbox** row (a 'to send' record saved in the same transaction) and let a worker send it afterwards.\n\n**Concurrency.** Two people click 'resolve' and 'dismiss' at the same moment. Both read `Investigating`. Both pass the guard. The last write wins, and the first user's action silently vanishes.\n\nThe fix is **optimistic concurrency**: don't lock, but check that the row hasn't changed since you read it, and fail if it has. In EF Core that's a concurrency token (a version column, or Postgres's `xmin`), and `SaveChanges` throws `DbUpdateConcurrencyException`. The alternative is a conditional update: `UPDATE incidents SET status = 'resolved' WHERE id = @id AND status = 'investigating'`, then check that exactly one row changed.\n\n**Step Functions is a hosted state machine.** You describe states and transitions in JSON (Amazon States Language). AWS runs it, remembers where each execution is, and handles waits and retries. Standard workflows can run for up to a year. It suits a process that spans services and time: take payment, wait for a webhook, notify, time out after three days.\n\nIt does not replace your entity's status. You can't easily ask it for 'all incidents in triaged', and users can't reopen an execution. The usual split: Step Functions drives the process and calls your API with events, and your database holds the business status."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use it:**\n\n- The status is assigned in more than one file, or by more than one service.\n- You see `if (status != \"closed\")` style checks scattered around.\n- A bug report starts 'how did it ever get into that state?'\n- There are several booleans that are only ever meaningful in certain combinations.\n- Rules like 'can't go back after shipped' live in people's heads or in a wiki.\n\n**The simpler thing that's often enough.** A plain enum, a private setter and one `Apply` method. That already fixes 'five writers' without a single extra class. Add a `CHECK` constraint on the column if you want the database to refuse values outside the list.\n\nIf the field is only a label with no rules (say `active` or `archived`, and you can flip freely), a boolean is fine. Don't build a machine for that.\n\n**What seniors argue about:**\n\n- **Table or State pattern?** Table when the states mostly differ in which moves are allowed. State pattern when each state has genuinely different behaviour and data.\n- **Where do the rules live?** In code, in the database, or both? Code is easier to test. A database constraint is the only thing that protects you from the admin script.\n- **Library or hand-rolled?** Stateless (.NET) and XState (TypeScript) are good libraries. For five states and eight moves, a dictionary is usually less to learn.\n- **Does the UI know the rules?** Duplicating the table in the front end means it drifts. Better for the API to return the list of allowed actions for each record."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "An incident tool in a B2B SaaS product. The lifecycle is: reported → triaged → investigating → resolved → closed. Two extras: **reopen** (from resolved or closed, back to investigating) and **not an incident** (from reported or triaged only).\n\nToday `Status` is a string, written by the API controller, a Slack bot, a nightly auto-close job and an admin script. The bug: the auto-close job selects everything where `Status != \"closed\"` and closes it, including incidents still being investigated. Nobody notices until a customer asks why their open incident vanished.\n\nThe redesign has four parts.\n\n- **One door.** `Status` gets a private setter. The only way in is `Apply(event)` on the entity. The controller, the bot and the job all call it.\n- **One table.** The eight allowed moves are a dictionary. The guards are tiny: resolving needs a summary; the auto-close job may only fire an event for incidents that have been in `Resolved` for 24 hours.\n- **A safe write.** The entity carries a version. If the bot and a human act on the same incident together, one of them gets a concurrency error and refreshes, rather than both 'succeeding'.\n- **A trail.** Every applied event writes a row to `incident_status_history` in the same transaction.\n\nTwo cheap extras pay off. A test loops over every (state, event) pair and asserts that only the table's entries succeed, so adding a state without deciding its moves fails the build. And a small script renders the same table as a `stateDiagram-v2`, so the diagram in the docs can't drift from the code.\n\nThe front end gets the same idea as a discriminated union, so a screen that needs `summary` can only be reached for a resolved incident."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Status set directly from controllers, jobs or scripts.** Every bypass is a place the rules don't apply. Make the setter private so the compiler enforces it.\n- **Boolean flags that combine.** `isPaid`, `isShipped`, `isCancelled` allow combinations you never meant. Use one status value instead.\n- **Guards that read stale data.** Checking the status and then writing it later is a race. Use a version token or a conditional update.\n- **Side-effects before commit.** An email sent inside a transaction that then rolls back is a lie. Use an outbox.\n- **No way out.** A state with no exit, or a missing reopen path, gets 'fixed' later with a hand-edited row. Draw the diagram and check that every state can leave, except the deliberate end states.\n- **The table copied into the UI.** It will drift. Have the API say which actions are allowed.\n- **Step Functions as the source of truth for entity status.** It runs processes. Your database owns the record's status.\n- **State pattern for five states that behave identically.** A dictionary would have done, with far less code."
+    }
+  ],
+  "code": [
+    {
+      "file": "IncidentsController.cs",
+      "lang": "cs",
+      "caption": "before: every caller writes the status and invents its own rules",
+      "source": "[HttpPost(\"{id}/resolve\")]\npublic async Task<IActionResult> Resolve(Guid id, ResolveRequest req)\n{\n    var incident = await db.Incidents.FindAsync(id);\n    incident!.Status = \"resolved\";\n    incident.Summary = req.Summary;\n    await db.SaveChangesAsync();\n    return NoContent();\n}\n\n// AutoCloseJob.cs: another file, another idea of the rules\nvar stale = db.Incidents.Where(i => i.Status != \"closed\");\nforeach (var i in stale) i.Status = \"closed\";",
+      "bad": [
+        5,
+        12,
+        13
+      ],
+      "good": []
+    },
+    {
+      "file": "IncidentRules.cs",
+      "lang": "cs",
+      "caption": "after: the allowed moves live in one table",
+      "source": "using static IncidentStatus;\nusing static IncidentEvent;\n\npublic static class IncidentRules\n{\n    public static readonly IReadOnlyDictionary<(IncidentStatus, IncidentEvent), IncidentStatus> Moves =\n        new Dictionary<(IncidentStatus, IncidentEvent), IncidentStatus>\n        {\n            [(Reported, Triage)] = Triaged,\n            [(Triaged, StartWork)] = Investigating,\n            [(Investigating, Resolve)] = Resolved,\n            [(Resolved, Close)] = Closed,\n            [(Resolved, Reopen)] = Investigating,\n            [(Closed, Reopen)] = Investigating,\n            [(Reported, Dismiss)] = NotAnIncident,\n            [(Triaged, Dismiss)] = NotAnIncident,\n        };\n}",
+      "bad": [],
+      "good": [
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ]
+    },
+    {
+      "file": "Incident.cs",
+      "lang": "cs",
+      "caption": "after: one door in, a guard, and a version token for concurrent writers",
+      "source": "public sealed class Incident\n{\n    public IncidentStatus Status { get; private set; } = IncidentStatus.Reported;\n    public string? Summary { get; private set; }\n    public uint Version { get; private set; } // concurrency token, e.g. Postgres xmin\n\n    public void Apply(IncidentEvent e, string? summary = null)\n    {\n        if (!IncidentRules.Moves.TryGetValue((Status, e), out var next))\n            throw new InvalidTransitionException(Status, e);\n\n        if (e == IncidentEvent.Resolve && string.IsNullOrWhiteSpace(summary))\n            throw new GuardFailedException(\"Resolving needs a summary.\");\n\n        Status = next;\n        Summary = summary ?? Summary;\n    }\n}",
+      "bad": [],
+      "good": [
+        3,
+        5,
+        9,
+        10,
+        12,
+        13,
+        15
+      ]
+    },
+    {
+      "file": "incident.ts",
+      "lang": "ts",
+      "caption": "after: a discriminated union, so illegal shapes and illegal calls don't compile",
+      "source": "type Severity = 1 | 2 | 3;\n\ntype Incident =\n  | { status: \"reported\"; id: string }\n  | { status: \"triaged\"; id: string; severity: Severity }\n  | { status: \"investigating\"; id: string; severity: Severity; owner: string }\n  | { status: \"resolved\"; id: string; severity: Severity; owner: string; summary: string }\n  | { status: \"closed\"; id: string; summary: string; closedAt: string };\n\ntype InState<S extends Incident[\"status\"]> = Extract<Incident, { status: S }>;\n\n// Passing a \"reported\" incident here is a compile error, not a runtime surprise.\nfunction resolve(i: InState<\"investigating\">, summary: string): InState<\"resolved\"> {\n  return { ...i, status: \"resolved\", summary };\n}",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        13
+      ]
+    }
+  ],
+  "soundbite": "I'd put the lifecycle in one place: the record owns a state machine with an explicit table of allowed moves and guards, and every service applies events to it instead of writing the status. Then I'd protect it with a version check or conditional update so two services can't both win, and log every transition so you can see how a record got where it is."
+}

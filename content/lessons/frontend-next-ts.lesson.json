@@ -1,0 +1,148 @@
+{
+  "oneLiner": "Render on the server when the page is the same for everyone or needs data before first paint, render in the browser when it's interactive, and let the compiler refuse wrong IDs and unhandled states instead of finding them in production.",
+  "onTheJob": [
+    {
+      "title": "A new page, and nobody chose how to render it",
+      "story": "You build a read-only policy page as a client component that fetches in useEffect. Users stare at a spinner for a second and a half, and the link preview in Slack is blank. Someone says 'make it SSR', but nobody can say whether it should be static, server-rendered per request, or left in the browser."
+    },
+    {
+      "title": "The API renamed a field and the type didn't notice",
+      "story": "The code says `(await res.json()) as Order`, so the compiler is happy. The backend ships `placedAt: null` for draft orders, and the order list crashes in production with 'toLocaleDateString is not a function'. The type said Date, the data said null, and nothing in between checked."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**Rendering is turning components into HTML.** The only questions are where and when. Think of a bakery:\n\n| Mode | Bakery | HTML is made | Good for |\n|---|---|---|---|\n| SSG (static site generation) | Baked overnight, sitting on the shelf | Once, at build time | Docs, marketing, pricing |\n| SSR (server-side rendering) | Baked to order | On the server, every request | Per-user or must-be-fresh pages |\n| CSR (client-side rendering) | Baked in front of you | In the browser, after the JS loads | Dashboards behind a login |\n| ISR (incremental static regeneration) | Overnight batch, but a stale loaf is re-baked in the background | At build, then again after N seconds | Catalogues, blogs, status pages |\n\nHere is what the browser receives first for `/pricing`:\n\n| Mode | First response body |\n|---|---|\n| SSG / SSR / ISR | `<h1>Pricing</h1><p>£49/month</p>` |\n| CSR | `<div id=\"root\"></div>` plus a script tag |\n\nWith CSR the text only appears after the JS downloads, runs, and calls the API. That is the spinner.\n\n**Hydration is waking up server HTML.** The server's HTML looks right but is dead: buttons do nothing. The browser then downloads the JS, and React walks the existing HTML and attaches the event handlers instead of rebuilding it. React assumes its first browser render produces exactly the same HTML the server sent. If it doesn't, that's a **hydration mismatch**. Example:\n\n| Where | `new Date(\"2026-11-23T14:00:00Z\").toLocaleString()` |\n|---|---|\n| Server (UTC, en-US) | 11/23/2026, 2:00:00 PM |\n| Browser (London, en-GB) | 23/11/2026, 14:00:00 |\n\nSame code, two different strings. React warns, and may throw the server HTML away.\n\n**Types are labels the compiler checks and then deletes.** At runtime there are no types at all. `as Order` means 'trust me, compiler'. It checks nothing:\n\n```ts\nconst order = (await res.json()) as Order; // if the API sends null, nobody notices\n```\n\n**TypeScript compares shapes, not names.** That is called structural typing. Take `type OrderId = string` and `type CustomerId = string`. They are the same type, so `ship(customerId)` compiles when `ship` wants an `OrderId`.\n\n**A union says 'exactly one of these'.** `type Status = \"open\" | \"closed\"`. A **discriminated union** is a union of objects that each carry a literal tag field, like `type`. Checking the tag tells TypeScript which shape you're holding.\n\n**`any` switches checking off. `unknown` means 'could be anything, prove it first'.**\n\n```ts\nconst a: any = JSON.parse(s);\na.foo.bar;            // compiles, may crash\nconst u: unknown = JSON.parse(s);\nu.foo;                // error until you narrow it\n```\n\n**Narrowing** means checking a value (with `typeof`, `in`, or a schema) so TypeScript knows what it is.\n\n**A generic is a type with a blank to fill in.** `Array<T>` is 'a tray for T'. A **constraint** limits the blank: `T extends { id: string }` means 'any type, as long as it has a string `id`'."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Pages Router: you choose the mode per page by which function you export.**\n\n- `getStaticProps` runs at build time. That's SSG.\n- `getStaticProps` returning `revalidate: 300` gives you ISR. After 300 seconds, the next visitor still gets the old page while a fresh one is built in the background.\n- `getServerSideProps` runs on the server for every request. That's SSR.\n- Export neither and fetch in `useEffect`, and you've chosen CSR.\n- `pages/api/*.ts` are **API routes**: small serverless functions living inside the Next app. They suit a **BFF** (backend for frontend, a thin server layer your UI calls).\n\n```ts\nexport const getStaticProps = async () => ({\n  props: { plans: await getPlans() },\n  revalidate: 300,\n});\n```\n\n**App Router: components run on the server by default.** A **React Server Component (RSC)** runs only on the server. It can be `async`, so it can `await` a database or fetch call directly. It ships no JavaScript for itself. Put `\"use client\"` at the top of a file and that file, plus everything it imports, goes to the browser. It is still pre-rendered to HTML first, then hydrated.\n\n| Need | Pages Router | App Router |\n|---|---|---|\n| Load data | `getStaticProps` / `getServerSideProps` | `await` in a server component |\n| Static, refreshed | `revalidate` in `getStaticProps` | `export const revalidate = 300` |\n| Per request | `getServerSideProps` | Reading `cookies()` / `headers()`, or `dynamic = \"force-dynamic\"` |\n| API endpoint | `pages/api/x.ts` | `app/api/x/route.ts` |\n| Interactivity | Every page hydrates fully | Only `\"use client\"` parts hydrate |\n\nA server component can render client components and pass them props. Those props must be serialisable, so no functions and no class instances. A client component can't import a server component, but it can receive one as `children`. Caching defaults have changed between Next versions, so check the docs for yours.\n\n**Fixing hydration mismatches.** Make the first render identical on both sides:\n\n- Pass an ISO string and format it with a fixed locale and `timeZone`.\n- Or render a placeholder, then format inside `useEffect`, which only runs in the browser.\n- Use `suppressHydrationWarning` only on a single text node you know will differ.\n- Never branch on `typeof window` during render.\n\n**Advanced TypeScript, one idea at a time.**\n\nA constrained generic keeps the caller's exact type:\n\n```ts\nfunction byId<T extends { id: string }>(rows: T[]): Map<string, T> {\n  return new Map(rows.map((r) => [r.id, r]));\n}\n```\n\nA **mapped type** builds a new type by looping over keys: `type Nullable<T> = { [K in keyof T]: T[K] | null }`.\n\nA **conditional type** is an if on types. `infer` captures a piece of what matched:\n\n```ts\ntype IdOf<T> = T extends { id: infer I } ? I : never;\n```\n\n| Input | `IdOf<...>` |\n|---|---|\n| `{ id: number; name: string }` | `number` |\n| `{ name: string }` | `never` |\n\nA **template literal type** builds string types: `` type Topic = `control.${\"passed\" | \"failed\"}` `` becomes `\"control.passed\" | \"control.failed\"`.\n\n**Exhaustive switch.** In the `default` branch, assign the value to a variable of type `never`. If you add a new union member and forget a `case`, that line stops compiling.\n\n**Branded types.** Add a phantom field that exists only in the type: `string & { readonly __brand: \"TenantId\" }`. Now `TenantId` and `ControlId` are different shapes, so they can't be swapped. You create a branded value in exactly one place, where you validate it.\n\n**`satisfies`** checks a value against a type without widening it:\n\n```ts\nconst colours = { ok: \"green\", bad: [255, 0, 0] } satisfies Record<string, string | number[]>;\ncolours.ok.toUpperCase(); // fine: still a string, not string | number[]\n```\n\nWith a type annotation instead of `satisfies`, that last line would be an error.\n\n**Zod at boundaries.** A Zod schema is a runtime check that also produces the static type via `z.infer`. Parse everything that enters from outside: API responses, form input, env vars, queue messages. `parse` throws on bad data. `safeParse` returns a result object instead. Past the boundary, trust the types."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Choosing a rendering mode.** Work through it in order:\n\n- **Same for everyone, changes rarely** (pricing, docs, status page): SSG, or ISR if it changes hourly.\n- **Needs the user's data and must be in the first HTML** (SEO, link previews, no spinner): SSR, or a server component that reads the session.\n- **Behind a login, highly interactive, refetches often** (tables, filters, live counters): a client component with TanStack Query.\n\nIn the App Router, the usual shape is a server component that fetches the first chunk of data, with small client 'islands' for the interactive bits. The simpler alternative, which is often enough, is a pure client page with TanStack Query. Internal dashboards don't need SEO, and a loading skeleton is fine.\n\n**Typing.** Brand an ID when it crosses many function boundaries and a mix-up is expensive: tenant IDs, money, anything used in an auth check. Don't brand a loop index or a local variable. Reach for Zod at every boundary you don't control. Don't Zod-parse between your own functions.\n\n**What seniors argue about:**\n\n- RSC data fetching versus TanStack Query. Both are right. The real question is who owns caching and refetching for this page.\n- Zod schemas versus types generated from an OpenAPI spec. Generated types are cheap but only exist at compile time. Zod gives you a runtime guarantee.\n- Clever types. If a teammate can't read the error message, the type is too clever. A plain discriminated union beats a five-level conditional type."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B compliance product has three kinds of page.\n\nThe public `/status` page is the same for everyone. It uses ISR with a 60-second revalidate, so it survives a traffic spike without touching the database.\n\nThe `/controls` page is per tenant. It is a server component that reads the Auth0 session, fetches that tenant's controls, and passes the first page of rows to a client `ControlTable`. The table handles sorting and filtering, and refetches through TanStack Query. Because it reads the session cookie, Next treats the route as dynamic, which is exactly what you want. A personalised page must never be statically cached, or one tenant could be served another's HTML.\n\nControl changes arrive as events from an SQS-fed projection. They are modelled as a discriminated union with `passed`, `failed` and `waived` members, and a reducer ends in a `never` check. When the product team adds `expired`, the build fails in three places, and each one is a place that would otherwise have silently ignored it.\n\nThe API sends dates as ISO strings. A Zod schema at the fetch edge turns them into `Date` objects and brands the IDs. Last quarter a `controlId` was passed into `getTenantSettings`. Both were plain strings, so it compiled, and the call returned empty defaults for six weeks. With branded IDs, that line is a compile error."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Date and locale in render.** `toLocaleString()` without a fixed locale and `timeZone` gives different text on server and browser. Format with a fixed `Intl.DateTimeFormat`, or format after mount.\n- **`as` casts.** `as Order` silences the compiler and checks nothing. `as unknown as X` is worse. Parse with Zod instead, or narrow from `unknown`.\n- **`\"use client\"` too high in the tree.** Marking a layout as a client component ships its entire subtree to the browser. Push it down to the smallest interactive leaf.\n- **Accidentally dynamic routes.** Reading `cookies()` in a shared layout makes every page under it dynamic and quietly kills your static caching.\n- **Caching personalised pages.** ISR or static output for tenant-specific data can serve one tenant's page to another.\n- **Passing the wrong props across the boundary.** Functions and class instances can't go from a server component to a client one. Pass plain data.\n- **Fetching twice.** The server already had the data, but a client component refetches it in `useEffect`. That's a waterfall and a spinner for nothing.\n- **Branding without validating.** If you write `as TenantId` all over the code, the brand means nothing. Mint branded values only in the parsing function.\n- **A `default` branch that returns a value.** Without the `never` assignment, a new union member falls through silently.\n- **`any` leaking in.** One `any` from `JSON.parse` spreads through everything it touches. Use `unknown` and narrow."
+    }
+  ],
+  "code": [
+    {
+      "file": "app/policy/page.tsx",
+      "lang": "ts",
+      "caption": "before: a client-only page, so a spinner first and an empty link preview",
+      "source": "\"use client\";\nimport { useEffect, useState } from \"react\";\n\nexport default function PolicyPage() {\n  const [policy, setPolicy] = useState<Policy | null>(null);\n  useEffect(() => {\n    fetch(\"/api/policy\").then((r) => r.json()).then(setPolicy);\n  }, []);\n  if (!policy) return <p>Loading…</p>;\n  return <article>{policy.body}</article>;\n}",
+      "bad": [
+        1,
+        6,
+        7,
+        8,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "app/policy/page.tsx",
+      "lang": "ts",
+      "caption": "after: a server component, baked in advance, re-baked every five minutes, validated",
+      "source": "import { PolicySchema } from \"@/lib/schemas\";\n\nexport const revalidate = 300; // re-bake at most every 5 minutes\n\nexport default async function PolicyPage() {\n  const res = await fetch(`${process.env.API_URL}/policy`);\n  if (!res.ok) throw new Error(`Policy fetch failed: ${res.status}`);\n  const policy = PolicySchema.parse(await res.json());\n  return (\n    <article>\n      <h1>{policy.title}</h1>\n      <p>{policy.body}</p>\n    </article>\n  );\n}",
+      "bad": [],
+      "good": [
+        3,
+        5,
+        6,
+        7,
+        8
+      ]
+    },
+    {
+      "file": "controlStatus.ts",
+      "lang": "ts",
+      "caption": "before: interchangeable string IDs and an untyped event with a silent fallthrough",
+      "source": "type TenantId = string;\ntype ControlId = string;\ndeclare function getControl(tenantId: TenantId, controlId: ControlId): Promise<Control>;\n\ngetControl(control.id, tenant.id); // swapped. Compiles.\n\ntype Event = { type: string; reason?: string };\nfunction statusAfter(e: Event) {\n  if (e.type === \"passed\") return \"passing\";\n  if (e.type === \"failed\") return \"failing\";\n  return \"passing\"; // \"waived\" lands here by accident\n}",
+      "bad": [
+        1,
+        2,
+        5,
+        7,
+        11
+      ],
+      "good": []
+    },
+    {
+      "file": "controlStatus.ts",
+      "lang": "ts",
+      "caption": "after: branded IDs, a discriminated union, and an exhaustive switch",
+      "source": "declare const brand: unique symbol;\ntype Brand<T, B extends string> = T & { readonly [brand]: B };\nexport type TenantId = Brand<string, \"TenantId\">;\nexport type ControlId = Brand<string, \"ControlId\">;\ntype Status = \"passing\" | \"failing\" | \"waived\";\ntype ControlEvent =\n  | { type: \"passed\"; at: Date }\n  | { type: \"failed\"; at: Date; reason: string }\n  | { type: \"waived\"; at: Date; approvedBy: string };\nexport function statusAfter(e: ControlEvent): Status {\n  switch (e.type) {\n    case \"passed\": return \"passing\";\n    case \"failed\": return \"failing\";\n    case \"waived\": return \"waived\";\n    default: { const _unreachable: never = e; return _unreachable; }\n  }\n}",
+      "bad": [],
+      "good": [
+        1,
+        2,
+        3,
+        4,
+        7,
+        8,
+        9,
+        15
+      ]
+    },
+    {
+      "file": "controlDto.ts",
+      "lang": "ts",
+      "caption": "before: a hand-copied twin type that drifts from the DTO",
+      "source": "type ControlDto = { id: string; title: string; dueAt: string; closedAt: string | null };\n\n// hand-copied twin: drifts the day someone adds reviewedAt\ntype Control = { id: string; title: string; dueAt: Date; closedAt: Date | null };\n\nconst toControl = (d: ControlDto): Control => ({\n  ...d,\n  dueAt: new Date(d.dueAt),\n  closedAt: d.closedAt ? new Date(d.closedAt) : null,\n});",
+      "bad": [
+        3,
+        4
+      ],
+      "good": []
+    },
+    {
+      "file": "controlDto.ts",
+      "lang": "ts",
+      "caption": "after: a mapped type derives the Date version from the DTO",
+      "source": "declare const iso: unique symbol;\ntype IsoDate = string & { readonly [iso]: true };\n\ntype Revive<T> = {\n  [K in keyof T]: T[K] extends IsoDate ? Date\n    : T[K] extends IsoDate | null ? Date | null\n    : T[K];\n};\n\ntype ControlDto = { id: string; title: string; dueAt: IsoDate; closedAt: IsoDate | null };\ntype Control = Revive<ControlDto>; // dueAt: Date, closedAt: Date | null",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        11
+      ]
+    },
+    {
+      "file": "loadControl.ts",
+      "lang": "ts",
+      "caption": "before: an `as` cast tells the compiler to trust the network",
+      "source": "type ControlDto = {\n  id: string;\n  tenantId: string;\n  dueAt: string;\n};\n\nexport async function loadControl(id: string) {\n  const res = await fetch(`/api/controls/${id}`);\n  return (await res.json()) as ControlDto;\n}",
+      "bad": [
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "loadControl.ts",
+      "lang": "ts",
+      "caption": "after: Zod parses at the boundary, brands the IDs and converts the date",
+      "source": "import { z } from \"zod\";\n\nconst ControlSchema = z.object({\n  id: z.string().uuid().brand<\"ControlId\">(),\n  tenantId: z.string().uuid().brand<\"TenantId\">(),\n  dueAt: z.coerce.date(),\n});\nexport type Control = z.infer<typeof ControlSchema>;\n\nexport async function loadControl(id: string): Promise<Control> {\n  const res = await fetch(`/api/controls/${id}`);\n  if (!res.ok) throw new Error(`Control ${id}: HTTP ${res.status}`);\n  return ControlSchema.parse(await res.json());\n}",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        5,
+        6,
+        8,
+        13
+      ]
+    }
+  ],
+  "soundbite": "TypeScript compares shapes, so two plain strings are interchangeable. Brand them instead, `type OrderId = string & { readonly __brand: \"OrderId\" }` and the same for `CustomerId`, and only create them in the function that validates input. Then swapping them is a compile error, at zero runtime cost."
+}

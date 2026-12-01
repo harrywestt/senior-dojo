@@ -1,0 +1,103 @@
+{
+  "oneLiner": "A public API is a promise: you can add to it whenever you like, but you can never change or take away what a client already depends on.",
+  "onTheJob": [
+    {
+      "title": "The rename that broke a partner",
+      "story": "Someone tidies the orders response and renames `total` to `amount`. Your own web app ships with the change, so it works. A partner's nightly sync reads `total`, gets nothing, and writes zero-value invoices for six hours before anyone notices. You can't redeploy their code, so you can only roll back and apologise."
+    },
+    {
+      "title": "The list that skips and repeats rows",
+      "story": "The audit log has 40 million rows and new ones arrive every second. The export endpoint uses `?page=800&size=50`, and it's slow. Worse, customers say their export has duplicates and missing events, because rows shifted between page requests."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A resource is a noun, a method is a verb.** A *resource* is a thing your API exposes, named by a URL: `/orders/42` is one order, `/orders` is the collection. The *HTTP method* says what to do with it.\n\n| Request | Meaning |\n|---|---|\n| `GET /orders/42` | read order 42 |\n| `POST /orders` | create a new order |\n| `PUT /orders/42` | replace order 42 with what I send |\n| `PATCH /orders/42` | change only the fields I send |\n| `DELETE /orders/42` | remove order 42 |\n\n**Safe and idempotent.** A method is *safe* if it changes nothing on the server. It is *idempotent* if doing it twice leaves things in the same state as doing it once.\n\n| Method | Safe? | Idempotent? |\n|---|---|---|\n| GET | yes | yes |\n| PUT | no | yes |\n| DELETE | no | yes |\n| POST | no | no |\n\nDELETE twice: the first call removes order 42, the second finds nothing. The state is the same either way. POST twice: you get two orders.\n\n**Status codes are the answer's first word.** `2xx` means it worked, `4xx` means the caller got something wrong, `5xx` means we broke.\n\n| Code | Meaning |\n|---|---|\n| 200 | OK, here's the result |\n| 201 | created (point to the new thing in `Location`) |\n| 202 | accepted, but not finished yet |\n| 204 | done, nothing to send back |\n| 400 | the request is malformed |\n| 401 | I don't know who you are |\n| 403 | I know who you are, and no |\n| 404 | no such thing |\n| 409 | conflicts with the current state |\n| 412 | a precondition you set failed |\n| 422 | well-formed, but the values are invalid |\n| 429 | too many requests, slow down |\n\n**Additive change.** Adding something new never breaks a well-behaved client. Renaming or removing does.\n\n| Change | Old client reading `total` |\n|---|---|\n| add `\"currency\": \"GBP\"` | still works, ignores it |\n| rename `total` to `amount` | gets nothing, breaks |\n\n**Offset vs cursor.** *Offset* paging says \"skip N rows, give me the next page\". A *cursor* says \"give me the rows after this one\". Take rows A, B, C, D, E with a page size of 2.\n\n| Step | Offset | Cursor |\n|---|---|---|\n| Page 1 | A, B | A, B (cursor = B) |\n| A new row Z is inserted before A | | |\n| Page 2 | `skip 2` gives B, C (B twice) | `after B` gives C, D |\n\n**Idempotency key.** A client times out on a payment and retries. Did it charge once or twice? The client sends a unique `Idempotency-Key` header, and the server remembers it.\n\n| Request | Key | Server does | Response |\n|---|---|---|---|\n| 1 | `abc` | charges the card | 201 |\n| 2 (retry) | `abc` | nothing, replays the saved answer | 201 |\n\n**ETag and optimistic concurrency.** An *ETag* is a version stamp for a resource. *Optimistic concurrency* means you assume nobody else is editing, then check at write time. Ann and Bo both read order 42 with ETag `v3`. Ann saves and it becomes `v4`. Bo sends `If-Match: v3`, which means \"only apply this if it's still v3\". The server answers 412, and Bo's edit doesn't silently overwrite Ann's."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Design around resources, not actions.** `POST /orders/42/cancel` is fine when cancelling is a real business event. But default to nouns: `PATCH /orders/42` with a new status, or a sub-resource like `POST /orders/42/refunds`. Use plural nouns, keep URLs stable, and don't leak your table layout.\n\n**Status codes are part of the contract.** Clients write `if (response.ok)` and retry logic from the code alone. So the code has to be honest.\n\n- Return **201** with a `Location` header for creates.\n- Return **202** when you queued the work (say, a Step Functions run) and will finish later. Give the caller a status URL.\n- Return **204** for a successful DELETE or PUT with nothing to say.\n- **400** is \"I can't parse this\". **422** is \"I parsed it, but the values break a rule\". Pick one convention and keep it.\n- **401** means unauthenticated. **403** means authenticated but not allowed.\n- **409** means the request clashes with current state, such as a duplicate booking slot. **412** means an `If-Match` check failed.\n- **429** means rate limited. Send `Retry-After`.\n\nThe classic mistake is **200 with an error body**: `{\"success\": false}`. Every proxy, monitor, SDK and retry policy sees a success. Your error-rate dashboard stays green while the API is on fire. Use the real code and a body in the standard problem-details shape (RFC 9457: `type`, `title`, `status`, `detail`).\n\n**Evolve without breaking.** Most change should be additive: new optional fields, new endpoints, new optional parameters. Clients must ignore fields they don't know. That rule is what makes additive change safe, so document it.\n\nWhen you must break something, you need a *version*. The common strategies:\n\n- **In the URL** (`/v2/orders`): obvious, easy to route and cache, but it tempts you to fork everything.\n- **In a header** (`Api-Version: 2026-03-01`): cleaner URLs, but easy to forget when testing in a browser.\n- **Date-based versions**: each client is pinned to the date they integrated, and you translate old shapes at the edge.\n\nThen deprecate in the open. Announce a date, send `Deprecation` and `Sunset` headers, and log which API keys still call the old version. Don't remove anything until that log is empty or you've talked to whoever is left.\n\n**Keyset pagination.** *Keyset* (also called cursor) pagination remembers the last row you returned and asks for \"everything after it\". Offset makes the database count and throw away N rows every time, so page 800 is slow. It also shifts when rows are inserted. Keyset jumps straight to the right place in an index.\n\nThree rules make it work:\n\n- Order by a **unique** combination, such as `(at, id)`, because timestamps tie.\n- Have an **index** that matches that order, with the tenant column first.\n- Hand the client an **opaque cursor**, an encoded `(at, id)` of the last row, so you can change its internals later. Fetch `limit + 1` rows so you know whether a next page exists.\n\nThe trade-off: no \"jump to page 37\", and no cheap total count. For feeds, exports and logs, that's fine.\n\n**Idempotency in practice.** The server stores `(key, hash of the request body, saved response)`. Same key and same body: replay the saved response. Same key and a *different* body: return 422, because it's a client bug. Put a unique constraint on the key, so two simultaneous retries can't both pass the check. Expire keys after a day or so. GET, PUT and DELETE are idempotent by design. The key is for POST, and for anything with side effects like charging or emailing.\n\n**ETags for concurrent edits.** Return an `ETag` with the resource, either a version column or a hash. On update, require `If-Match`. Mismatch gives 412. This stops the lost-update bug where two people edit the same booking and the last write wins silently. In EF Core, a `rowversion`-style concurrency token gives you the same check inside the database."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals you need the discipline.**\n\n- Clients you can't redeploy: partners, mobile apps in the store, customers' scripts.\n- Lists that grow without bound or change while being read.\n- Money, bookings or messages behind POST, where a retry means a double charge, a double booking or a second SMS.\n- Two screens or users can edit the same record.\n\n**OpenAPI-first.** *OpenAPI* is a machine-readable description of your API: paths, schemas, status codes. Write it first, or generate it from the code and check it in. Then generate typed clients and server stubs from it, so the TypeScript in your Next.js app can't drift from the .NET contract. Run a diff tool in CI that fails the build on a breaking change. That one check prevents the rename story above.\n\n**REST vs GraphQL vs gRPC.** This is a fit question, not a religion.\n\n- **REST over JSON** is the default for public and partner APIs. It's cacheable, works with every tool, and is easy to debug.\n- **GraphQL** lets the client pick its fields. It suits many different front ends over a rich graph. You pay with harder caching, query-cost control and N+1 problems on the server.\n- **gRPC** uses compact binary messages and strict contracts. It suits service-to-service calls inside your own estate. It's awkward from browsers and for outside partners.\n\n**Often enough.** An internal API with one client, deployed together with it, doesn't need versioning. Ship additive changes and move on. A small table that never exceeds a few hundred rows doesn't need keyset paging.\n\n**What seniors argue about.**\n\n- URL versions or header versions? Both work. Consistency matters more.\n- 400 or 422 for validation? Pick one and write it down.\n- Do you need a version at all? Many teams run for years on additive change only, and treat `/v2` as an admission that the design failed."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking platform exposes `GET /v1/bookings` to partner hotels. The response has a `guest` string. Product wants structured names, so someone proposes replacing it with `{ firstName, lastName }`.\n\nThe team does it the slow, safe way. First they **add** `guestName: { first, last }` next to the old `guest` field, and fill both. OpenAPI documents the old field as deprecated. The API starts sending `Deprecation` and `Sunset` headers on `/v1`, and a log line records the API key on every call.\n\nTwo weeks later the log shows 14 partners still read `guest`. Account managers email them with the date and the migration note. Three partners need more time, so the sunset moves. Only when the log shows zero callers does the field go, and then only in `/v2`.\n\nThe partners' bulk export has its own fix. The old `?page=` endpoint timed out past page 500 and returned duplicates during busy periods. The replacement is `?after=<cursor>&limit=100`. It returns `nextCursor` as an opaque string, and the query uses `(created_at, id)` with an index starting on `tenant_id`.\n\nFinally, partners push bookings in with `POST /v1/bookings`. Their network drops about once a day. Each client now sends an `Idempotency-Key`, so a retry replays the original 201 instead of creating a second booking. The edit endpoint requires `If-Match`, so a hotel desk and a channel manager can't silently overwrite each other."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **200 with an error body.** Monitoring, retries and SDKs all believe it succeeded. Use the proper status and a problem-details body.\n- **Offset pagination on large, changing tables.** Slow at depth, and it skips or repeats rows when data shifts. Use keyset with a unique ordering and a matching index.\n- **A non-unique sort key.** Ordering by `created_at` alone loses rows at page boundaries when timestamps tie. Add `id` as a tiebreaker.\n- **Renaming or removing fields \"because nobody uses them\".** You don't know that. Add the new field, deprecate the old one, watch the logs.\n- **Changing the meaning of a field** (units, time zone, nullability). That's a breaking change even if the shape is identical.\n- **Treating POST retries as the client's problem.** Networks fail. Anything that charges, books or sends needs an idempotency key.\n- **An idempotency check without a unique constraint.** Two concurrent retries both read \"not seen\" and both run.\n- **Exposing raw cursors or database ids in the cursor.** Keep it opaque, so you can change the sort later.\n- **Using 403 to mean 404 by accident, or 401 to mean 403.** Clients re-authenticate on 401. Don't send them in a loop.\n- **Hand-written clients that drift from the contract.** Generate them from OpenAPI and break the build on incompatible changes."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "before: offset paging, non-unique sort, and failures reported as 200",
+      "source": "[HttpGet(\"orders\")]\npublic async Task<IActionResult> List(int page, int size)\n{\n    try\n    {\n        var rows = await db.Orders\n            .OrderBy(o => o.CreatedAt)\n            .Skip(page * size).Take(size)\n            .ToListAsync();\n        return Ok(rows);\n    }\n    catch (Exception ex)\n    {\n        return Ok(new { success = false, error = ex.Message });\n    }\n}",
+      "bad": [
+        7,
+        8,
+        15
+      ],
+      "good": []
+    },
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "after: keyset cursor, unique ordering, capped limit; errors left to problem-details middleware",
+      "source": "[HttpGet(\"orders\")]\npublic async Task<ActionResult<Page<OrderDto>>> List(\n    [FromQuery] string? after, [FromQuery] int limit = 50)\n{\n    limit = Math.Clamp(limit, 1, 100);\n    var (at, id) = Cursor.Decode(after);\n    var rows = await db.Orders\n        .Where(o => o.TenantId == tenant.Id)\n        .Where(o => after == null || o.CreatedAt > at\n                 || (o.CreatedAt == at && o.Id > id))\n        .OrderBy(o => o.CreatedAt).ThenBy(o => o.Id)\n        .Take(limit + 1)\n        .ToListAsync();\n    var next = rows.Count > limit ? Cursor.Encode(rows[limit - 1]) : null;\n    return new Page<OrderDto>(rows.Take(limit).Select(OrderDto.From), next);\n}",
+      "bad": [],
+      "good": [
+        5,
+        9,
+        11,
+        12,
+        14
+      ]
+    },
+    {
+      "file": "audit_log_keyset.sql",
+      "lang": "sql",
+      "caption": "keyset pagination for one tenant, plus the index that makes it fast",
+      "source": "-- page 1\nSELECT id, at, actor, action\nFROM audit_log\nWHERE tenant_id = $1\nORDER BY at, id\nLIMIT 50;\n\n-- page 2: $2, $3 = the (at, id) of the last row on page 1\nSELECT id, at, actor, action\nFROM audit_log\nWHERE tenant_id = $1\n  AND (at, id) > ($2, $3)\nORDER BY at, id\nLIMIT 50;\n\nCREATE INDEX audit_log_tenant_at_id ON audit_log (tenant_id, at, id);",
+      "bad": [],
+      "good": [
+        12,
+        16
+      ]
+    },
+    {
+      "file": "PaymentsEndpoints.cs",
+      "lang": "cs",
+      "caption": "idempotent POST: a retry replays the saved answer instead of charging twice",
+      "source": "app.MapPost(\"/payments\", async (\n    [FromHeader(Name = \"Idempotency-Key\")] string key,\n    PaymentRequest req, IdempotencyStore store, Payments payments) =>\n{\n    var hash = req.Hash();\n    var saved = await store.TryGet(key);\n    if (saved is not null)\n        return saved.RequestHash == hash\n            ? Results.Json(saved.Body, statusCode: saved.Status)\n            : Results.Problem(\"Key reused with a different body\", statusCode: 422);\n\n    var result = await payments.CreateAsync(req);\n    await store.Save(key, hash, 201, result); // unique index on key\n    return Results.Created($\"/payments/{result.Id}\", result);\n});",
+      "bad": [],
+      "good": [
+        2,
+        6,
+        7,
+        8,
+        9,
+        13
+      ]
+    },
+    {
+      "file": "OrderEndpoints.cs",
+      "lang": "cs",
+      "caption": "optimistic concurrency: If-Match stops two editors overwriting each other",
+      "source": "app.MapPut(\"/orders/{id:guid}\", async (\n    Guid id, [FromHeader(Name = \"If-Match\")] string? ifMatch,\n    UpdateOrder body, Db db) =>\n{\n    if (ifMatch is null) return Results.StatusCode(428);\n    var order = await db.Orders.FindAsync(id);\n    if (order is null) return Results.NotFound();\n    if (order.ETag != ifMatch) return Results.StatusCode(412);\n\n    order.Apply(body);\n    await db.SaveChangesAsync();\n    return Results.NoContent();\n});",
+      "bad": [],
+      "good": [
+        2,
+        4,
+        7,
+        11
+      ]
+    }
+  ],
+  "soundbite": "I'd make the change additive: add the new field alongside the old one, mark the old one deprecated with a sunset date, and watch per-client usage logs until nobody calls it. If it truly has to break, I'd ship it as a new version, run both side by side, and let a CI check on the OpenAPI spec fail any accidental breaking change."
+}

@@ -1,0 +1,130 @@
+{
+  "monster": {
+    "name": "The Leaky-Plug Concierge",
+    "taunt": "Hand me your vendor's luggage, guest — I'll carry every one of their types straight up to your domain's suite."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A PR adds a payment port so the team can move off Stripe next year. What is the blocking review comment?",
+      "code": {
+        "file": "Payments/IPaymentGateway.cs",
+        "lang": "cs",
+        "source": "public interface IPaymentGateway\n{\n    Task<Stripe.PaymentIntent> ChargeAsync(Guid orderId, decimal amount, string currency);\n}\n\npublic sealed class StripePaymentGateway(PaymentIntentService intents) : IPaymentGateway\n{\n    public Task<Stripe.PaymentIntent> ChargeAsync(Guid orderId, decimal amount, string currency) =>\n        intents.CreateAsync(new PaymentIntentCreateOptions\n        {\n            Amount = (long)(amount * 100), Currency = currency,\n            Metadata = new() { [\"orderId\"] = orderId.ToString() }\n        });\n}"
+      },
+      "options": [
+        "Make the gateway a static helper; only one payment provider is ever live at a time",
+        "Mark StripePaymentGateway internal so domain code can't reference the Stripe class directly",
+        "The port returns Stripe.PaymentIntent, so every caller still depends on Stripe's model",
+        "Add Polly retries around CreateAsync before merging so transient failures don't lose charges"
+      ],
+      "answer": 2,
+      "explanation": "An interface only protects you if its signature is written in your own terms. Here the return type is Stripe's PaymentIntent, so every caller reads Stripe's status strings, amounts in pence and metadata dictionary. Moving to another provider means changing every caller, which is exactly what the port was meant to prevent. The fix is to return your own result type, for example a PaymentResult with a status enum and a provider reference, and to do the mapping inside the adapter. (This is the 'leaking vendor DTOs' pitfall. A DTO is a plain data-transfer object.)",
+      "tempting": "Making the class internal hides the class, but not the interface. The interface still pulls Stripe's types into the domain, so the coupling is unchanged."
+    },
+    {
+      "type": "spot",
+      "prompt": "You've moved ticketing from Jira to Linear and swapped the ITicketSource adapter. This service broke anyway, even though it only talks to the port. Click the line that causes it.",
+      "code": {
+        "file": "Support/EscalationService.cs",
+        "lang": "cs",
+        "source": "public sealed class EscalationService(ITicketSource tickets, IPager pager)\n{\n    public async Task EscalateStaleAsync(CancellationToken ct)\n    {\n        var open = await tickets.GetOpenAsync(ct);\n        foreach (var t in open)\n        {\n            var age = DateTimeOffset.UtcNow - t.OpenedAt;\n            if (t.Raw.Fields.Status.StatusCategory.Key == \"indeterminate\" && age > TimeSpan.FromDays(2))\n                await pager.PageAsync(t.Id, ct);\n        }\n    }\n}"
+      },
+      "answerLine": 9,
+      "explanation": "The port gives back a Ticket, but that Ticket carries a Raw escape hatch holding Jira's original payload. Someone took the shortcut and read Jira's status category ('indeterminate' is Jira's word for 'in progress'). Linear's payload has a different shape, so this line breaks. The Raw property means vendor data is leaking through the port. The domain Ticket should expose a status in your own words, such as TicketStatus.InProgress, and each adapter should translate into it. The Raw property should then be removed so nobody can take the same shortcut again. (Translating into your own words like this is the job of an anti-corruption layer.)"
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the move you'd make.",
+      "pairs": [
+        {
+          "left": "Stripe models charges as intents, attempts and payment methods; your domain only talks about a Payment that is Authorised, Captured or Refunded",
+          "right": "Anti-corruption layer: translate their model into your domain's language"
+        },
+        {
+          "left": "A legacy SOAP invoice client has the right behaviour but exposes FetchInvByNum(string); your code expects IInvoiceStore.GetAsync(InvoiceId)",
+          "right": "Adapter: convert their interface into the one your code expects"
+        },
+        {
+          "left": "Checkout must call inventory, pricing, tax and payment in a fixed order, and three controllers each copy that sequence",
+          "right": "Facade: one simple entry point over the subsystem"
+        },
+        {
+          "left": "Every service injects Microsoft.Extensions.Logging's ILogger<T> and someone proposes an IAppLogger wrapper 'in case'",
+          "right": "Use it directly: it's already a stable abstraction, and a wrapper adds nothing"
+        }
+      ],
+      "explanation": "An adapter changes the shape of a call. A facade makes a messy sequence of calls look simple. An anti-corruption layer goes further than either: it translates the outside world's concepts and vocabulary into your own. That vocabulary is what DDD calls the ubiquitous language. The ILogger case is a reminder that a wrapper only earns its place at a boundary where the outside model would otherwise leak in or is likely to change. ILogger is already an abstraction you own the choice of. Wrapping it gives you more code with no protection."
+    },
+    {
+      "type": "order",
+      "prompt": "You're replacing SendGrid with Postmark without touching business code. Put these steps in the order you should do them.",
+      "items": [
+        "Define IEmailSender in domain terms, e.g. SendAsync(OrderConfirmationEmail), with no provider types in the signature",
+        "Write an in-memory FakeEmailSender and move business tests onto it",
+        "Write PostmarkEmailSender, mapping your email model to Postmark's request inside the adapter",
+        "Run a small contract test suite against both adapters using Postmark's and SendGrid's sandboxes",
+        "Change the DI registration to resolve IEmailSender as PostmarkEmailSender behind a config flag",
+        "Delete SendGridEmailSender and its package once production traffic is stable"
+      ],
+      "explanation": "Start with the port, the interface your code owns. If the port still speaks SendGrid's language, everything after it inherits the leak. The fake comes next, because it separates business tests from any provider before you change anything risky. Then build the new adapter and prove it with contract tests, meaning a few tests that check a real adapter against the real provider's sandbox. Only after that do you flip the DI registration, so the swap is a one-line change you can roll back. The old adapter is deleted last, once the new one has been stable in production."
+    },
+    {
+      "type": "multi",
+      "prompt": "Six months after it was introduced, BookingFacade looks like this. Which signs show it is turning into a god object? Select all that apply.",
+      "code": {
+        "file": "Bookings/BookingFacade.cs",
+        "lang": "cs",
+        "source": "public sealed class BookingFacade(\n    IAvailability availability, IPricing pricing, IPayments payments,\n    IEmailSender email, IReporting reporting, IUserAdmin users, IAuditLog audit)\n{\n    public Task<BookingResult> BookAsync(BookingRequest req, CancellationToken ct) { /* ... */ }\n    public Task CancelAsync(Guid bookingId, CancellationToken ct) { /* ... */ }\n    public Task<decimal> QuoteAsync(QuoteRequest req, CancellationToken ct) { /* ... */ }\n    public Task ResetUserPasswordAsync(Guid userId, CancellationToken ct) { /* ... */ }\n    public Task<Report> MonthlyRevenueAsync(int year, int month, CancellationToken ct) { /* ... */ }\n    public Task ApplyLoyaltyDiscountRulesAsync(Booking b, CancellationToken ct) { /* ... */ }\n}"
+      },
+      "options": [
+        "ResetUserPasswordAsync and MonthlyRevenueAsync have nothing to do with making or managing a booking",
+        "ApplyLoyaltyDiscountRulesAsync puts pricing rules in the facade instead of in the pricing subsystem",
+        "It takes seven dependencies, and most methods use only one or two of them",
+        "BookAsync coordinates availability, pricing and payment behind a single call",
+        "Some callers still use IPricing directly for niche cases the facade doesn't cover"
+      ],
+      "answers": [
+        0,
+        1,
+        2
+      ],
+      "explanation": "A facade should be thin. It coordinates calls; it doesn't own rules or collect unrelated jobs. Password resets and revenue reports turned up here because the class was easy to reach, not because they belong to booking. Discount rules in the facade mean the pricing subsystem no longer holds all of its own logic. Seven dependencies, each used by only one or two methods, is the giveaway that several classes are sharing one name. BookAsync coordinating the subsystems is exactly what a facade is for. And a facade doesn't have to be the only way in: letting a caller use IPricing directly for a niche case is healthy."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "There are 40 tests like this one. Switching email provider is now stuck, because every one of them has to be rewritten. What do you change?",
+      "code": {
+        "file": "Tests/OrderConfirmationTests.cs",
+        "lang": "cs",
+        "source": "var handler = new Mock<HttpMessageHandler>();\nhandler.Protected()\n    .Setup<Task<HttpResponseMessage>>(\"SendAsync\",\n        ItExpr.Is<HttpRequestMessage>(r => r.RequestUri!.AbsolutePath == \"/v3/mail/send\"),\n        ItExpr.IsAny<CancellationToken>())\n    .ReturnsAsync(new HttpResponseMessage(HttpStatusCode.Accepted));\nvar sut = new OrderConfirmation(new SendGridEmailSender(new HttpClient(handler.Object)));\n\nawait sut.ConfirmAsync(order, ct);\n\nhandler.Protected().Verify(\"SendAsync\", Times.Once(),\n    ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());"
+      },
+      "options": [
+        "Swap Moq for WireMock.Net so the tests hit a real local HTTP server instead of a mocked handler",
+        "Test OrderConfirmation against a FakeEmailSender; keep a few contract tests for the real adapter",
+        "Delete them and rely on one end-to-end test that sends to a sandbox inbox",
+        "Keep the HTTP mocks but move the URL path and status code into shared test constants"
+      ],
+      "answer": 1,
+      "explanation": "These tests reach through the port and pin SendGrid's URL and its HTTP behaviour. So a business test fails whenever the provider changes. Test business code through the port instead: a FakeEmailSender that records what was sent lets you assert 'the confirmation went to this customer with this order number', which is what you actually care about. The adapter's own job, turning your email into the provider's HTTP call, gets a handful of focused contract tests. That gives you 40 tests that survive a provider swap, plus about 5 that are meant to change when the provider does.",
+      "tempting": "WireMock.Net is more realistic than a mocked handler, but the tests still check SendGrid's endpoint. You'd rewrite all 40 tests for the swap anyway. You've only changed which tool holds the coupling."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Two ticketing APIs return different shapes (the stubs are below). Write the following: (1) a domain Ticket model and an ITicketSource port in your own language, with nothing from Jira or Linear in the signatures; (2) JiraTicketSource and LinearTicketSource adapters that map into it; (3) an in-memory FakeTicketSource for tests. Decide explicitly what happens to statuses you don't recognise, and to Linear's 'canceled' state.",
+    "starter": "// --- Jira-like API (don't change) ---\npublic record JiraIssue(string Key, JiraFields Fields);\npublic record JiraFields(string Summary, JiraStatus Status, JiraUser? Assignee, string Created); // Created is ISO-8601\npublic record JiraStatus(string Name, string CategoryKey); // \"new\" | \"indeterminate\" | \"done\"\npublic record JiraUser(string EmailAddress);\npublic interface IJiraClient { Task<IReadOnlyList<JiraIssue>> SearchAsync(string jql, CancellationToken ct); }\n\n// --- Linear-like API (don't change) ---\npublic record LinearIssue(string Identifier, string Title, LinearState State, string? AssigneeEmail, DateTimeOffset CreatedAt);\npublic record LinearState(string Name, string Type); // \"unstarted\" | \"started\" | \"completed\" | \"canceled\"\npublic interface ILinearClient { Task<IReadOnlyList<LinearIssue>> IssuesAsync(string teamId, CancellationToken ct); }\n\n// --- Your domain: define the model and port ---\n// public enum TicketStatus { ... }\n// public sealed record Ticket(...);\n// public interface ITicketSource { ... }\n\n// --- Adapters ---\n// public sealed class JiraTicketSource(IJiraClient client) : ITicketSource { ... }\n// public sealed class LinearTicketSource(ILinearClient client, string teamId) : ITicketSource { ... }\n\n// --- Test fake ---\n// public sealed class FakeTicketSource : ITicketSource { ... }\n",
+    "rubric": [
+      "Port is written in domain terms; no Jira or Linear types or vendor field names in its signatures (4)",
+      "Domain Ticket model uses your own vocabulary, e.g. a TicketStatus enum and a typed OpenedAt, not raw strings (3)",
+      "Jira adapter maps every field correctly, including parsing Created and translating the status category key (4)",
+      "Linear adapter maps every field correctly and handles 'canceled' through a deliberate, stated choice (3)",
+      "Unknown statuses are handled on purpose (throw or an explicit Unknown), never silently treated as open (2)",
+      "The fake implements the port, can be seeded with tickets and needs no mocking library (3)",
+      "Idiomatic async: CancellationToken passed through and no blocking .Result calls (1)"
+    ],
+    "max": 20
+  }
+}

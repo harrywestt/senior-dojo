@@ -1,0 +1,89 @@
+{
+  "oneLiner": "When a process spans several systems you can't roll it back with one transaction, so write down each step and its undo, and let a state machine drive both.",
+  "onTheJob": [
+    {
+      "title": "The migration that dies at step 4",
+      "story": "A customer's region migration copies users, then records, then files. The file copy times out after the records are already live in the new region. The on-call engineer finds a half-moved customer, a script in a gist, and no record of which steps actually ran."
+    },
+    {
+      "title": "The job that vanished in a deploy",
+      "story": "A long onboarding job calls three APIs and then waits days for the customer to approve. It ran inside an ECS task, and a routine deploy replaced that task. The job disappeared with no record of where it stopped, so someone re-ran it by hand and the customer got two welcome emails."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A workflow is steps plus rules for what comes next.** A wedding planner books the venue, then the caterer, then the band. She keeps a notebook: which step is done, which is in progress. If her laptop dies, the notebook still knows where she was.\n\nA *state machine* is that notebook, kept by a service instead of a laptop. It is always in exactly one step (called a *state*), and a rule says where it goes next. **Step Functions** is AWS's managed state machine. You describe the steps in JSON called **ASL** (Amazon States Language).\n\n| State | What it does | Next |\n|---|---|---|\n| BookVenue | Calls the venue's API | BookCaterer |\n| BookCaterer | Calls the caterer's API | BookBand |\n| BookBand | Calls the band's API | (end) |\n\n**State types.** Every state has a `Type`. These are the ones you'll use:\n\n| Type | Wedding version | What it does |\n|---|---|---|\n| Task | Phone the caterer | Does real work: invokes a Lambda, calls an AWS service, starts an ECS task |\n| Choice | Over 100 guests? Book the big hall | Branches on a value. Does no work |\n| Parallel | Book band and photographer at once | Runs different branches side by side, waits for all of them |\n| Map | Post an invitation to every guest | Runs the same steps once per item in a list |\n| Wait | Wait seven days for RSVPs | Pauses for a set time or until a date |\n| Pass | A sticky note on the page | Passes data along, optionally reshaped. Does no work |\n| Succeed / Fail | Wedding happens / wedding called off | Ends the run, happily or not |\n\n**Passing data.** Each state receives some JSON and hands some JSON on. By default, what a Task returns *replaces* what came in. That surprises people.\n\n| Input | Task returns | Default output | With `ResultPath` of `$.records` |\n|---|---|---|---|\n| `{\"customerId\":\"c-42\"}` | `{\"copied\":1200}` | `{\"copied\":1200}` | `{\"customerId\":\"c-42\",\"records\":{\"copied\":1200}}` |\n\nWith the default, `customerId` is gone for the next state. `ResultPath` says where to attach the result instead of replacing everything.\n\n**Retry and Catch.** Calls fail for boring reasons: a timeout, a throttle. A `Retry` rule says try again, waiting longer each time (that's *backoff*). A `Catch` rule says: if the retries run out, jump to a different state. Take a first wait of 2 seconds, a backoff rate of 2 (each wait doubles) and 3 retries:\n\n| Try | Waits before it |\n|---|---|\n| 1st (original) | nothing |\n| 2nd (retry 1) | 2s |\n| 3rd (retry 2) | 4s |\n| 4th (retry 3) | 8s. If this fails, Catch takes over |\n\n**Idempotent** means doing it twice has the same effect as doing it once. It matters because a retry can repeat work that already succeeded: the band confirmed, but the reply got lost. The fix is a reference the other side recognises.\n\n| Call | No reference | Reference `wed-42-band` |\n|---|---|---|\n| 1st | Booking B1 created | Booking B1 created |\n| 2nd (retry) | Booking B2 created: two bands, two deposits | Returns B1. Nothing new |\n\n**Saga.** A database transaction can undo everything if a step fails. But only inside one database. The venue, the caterer and the band are three different companies. There is no shared undo button.\n\nA *saga* is the workaround. It is a sequence of *local transactions* (each commits on its own), and every step has a *compensating action*: a new action that undoes the effect of the first in business terms.\n\n| Step | Action | Compensation |\n|---|---|---|\n| 1 | Reserve venue | Cancel the reservation |\n| 2 | Book caterer | Cancel the booking, claim the deposit back |\n| 3 | Book band | Fails. So run 2's compensation, then 1's, in reverse |\n\nA compensation is not time travel. The venue still saw your booking, and cancelling is a new fact on top of it. Some things can't be undone at all: a sent email gets an apology email."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Retry first, then Catch.** When a Task fails, Step Functions scans your `Retry` rules top to bottom for one that matches the error name. `States.TaskFailed` matches any failure except a timeout. `States.ALL` matches everything and must come last. Add `\"JitterStrategy\": \"FULL\"` so the waits are randomised. Otherwise 500 failed executions all retry in the same second and hammer the same struggling service. (That's a *thundering herd*.)\n\nWhen retries run out, `Catch` sends the execution to another state. Give the Catch its own `ResultPath` so the error lands next to your data instead of replacing it. And always set `TimeoutSeconds` on a Task. Without it, a hung task can sit there for up to a year.\n\n**Four knobs for moving data (JSONPath mode).**\n\n- `InputPath`: which slice of the input the state sees.\n- `Parameters`: build a fresh object to send to the task.\n- `ResultPath`: where to attach the result inside the original input. `null` throws the result away.\n- `OutputPath`: which slice to hand to the next state.\n\nSince late 2024 there's a cleaner option. Set `\"QueryLanguage\": \"JSONata\"` (JSONata is a small query language for JSON). You write `Arguments` for what goes in and `Output` for what comes out, with expressions wrapped in `{% %}`. `Assign` stores values in *variables* that any later state can read, so you stop threading `customerId` through every payload.\n\n**Standard vs Express.** Step Functions has two flavours of workflow:\n\n| | Standard | Express |\n|---|---|---|\n| Longest run | 1 year | 5 minutes |\n| Guarantee | Each state transition happens exactly once | At-least-once (async), at-most-once (sync) |\n| History | Kept and browsable in the console | Only in CloudWatch Logs |\n| Billing | Per state transition | Per request plus duration |\n| Also supports | Callbacks and `.sync` jobs | Neither |\n| Fits | Migrations, approvals, payments | High-volume, short work like event processing |\n\nExactly-once describes Step Functions' own bookkeeping. Your Lambda can still run twice, for example after a timeout. Make tasks idempotent in both flavours.\n\n**Distributed Map** is for big lists. An inline Map runs inside the execution, so every iteration adds to its history. A distributed Map reads items straight from S3 (a CSV, or a JSON manifest), runs each item or batch as its own child execution, up to 10,000 at once, and writes results back to S3. `ToleratedFailurePercentage` lets 1% of files fail without killing the run.\n\n**A saga in ASL.** Each Task gets a `Catch` that jumps into a compensation chain: UndoFiles → UndoRecords → UndoUsers → Fail. Step N's failure enters the chain at UndoN, because step N may have done half its work. Compensation tasks get generous retries, plus an alert if they still fail. A failed undo is the worst state you can be in."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say use it.**\n\n- A process touches several systems, and a failure partway leaves a mess.\n- Steps take minutes or days: approvals, waits, big copies.\n- Someone asks 'where is customer 42 stuck?' and the answer is grep.\n- You see a `current_step` column and hand-rolled retry loops in application code.\n\n**Simpler options that are often enough.**\n\n- One database: use one transaction. Done.\n- Two steps, finishing in seconds: a Lambda with try/catch and an idempotent undo.\n- Fire-and-forget work: SQS with a dead-letter queue (a side queue where messages that keep failing end up).\n\n**Orchestration vs choreography.** *Orchestration* means a central brain (the state machine) calls each participant and decides what happens next. *Choreography* means no brain. Each service publishes events like `VenueReserved`, and others react, via EventBridge or SNS/SQS.\n\n| | Orchestration | Choreography |\n|---|---|---|\n| Flow lives in | One definition you can read | Spread across subscribers |\n| 'Where is order 123?' | Open the execution | Trace events across services |\n| Compensation | An explicit chain | Each service listens for failure events |\n| Coupling | The brain knows every participant | Services know only the events |\n| Main risk | The brain is a dependency | Nobody owns the whole flow; event loops |\n\nSeniors often mix them. Orchestrate inside one business process that has a clear owner and an undo plan. Use events between teams and domains to announce facts like `MigrationCompleted`.\n\n**What gets argued about.**\n\n- ASL is JSON, so it's awkward to review and unit-test next to your code. Some teams prefer a code-first engine such as Temporal.\n- Standard bills per transition. A loop with 50,000 iterations costs real money, so push loops into a distributed Map or into the Lambda.\n- The trade is visibility in the console versus logic living in two places."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B platform moves one customer at a time from eu-west-2 to us-east-1. Support presses a button, and the API starts a Standard execution named after the migration ID. A double-click can't start a second run.\n\nThe stages run in order:\n\n- **Freeze**: flag the source customer read-only.\n- **CopyUsers** and **CopyRecords**: a Lambda for the short one, an ECS task for the long one.\n- **CopyFiles**: a distributed Map over a manifest in S3, a few hundred thousand objects.\n- **Verify**: row counts and checksums, then a Choice state compares them.\n- **CutOver**: flip the routing record so the customer points at the new region.\n- **Unfreeze**.\n\nTwo decisions make it safe.\n\nFirst, everything the migration creates is tagged with the migration ID. So `UndoRecords` is just 'delete rows in the target where `migration_id` equals X'. It doesn't need the result of the failed step, which never came back. And running it twice does no harm.\n\nSecond, CutOver is the *pivot point*: the step after which the new region is the truth. Before it, every failure rolls back, and undo is cheap because the source is still intact. After it, you never roll back, because customers have already written to the new region. Failures there retry with backoff and then page a human. Roll forward, not back.\n\nPayloads stay tiny. CopyUsers writes its 40,000 user IDs to an S3 object under the migration's prefix and returns only the key. The state data is a few hundred bytes of pointers, nowhere near the 256 KB limit.\n\nNow CopyFiles fails after three retries with backoff. `Catch` jumps to UndoFiles, then UndoRecords, then UndoUsers, then Unfreeze, then a Fail state with a clear error name. The on-call engineer opens the execution and sees the exact step, its input and the error. No log grepping."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Payload over 256 KB.** Every state's input and output is capped at 256 KB. Go over and the execution fails with `States.DataLimitExceeded`. Store big lists in S3 and pass the key. For Map results, use a `ResultWriter`.\n- **Non-idempotent compensations.** Compensations get retried too. A refund that runs twice, or a delete that errors because the row is already gone, turns a rollback into a second incident. Use an idempotency key, check current state first, and treat 'already undone' as success.\n- **Undoing only the steps that succeeded.** The step that failed may have done half its work. Compensations must cope with both 'nothing to undo' and 'partly done'.\n- **No pivot point.** Rolling back after customers have used the new system is worse than the original failure. Decide which step is the point of no return, and roll forward after it.\n- **Silent failed compensation.** If an undo exhausts its retries and nobody is alerted, you have a half-changed customer nobody knows about. Alarm on it.\n- **Forgetting `ResultPath`.** The task's output overwrites your input, and a later state can't find `customerId`.\n- **No `TimeoutSeconds`.** A hung Lambda holds the execution open for up to a year.\n- **Retrying permanent errors.** Retrying a validation failure three times just wastes time. Throw distinct error names and list only the transient ones in `ErrorEquals`.\n- **Long loops in Standard.** An execution's history caps at 25,000 events. A loop that runs for weeks will hit it. Split the work into child executions or use a distributed Map.\n- **Express for money.** Async Express can run a workflow more than once, so never put non-idempotent payment steps there."
+    }
+  ],
+  "code": [
+    {
+      "file": "migration-before.asl.json",
+      "lang": "json",
+      "caption": "before: no Retry, no Catch, whole payload in and out. A failure in CopyFiles leaves records copied and nothing to undo them",
+      "source": "{\n  \"CopyRecords\": {\n    \"Type\": \"Task\",\n    \"Resource\": \"arn:aws:lambda:eu-west-2:111122223333:function:copy-records\",\n    \"Parameters\": { \"payload.$\": \"$\" },\n    \"Next\": \"CopyFiles\"\n  },\n  \"CopyFiles\": {\n    \"Type\": \"Task\",\n    \"Resource\": \"arn:aws:lambda:eu-west-2:111122223333:function:copy-files\",\n    \"Parameters\": { \"payload.$\": \"$\" },\n    \"End\": true\n  }\n}",
+      "bad": [
+        5,
+        6,
+        11,
+        12
+      ],
+      "good": []
+    },
+    {
+      "file": "migration-after.asl.json",
+      "lang": "json",
+      "caption": "after: bounded retries with jitter, errors caught into their own ResultPath, hand-off to an idempotent undo (fragment: later states elided)",
+      "source": "{\n  \"CopyRecords\": {\n    \"Type\": \"Task\",\n    \"Resource\": \"arn:aws:lambda:eu-west-2:111122223333:function:copy-records\",\n    \"Parameters\": { \"migrationId.$\": \"$$.Execution.Name\", \"customerId.$\": \"$.customerId\" },\n    \"ResultPath\": \"$.records\",\n    \"TimeoutSeconds\": 900,\n    \"Retry\": [{ \"ErrorEquals\": [\"States.TaskFailed\"], \"IntervalSeconds\": 2, \"MaxAttempts\": 3, \"BackoffRate\": 2, \"JitterStrategy\": \"FULL\" }],\n    \"Catch\": [{ \"ErrorEquals\": [\"States.ALL\"], \"ResultPath\": \"$.error\", \"Next\": \"UndoRecords\" }],\n    \"Next\": \"CopyFiles\"\n  },\n  \"UndoRecords\": {\n    \"Type\": \"Task\",\n    \"Resource\": \"arn:aws:lambda:eu-west-2:111122223333:function:undo-records\",\n    \"Retry\": [{ \"ErrorEquals\": [\"States.ALL\"], \"IntervalSeconds\": 5, \"MaxAttempts\": 10, \"BackoffRate\": 2 }],\n    \"Next\": \"MigrationFailed\"\n  }\n}",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        8,
+        9
+      ]
+    },
+    {
+      "file": "UndoBooking.cs",
+      "lang": "cs",
+      "caption": "before: a compensation that refunds twice when retried, and throws if the step never ran",
+      "source": "public async Task<object> Handle(UndoBookingInput input)\n{\n    var booking = await db.Bookings.SingleAsync(b => b.Id == input.BookingId);\n    await payments.RefundAsync(booking.PaymentId, booking.Amount);\n    booking.Status = BookingStatus.Cancelled;\n    await db.SaveChangesAsync();\n    return new { input.BookingId };\n}",
+      "bad": [
+        3,
+        4
+      ],
+      "good": []
+    },
+    {
+      "file": "UndoBooking.cs",
+      "lang": "cs",
+      "caption": "after: check first, idempotency key on the refund, and 'already undone' counts as success",
+      "source": "public async Task<object> Handle(UndoBookingInput input)\n{\n    var booking = await db.Bookings.FirstOrDefaultAsync(b => b.Id == input.BookingId);\n    if (booking is null || booking.Status == BookingStatus.Cancelled)\n        return new { input.BookingId, AlreadyUndone = true };\n\n    // Same key on every retry, so the provider refunds only once.\n    await payments.RefundAsync(booking.PaymentId, booking.Amount,\n        idempotencyKey: $\"undo-{input.MigrationId}-{booking.Id}\");\n    booking.Status = BookingStatus.Cancelled;\n    await db.SaveChangesAsync();\n    return new { input.BookingId, AlreadyUndone = false };\n}",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        5,
+        8,
+        9
+      ]
+    }
+  ],
+  "soundbite": "I'd design it as a saga: each step commits on its own and has an idempotent compensating action, driven by an orchestrator like Step Functions that retries with backoff and, when step 4 fails, runs the undo for steps 4 down to 1 in reverse. I'd also pick the pivot point, the step after which you roll forward instead of back, so a late failure never undoes work customers have already built on."
+}

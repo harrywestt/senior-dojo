@@ -1,0 +1,83 @@
+{
+  "oneLiner": "Every call to another system needs a deadline, retries only for faults that can clear and only when repeating is safe, and a way to stop calling something that is clearly down, so your service fails small instead of failing together with it.",
+  "onTheJob": [
+    {
+      "title": "The flaky API that took the whole app down",
+      "story": "A third-party address-lookup API starts answering in 40 seconds instead of 400 milliseconds. Nobody set a timeout, so checkout requests pile up waiting on it, the thread pool and connection pool fill, and now even the health check is slow. The vendor's API is merely slow, but your whole service looks dead."
+    },
+    {
+      "title": "Retries that finish off a struggling service",
+      "story": "The payments service is at 90% CPU and starts returning 503s. Your web app retries three times, the worker behind it retries three times, and the SDK underneath retries three times. One user click becomes 27 calls, so a service that was wobbling gets hit with roughly 27 times the load it would have faced and cannot recover until you switch things off."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Think of phoning a busy restaurant to book a table. Everything in this lesson is a rule about when to redial, how long to wait, and when to give up and cook at home.\n\n**Transient vs permanent faults.** A *transient* fault is one that can clear by itself: the line is engaged, the server is restarting. A *permanent* fault will give the same answer however many times you try: you dialled the wrong number, or you asked for a table for 500 people. Retrying only makes sense for the first kind.\n\n| Response | Kind | Retry? |\n|---|---|---|\n| 503 Service Unavailable | transient | yes |\n| 429 Too Many Requests | transient (\"slow down\") | yes, after the `Retry-After` wait |\n| connection reset | probably transient | yes, if repeating is safe |\n| 400 Bad Request | permanent (your request is wrong) | no |\n| 404 Not Found | permanent | no |\n\n**Idempotent operations.** An operation is *idempotent* if doing it twice has the same effect as doing it once. Booking the same table twice by phone is awkward. Charging a card twice is a refund and an apology.\n\n| Call | Run twice | Safe to retry? |\n|---|---|---|\n| `PUT /orders/7` with `status=paid` | order 7 is still paid | yes |\n| `GET /orders/7` | same data | yes |\n| `POST /charges` with £20 | £40 taken | no, unless you send an idempotency key |\n\nAn *idempotency key* is a unique ID you send with the request, such as the order ID. The server remembers it and returns the first result instead of doing the work again.\n\n**Timeouts.** A timeout is the longest you will wait for an answer. Without one, you wait as long as the other side feels like. .NET's `HttpClient` waits 100 seconds by default. At 50 requests a second, a stalled dependency leaves about 5,000 calls hanging after 100 seconds, each holding a connection and memory.\n\n**Backoff.** Redialling instantly just adds to the queue. *Exponential backoff* means the wait doubles each time.\n\n| Attempt | Wait before it |\n|---|---|\n| 1 | none |\n| 2 | 1 s |\n| 3 | 2 s |\n| 4 | 4 s |\n\n**Jitter.** Suppose 1,000 clients all fail at the same moment. With plain backoff they all retry together at 1 s, then together at 2 s. The server gets hit by synchronised waves. That pile-on is called a *thundering herd*. *Jitter* adds randomness so the herd spreads out.\n\n| Client | First retry, no jitter | First retry, with jitter |\n|---|---|---|\n| A | 1.0 s | 0.8 s |\n| B | 1.0 s | 1.3 s |\n| C | 1.0 s | 0.5 s |\n\n**Circuit breaker.** It works like the fuse in your fuse box. It watches recent calls. If too many fail, it trips and the next calls fail immediately without touching the network.\n\n| State | What happens |\n|---|---|\n| Closed | Normal. Calls go through and failures are counted. |\n| Open | Tripped. Calls fail instantly for a set time (say 30 s). |\n| Half-open | After the pause, a few trial calls go through. Success closes the breaker. Failure opens it again. |\n\nExample: of the last 20 calls, 12 failed, which is over the 50% limit. The breaker opens. For 30 seconds your code gets an instant error instead of waiting on a dead service. Then one probe call decides what happens next."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Resilience is a stack of small protections wrapped around one call. In Polly v8 that stack is a `ResiliencePipeline`. Polly is the .NET resilience library. For `HttpClient` you rarely build the pipeline by hand, because `Microsoft.Extensions.Http.Resilience` wires it in for you with `AddStandardResilienceHandler`, or `AddResilienceHandler` if you want your own.\n\nThe standard handler is five strategies, outermost first:\n\n- **Rate limiter**: caps concurrent calls so you cannot flood the dependency.\n- **Total timeout**: the whole budget for the call, retries included.\n- **Retry**: repeats transient failures with backoff and jitter.\n- **Circuit breaker**: stops calls when failures cross a threshold.\n- **Attempt timeout**: the limit for one single try.\n\nOrder matters. The total timeout sits outside the retry, so retries cannot stretch a call forever. The attempt timeout sits inside it, so one hung try does not eat the whole budget. Its defaults are generic, so set numbers that match the dependency.\n\n**Retry policy.** Decide what counts as retryable: 5xx, 429, 408, network errors. Never 4xx other than 429 and 408, because the same bad request gets the same answer. For 429, honour `Retry-After`: the server is telling you exactly how long to wait, so use it instead of guessing (`ShouldRetryAfterHeader = true`). Cap attempts low. Two retries is plenty for most calls. Retry non-idempotent calls only if you send an idempotency key.\n\n**Retry amplification.** If your controller retries 3 times, calling a service that retries 3 times, calling an SDK that retries 3 times, one failure becomes 3 × 3 × 3 = 27 calls at the bottom. Retries multiply across layers, which is the *retry amplification* problem. The usual fix is to retry at one layer only, the one closest to the failing call, and let every layer above fail fast. Some teams add a *retry budget*: retries may only be, say, 10% of normal traffic, so a failing service never gets more than 10% extra load.\n\n**Timeouts at every hop, and deadlines.** Every network call needs its own timeout. But independent timeouts are not enough. Say the user's request has 10 seconds. You spend 4 on the database. The downstream call should now get at most 6 seconds minus a safety margin, because anything longer is work nobody is waiting for. Passing the remaining time down is *deadline propagation*. gRPC does it natively. For HTTP, pass a deadline header or simply share a cancellation token.\n\nIn .NET the carrier is `CancellationToken`. ASP.NET Core gives you `HttpContext.RequestAborted`, which fires when the client disconnects. Pass it into every `await` that does I/O. Link it with a deadline using `CancellationTokenSource.CreateLinkedTokenSource(ct)` plus `CancelAfter`. If you drop the token on the floor, the work carries on after nobody is listening.\n\n**Bulkheads.** Ships have watertight compartments so one leak does not sink the whole hull. A *bulkhead* does the same for your service: each dependency gets its own limited pool of connections or concurrent calls. If the address API stalls and eats its 20 slots, the payments calls still have theirs. In practice that means a separate `HttpClient` (and so a separate pipeline) per dependency, with a concurrency limit on each.\n\n**Fallbacks.** When the call fails, you can answer with something else: a cached value, a default, or a message queued for later. A fallback is a product decision, not a technical one. And be careful: a *silent* fallback hides real failure. If the exchange-rate API is down and you quietly serve a two-day-old rate, nothing alerts, and customers are wrongly charged for days. Every fallback should log, emit a metric, and ideally mark the response as degraded. Alert on the fallback rate, not just on errors."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you need this:**\n\n- The service calls anything over a network that you do not control: a payment gateway, an email provider, a partner's API.\n- You see incidents where one slow dependency makes unrelated endpoints slow too.\n- `HttpClient` is used with defaults, with no timeout set and no `CancellationToken` passed.\n- There are hand-written `for` loops with `Task.Delay` around calls.\n- Someone says \"it just needs a retry\" about an outage.\n\n**What is often enough:** a sensible timeout and one or two retries on a safe, idempotent call. That removes most pain. A breaker is worth adding once a dependency has real traffic and real outages. At ten calls an hour, it has too little data to ever trip sensibly.\n\n**For background work, prefer the queue.** If a message consumer calls a flaky API, do not retry in a loop inside the handler. Let SQS redeliver the message after the visibility timeout (the pause before a failed message becomes visible again), and send it to a dead-letter queue after N attempts. The queue gives you backoff, persistence and a place to inspect failures for free. In Lambda and Step Functions, remember that SQS redelivery, Step Functions `Retry` and your in-code retry all multiply, which is the same 27-call trap in AWS clothes.\n\n**What seniors argue about:**\n\n- **Retry or fail fast?** For user-facing calls a quick failure with a clear message often beats three silent seconds of retries.\n- **Breaker scope.** One breaker per host hides a failing endpoint behind healthy ones. One per route can mean dozens of breakers with too little data each.\n- **Thresholds.** Too sensitive and one blip trips it. Too lax and it never protects you. Nobody gets this right on day one, so measure and tune.\n- **Fallbacks.** Is serving stale data better than an honest error? It depends on whether being wrong costs money."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "An invoicing service creates a PDF for each order. For each one it calls a tax-rate API, which has a bad afternoon: responses go from 300 ms to 30 s, with a scattering of 503s.\n\nThe first version of the code has no timeout, so every request waits on the tax API. The worker has a retry loop, and the shared HTTP wrapper has its own retry. Within a minute the service has hundreds of requests parked on slow calls, the connection pool is exhausted, and the unrelated \"download invoice\" endpoint starts timing out because it cannot get a connection either. Meanwhile each failure is retried 3 × 3 = 9 times, which keeps the tax vendor under constant load and slows its recovery.\n\nThe fix is done in layers, outermost first:\n\n1. The tax API gets its own `HttpClient` with its own concurrency limit, so a stall there can only use its own slots (the bulkhead).\n2. A 3 s attempt timeout and a 10 s total timeout. The total is derived from the request's `CancellationToken`, so if the user has gone, the call is abandoned.\n3. One retry layer only: two retries, exponential backoff with jitter, only for 5xx, 429 and network errors, honouring `Retry-After`. The worker's own loop is deleted.\n4. A circuit breaker. When more than half of recent calls fail, it opens for 30 s, and the invoice job gets an instant failure instead of a 10 s wait.\n5. The fallback is deliberate. Invoices for customers with a known tax region use the last known rate, flagged `rate_source = cached` and counted in a metric. Everyone else gets their invoice job re-queued with delay. Nothing is silently wrong.\n\nNext time the vendor stumbles, the dashboard shows the breaker opening, the fallback counter rising, and the rest of the service staying healthy. Nobody gets paged for a problem that is not theirs."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Retrying at every layer.** 3 × 3 × 3 = 27 calls from one click. Retry at one layer, and make the others fail fast.\n- **Retrying 4xx errors.** A 400, 401, 403 or 404 will not change on the second try. Only 408 and 429 are worth retrying.\n- **Retrying non-idempotent calls.** A retried `POST /charges` after a timeout can charge twice, because the first attempt may have succeeded. Send an idempotency key, or do not retry.\n- **Backoff without jitter.** Clients stay in lockstep and hit the server in waves. Always add jitter.\n- **No timeout, or the default.** A 100 s default means a slow dependency ties up your resources for minutes.\n- **Inner timeout longer than the outer one.** If the caller gives up at 5 s and you wait 30 s, you do work nobody wants.\n- **Ignoring `CancellationToken`.** Work continues after the client disconnects. Pass the token into every I/O call.\n- **Ignoring `Retry-After`.** Retrying sooner than the server asked for just earns you another 429.\n- **One shared breaker or pool for everything.** One bad dependency trips or exhausts it for all the others. Isolate per dependency.\n- **A breaker with too little data.** If `MinimumThroughput` is 2, two bad calls open it. Require enough traffic for the ratio to mean something.\n- **Silent fallbacks.** Stale or default data with no log, metric or flag turns an outage into a slow, invisible bug. Make degraded answers visible.\n- **Standard handler defaults on unsafe methods.** The standard handler will retry POSTs unless you call `DisableForUnsafeHttpMethods()` or make the call idempotent."
+    }
+  ],
+  "code": [
+    {
+      "file": "PaymentsClient.cs",
+      "lang": "cs",
+      "caption": "before: hand-rolled retry, default 100 s timeout, no cancellation, unsafe repeated POST",
+      "source": "public async Task<Receipt> ChargeAsync(Charge c)\n{\n    for (var i = 0; i < 3; i++)\n    {\n        try\n        {\n            var res = await _http.PostAsJsonAsync(\"/charges\", c);\n            res.EnsureSuccessStatusCode();\n            return (await res.Content.ReadFromJsonAsync<Receipt>())!;\n        }\n        catch (HttpRequestException)\n        {\n            await Task.Delay(1000);\n        }\n    }\n    throw new TimeoutException(\"Payments unavailable\");\n}",
+      "bad": [
+        3,
+        7,
+        8,
+        14
+      ],
+      "good": []
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after: one resilience pipeline with budgets, jittered backoff, Retry-After and a breaker",
+      "source": "builder.Services.AddHttpClient<PaymentsClient>(c =>\n        c.BaseAddress = new Uri(\"https://api.payments.example\"))\n    .AddStandardResilienceHandler(o =>\n    {\n        o.TotalRequestTimeout.Timeout = TimeSpan.FromSeconds(10);\n        o.AttemptTimeout.Timeout = TimeSpan.FromSeconds(3);\n        o.Retry.MaxRetryAttempts = 2;\n        o.Retry.BackoffType = DelayBackoffType.Exponential;\n        o.Retry.UseJitter = true;\n        o.Retry.ShouldRetryAfterHeader = true;\n        o.CircuitBreaker.FailureRatio = 0.5;\n        o.CircuitBreaker.MinimumThroughput = 20;\n        o.CircuitBreaker.BreakDuration = TimeSpan.FromSeconds(30);\n    });",
+      "bad": [],
+      "good": [
+        3,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13
+      ]
+    },
+    {
+      "file": "PaymentsClient.cs",
+      "lang": "cs",
+      "caption": "after: idempotency key makes the retry safe, and the token carries the caller's deadline",
+      "source": "public async Task<Receipt> ChargeAsync(Charge c, CancellationToken ct)\n{\n    using var req = new HttpRequestMessage(HttpMethod.Post, \"/charges\")\n    {\n        Content = JsonContent.Create(c)\n    };\n    req.Headers.Add(\"Idempotency-Key\", c.OrderId.ToString());\n\n    using var res = await _http.SendAsync(req, ct);\n    res.EnsureSuccessStatusCode();\n    return (await res.Content.ReadFromJsonAsync<Receipt>(ct))!;\n}",
+      "bad": [],
+      "good": [
+        1,
+        7,
+        9,
+        11
+      ]
+    }
+  ],
+  "soundbite": "I put a timeout on every call and pass the caller's deadline down with a cancellation token, so a slow dependency can't tie up my threads. Then I retry only idempotent, transient failures at one layer with jittered backoff, add a circuit breaker and per-dependency bulkheads so a sick service gets fast failures instead of more load, and make any fallback visible in logs and metrics."
+}

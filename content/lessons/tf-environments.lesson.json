@@ -1,0 +1,107 @@
+{
+  "oneLiner": "Every environment should be the same code with different numbers, living in its own state and its own account, and a change should earn its way to prod by passing through the others unchanged.",
+  "onTheJob": [
+    {
+      "title": "Prod works differently from dev, and nobody knows why",
+      "story": "A release passes in dev and qa, then fails in prod because the prod notifications Lambda is missing an SQS permission. The prod folder was copy-pasted months ago and edited by hand twice since. You spend the afternoon diffing three folders to find which differences are deliberate and which are accidents."
+    },
+    {
+      "title": "Three PRs, one QA environment",
+      "story": "A frontend change to the booking flow needs a demo, but the shared QA environment is running someone else's branch. Two other PRs are queuing for it. Someone suggests per-PR environments, and a month later the AWS bill shows fourteen database instances belonging to PRs that merged weeks ago."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "You've used Terraform, but the vocabulary fades. Here it is again, one piece at a time.\n\n**An environment is the same system for a different audience.** Dev is where engineers break things. QA is where testers check them. Prod is where customers pay. Same shape, different size, different permissions, different data.\n\n**State is Terraform's memory.** Terraform keeps a file listing everything it built: this queue, that database. Without it, it can't tell \"create this\" from \"this already exists\". The **backend** is where that file lives, usually an S3 bucket. One state file is one independent world:\n\n| State file | What Terraform thinks it owns |\n|---|---|\n| `dev/orders.tfstate` | dev queue, dev database |\n| `prod/orders.tfstate` | prod queue, prod database |\n\nRun `apply` against the dev file and prod can't be touched, because prod isn't in that file. **Blast radius** is how much can break when one command goes wrong. Separate state files shrink it.\n\n**A module is a folder of Terraform that you call like a function.** Inputs go in, resources come out.\n\n```hcl\nmodule \"orders_queue\" {\n  source       = \"./modules/queue\"\n  max_receives = 5\n}\n```\n\n**A tfvars file holds the input values.** Same code, different numbers:\n\n| Input | `dev.tfvars` | `prod.tfvars` |\n|---|---|---|\n| `db_instance_class` | `db.t4g.micro` | `db.r6g.large` |\n| `db_multi_az` | `false` | `true` |\n\n(Multi-AZ means the database keeps a standby copy in a second data centre.)\n\n**A workspace is a named state file inside one backend.** Before: one folder, one state file. Then you run `terraform workspace new qa` and `terraform workspace new prod`. After: the same folder, but three state files, one per workspace.\n\n| Workspace | State file in the S3 bucket |\n|---|---|\n| `default` | `orders/terraform.tfstate` |\n| `qa` | `env:/qa/orders/terraform.tfstate` |\n| `prod` | `env:/prod/orders/terraform.tfstate` |\n\nThe folder, the bucket and the credentials did not change. Only the state file name did. Hold on to that, because it matters a lot later.\n\n**Plan and apply.** `plan` is a preview: \"I will add 2, change 1, destroy 0.\" `apply` does it. Reading the plan before you apply is your main safety check. That's what **plan review** means.\n\n**Promotion** means moving one change through the environments in order: dev, then QA, then prod. Prod only receives what has already survived the others."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Three ways to lay it out.**\n\nYou have dev, qa and prod. The first question is where the code for each one lives.\n\n- **Directory per environment.** `envs/dev`, `envs/qa`, `envs/prod`. Each is a small folder with its own backend, its own provider settings and a few module calls. The real logic lives in shared modules. You get strong isolation and readable diffs. The cost is the same boilerplate in three places, and the three folders can drift apart.\n- **Workspaces.** One folder, one backend, many states, switched with `terraform workspace select`. Almost no duplication. But nothing else switches: same bucket, same credentials, same account. Forget which workspace you're in and you've applied to the wrong one.\n- **Terragrunt.** A thin wrapper around Terraform. You write one small file per environment, and it generates the backend and provider blocks and passes in the inputs. You keep separate folders and separate state without copy-pasting boilerplate. The cost is another tool to learn, version and debug, sitting between you and `terraform plan`.\n\n| | Isolation | DRY (no copy-paste) | Blast radius |\n|---|---|---|---|\n| Directory per env | High | Medium | Small |\n| Workspaces | Low | High | Large |\n| Terragrunt | High | High | Small |\n\nMy default for real environments is directories plus shared modules. Add Terragrunt when the boilerplate genuinely hurts. Keep workspaces for clones that are meant to be identical and disposable. That's the PR environments, below.\n\n**The folder decides everything.** The idea that holds it together: the environment is a folder, and the folder decides the state, the account and the numbers.\n\n- Each environment has its own backend: its own state bucket, ideally in its own AWS account. A `backend` block can't read variables, so you hard-code it per folder or feed it with `terraform init -backend-config`.\n- Each environment has a `terraform.tfvars` holding only the numbers and names that differ.\n- Each environment's provider assumes a role in that environment's account. The pipeline role for dev simply cannot plan prod.\n\n**Account-level vs VPC-level separation.** An AWS account is a container for resources, IAM (who can do what), service limits and a bill. A VPC is a private network inside one account. Two VPCs in one account keep traffic apart, but IAM, limits and the bill are shared. A sloppy dev policy like `s3:*` on `*` can read prod's buckets. A separate account is the strongest wall AWS gives you.\n\n**AWS Organizations** groups accounts under one management account: one bill, one place to create accounts. An **SCP** (service control policy) is a guardrail you attach to an account or a group of accounts. It says \"nobody here can do X, even an admin\". For example: no switching off CloudTrail, no using regions you don't run in. The trade-off is more bootstrapping and more cross-account roles. My rule: prod always gets its own account. Dev and qa may share one if budget is tight. Neither shares with prod.\n\n**Promotion: the same module version, three times.**\n\n- Version your modules. Tag the module repo `v1.5.0`. Each environment pins it with `?ref=v1.5.0`. Never pin to `main`, or prod changes the moment someone merges.\n- The flow is a PR that bumps dev to `v1.5.0`. On merge, the pipeline applies dev. Then the same bump goes to qa. Then to prod, behind a manual approval.\n- **Plan per environment.** Dev's plan tells you what happens in dev. Prod has different existing resources and different **drift** (real infrastructure that no longer matches the code, because someone clicked in the console). So prod gets its own plan, read by a human.\n- Save the reviewed plan with `terraform plan -out=tfplan` and apply that exact file. What was reviewed is then what runs.\n\n**Config that differs vs config that shouldn't.** A **snowflake** environment is one that is unique and can't be reproduced from code. Prod becomes one slowly, through hand edits and `if prod` branches.\n\nThe rule: differences should be numbers and names, not structure.\n\n- **May differ:** instance sizes, counts, retention days, domain names, alarm destinations, whether multi-AZ is on.\n- **Should not differ:** which resources exist, IAM shape, encryption, network rules, the module version (except while a change is mid-promotion).\n\nIf prod has a resource dev lacks, you never rehearse it. If you must make something optional, use one named variable with a comment explaining why. Don't scatter `terraform.workspace == \"prod\"` across the code.\n\n**Ephemeral per-PR environments.** Ephemeral means short-lived: it exists for the life of a pull request. Here, workspaces or a per-PR state key are a good fit. Every copy is identical, they live in one throwaway preview account, and the only difference is the name.\n\n- **Create.** On PR open, the pipeline initialises a state key like `preview/pr-482.tfstate` and applies with `pr_number=482`. Every resource gets tags: `pr`, `owner`, `expires`.\n- **Seed.** Run migrations, then load fixtures: a couple of tenants, products and bookings. Never copy prod data into a preview. It's personal data in a weakly protected account. For Auth0, use a dev tenant and register the preview URLs as allowed callbacks.\n- **Teardown.** On PR close, run `destroy` against the same state key.\n- **Orphans.** Teardown fails more often than you'd think. The webhook is missed, the runner dies, or a bucket isn't empty so destroy stops half-way. So run a nightly sweeper that compares existing environments with open PRs and destroys the rest. Also sweep by the `expires` tag, for resources whose state is lost.\n- **Cost.** Lambda, SQS and S3 cost almost nothing idle. Databases, NAT gateways, load balancers and always-on ECS tasks bill by the hour. Share one network across all previews. Use the smallest database, or a shared dev database with a schema per PR. Cap concurrent environments and set a budget alarm on the preview account."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you need this:**\n\n- You copy-pasted a folder to make qa, and the differences between folders keep growing.\n- You find `if prod` branches inside modules.\n- Releases pass in dev and fail in prod for configuration reasons.\n- There is one shared QA and a queue of branches waiting for it.\n- Prod contains resources nobody has ever applied anywhere else.\n\n**Simpler options that are often enough:**\n\n- Two environments and a small team? Two folders calling one shared module. No Terragrunt, no clever wrapper.\n- Rare merges and one shared QA? Use feature flags and skip per-PR environments.\n- Only the UI needs previewing? Deploy just the Next.js build per PR, pointing at the shared QA API. That covers most of the value for a fraction of the cost.\n\n**What seniors argue about:**\n\n- **Terragrunt or not.** It removes boilerplate and adds a layer. Teams that already generate files in CI often skip it.\n- **Account per environment, or per team and service.** More accounts mean smaller blast radius and more plumbing.\n- **Should qa be prod-sized?** Full size finds scaling bugs and costs real money. A common middle path is the same shape at smaller size, plus an occasional load test.\n- **Full-stack previews or partial.** Full-stack catches integration bugs. Partial is cheaper and faster to create.\n- **Auto-apply on merge.** Fine for dev. Most teams keep a human approval in front of prod."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking and payments platform has three long-lived environments, each in its own AWS account under one Organization, plus a fourth account for previews. The repo has `modules/` in a separate repository, tagged with versions, and `envs/dev`, `envs/qa`, `envs/prod`. Every env folder pins the same modules and has its own backend and its own `terraform.tfvars`.\n\nA developer adds a dead-letter queue for the notifications Lambda. A dead-letter queue catches messages that keep failing so they aren't lost. She changes the module and tags `v1.5.0`. A second PR bumps `envs/dev` to that tag. The pipeline plans, a teammate reads the plan (two resources to add, nothing destroyed), and it applies on merge. The same bump goes to qa the next day. For prod, the pipeline produces a saved plan. The approver sees the same two additions and nothing else, and presses approve. That exact file is applied. The service control policy on the prod account also stops anyone from turning off audit logging, even if a bad change tried.\n\nMeanwhile a frontend developer opens PR 482. The workflow initialises `preview/pr-482.tfstate`, applies the preview stack into the preview account, runs migrations, loads fixture tenants and posts the URL on the PR. Everything is tagged `pr=482` and `expires` three days out.\n\nTwo weeks later the nightly sweeper finds `pr-431`. The PR merged days ago, but the destroy failed because an S3 bucket still had objects in it. The sweeper sees no open PR with that number, runs the destroy again, and the preview stack sets `force_destroy` on its buckets, so this time it succeeds. Nobody noticed, and nobody paid for a forgotten database."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Workspaces for prod vs dev with one shared backend and credentials.** Everything except the state file name is shared. One forgotten `workspace select` and a `destroy` hits prod. Anyone who can read dev state can read prod state, secrets included.\n- **Ephemeral environments that never get torn down.** Webhooks get missed and destroys half-fail. Without expiry tags and a nightly sweeper, previews pile up and the bill is where you find out.\n- **Snowflake prod.** Console edits and one-off `if prod` branches mean prod can no longer be rehearsed. Treat any console change as an incident to be codified.\n- **Pinning modules to a branch.** `ref=main` means prod changes when someone merges, not when you promote.\n- **Applying a fresh plan instead of the reviewed one.** The world can change between review and apply. Save the plan and apply that file.\n- **Trusting the dev plan for prod.** Prod has different drift and different existing resources. Plan and review per environment.\n- **Copying prod data into previews.** That's personal data in a weakly protected account. Seed with fixtures.\n- **Global name collisions.** S3 bucket names are global. Put the PR number in preview names, or your second PR fails on create.\n- **One state file for everything.** A single lock and a single blast radius. Split state per environment and per area."
+    }
+  ],
+  "code": [
+    {
+      "file": "main.tf",
+      "lang": "hcl",
+      "caption": "before: workspaces for dev and prod, one shared backend and one set of credentials",
+      "source": "terraform {\n  backend \"s3\" {\n    bucket = \"shop-tfstate\"\n    key    = \"orders/terraform.tfstate\"\n    region = \"eu-west-2\"\n  }\n}\n\nlocals {\n  is_prod = terraform.workspace == \"prod\"\n}\n\nresource \"aws_db_instance\" \"orders\" {\n  instance_class = local.is_prod ? \"db.r6g.large\" : \"db.t4g.micro\"\n  multi_az       = local.is_prod\n}",
+      "bad": [
+        3,
+        4,
+        10,
+        14,
+        15
+      ],
+      "good": []
+    },
+    {
+      "file": "envs/prod/main.tf",
+      "lang": "hcl",
+      "caption": "after: directory per environment, own backend and account, pinned module, only variables differ",
+      "source": "terraform {\n  backend \"s3\" {\n    bucket = \"shop-prod-tfstate\"\n    key    = \"orders/terraform.tfstate\"\n    region = \"eu-west-2\"\n  }\n}\n\nprovider \"aws\" {\n  region = \"eu-west-2\"\n  assume_role { role_arn = \"arn:aws:iam::222222222222:role/terraform-prod\" }\n}\n\nmodule \"orders_db\" {\n  source         = \"git::https://github.com/shop/tf-modules.git//orders-db?ref=v1.5.0\"\n  instance_class = var.db_instance_class\n  multi_az       = var.db_multi_az\n}",
+      "bad": [],
+      "good": [
+        3,
+        11,
+        15,
+        16,
+        17
+      ]
+    },
+    {
+      "file": "envs/*/terraform.tfvars",
+      "lang": "hcl",
+      "caption": "after: what differs between environments is numbers, not structure",
+      "source": "# envs/dev/terraform.tfvars\ndb_instance_class  = \"db.t4g.micro\"\ndb_multi_az        = false\nlog_retention_days = 7\n\n# envs/prod/terraform.tfvars\ndb_instance_class  = \"db.r6g.large\"\ndb_multi_az        = true\nlog_retention_days = 90",
+      "bad": [],
+      "good": [
+        2,
+        3,
+        4,
+        7,
+        8,
+        9
+      ]
+    },
+    {
+      "file": "preview-lifecycle.sh",
+      "lang": "bash",
+      "caption": "after: a PR environment is created, seeded and destroyed from its own state key",
+      "source": "PR=482\nterraform -chdir=preview init -reconfigure \\\n  -backend-config=\"key=preview/pr-$PR.tfstate\"\nterraform -chdir=preview apply -auto-approve \\\n  -var \"pr_number=$PR\" \\\n  -var \"expires=$(date -u -d '+3 days' +%F)\"\n./scripts/seed-preview.sh \"$PR\"\n\n# on PR closed (init with the same state key first):\nterraform -chdir=preview destroy -auto-approve \\\n  -var \"pr_number=$PR\"",
+      "bad": [],
+      "good": [
+        3,
+        6,
+        7,
+        10
+      ]
+    },
+    {
+      "file": "sweep-orphans.sh",
+      "lang": "bash",
+      "caption": "after: nightly sweeper destroys any preview whose PR is no longer open",
+      "source": "open=$(gh pr list --state open --json number -q '.[].number')\nfor key in $(aws s3 ls s3://shop-preview-tfstate/preview/ | awk '{print $4}'); do\n  pr=${key#pr-}; pr=${pr%.tfstate}\n  if ! grep -qx \"$pr\" <<<\"$open\"; then\n    terraform -chdir=preview init -reconfigure -backend-config=\"key=preview/$key\"\n    terraform -chdir=preview destroy -auto-approve -var \"pr_number=$pr\" \\\n      && aws s3 rm \"s3://shop-preview-tfstate/preview/$key\"\n  fi\ndone",
+      "bad": [],
+      "good": [
+        1,
+        4,
+        6,
+        7
+      ]
+    }
+  ],
+  "soundbite": "I'd use a directory per environment, each with its own backend and AWS account, all calling the same versioned modules with only tfvars differing, and I'd promote by bumping the module version through dev, qa and prod with a reviewed plan per environment. PR environments are throwaway copies in a separate preview account, created and seeded when the PR opens and destroyed when it closes, with expiry tags and a nightly sweeper to catch orphans and cap cost."
+}

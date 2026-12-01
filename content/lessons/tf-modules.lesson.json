@@ -1,0 +1,91 @@
+{
+  "oneLiner": "A good module is a small kit with a few obvious inputs and outputs; if you need 40 variables to describe it, you've built a second Terraform inside Terraform.",
+  "onTheJob": [
+    {
+      "title": "The 40-variable module",
+      "story": "You open `modules/service` to add a queue alarm and find 40 variables. Eleven are booleans like `enable_x`, three are `map(any)`, and nobody knows which combinations work. You change one default, and the next plan shows another team's database being replaced."
+    },
+    {
+      "title": "Copy-pasted infrastructure",
+      "story": "Three services each carry 60 copied lines for a queue, its dead-letter queue and an alarm. One team fixes a missing encryption setting and the other two don't hear about it for months. Pulling it into a shared module sounds obvious, until version one has to fit all three teams."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A module is just a folder.** Any folder of `.tf` files is a module. Say `modules/queue/` creates an SQS queue plus its dead-letter queue (the side queue where messages land after failing too many times). Another folder uses it like this:\n\n```hcl\nmodule \"orders_queue\" {\n  source = \"./modules/queue\"\n  name   = \"orders\"\n}\n```\n\nTwo lines in, two queues out. That's the whole idea: a few inputs, a known set of resources.\n\n**Root and child.** The folder where you run `terraform apply` is the **root module**. Any module it calls is a **child module**.\n\n| Folder | Role |\n|---|---|\n| `envs/prod/` | root: you run apply here |\n| `modules/queue/` | child: called from the root |\n\n**Variables in, outputs out.** A variable is an input. An output is a value the module hands back. They are the only door. The root can't reach into the child's resources, and the child can't see the root's variables.\n\n| Direction | What you write | Meaning |\n|---|---|---|\n| in | `name = \"orders\"` | root sets the child's `name` variable |\n| out | `module.orders_queue.queue_url` | root reads the child's `queue_url` output |\n\n**Types and defaults.** A variable has a type: `string`, `number`, `bool`, `list(string)`, or an `object({...})` with named fields. A variable with a `default` is optional. One without a default is required.\n\n| Variable | Default | Caller writes | Value used |\n|---|---|---|---|\n| `retention_days` | 4 | nothing | 4 |\n| `retention_days` | 4 | 14 | 14 |\n| `name` | none | nothing | plan fails |\n\n**Providers.** A provider is the plugin Terraform downloads to talk to an API, such as AWS. Two different things get called 'provider config'. The `provider \"aws\"` block says how to connect: region, which role to assume. The `required_providers` block says which plugin you need and which versions work.\n\n**Versions.** A module pulled from git can be pinned to a tag (a fixed label on one commit).\n\n| Source ends with | You get |\n|---|---|\n| `//queue` | whatever the default branch is today |\n| `//queue?ref=v1.2.0` | exactly the code at v1.2.0 |\n\nThat's enough to start. The rest of the lesson is about what you let through the door."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Design the interface first.** The variables and outputs are the product. The resources inside are an implementation detail you can change. Five rules:\n\n- **Few required variables.** If the caller must supply 12 things, the module hasn't decided anything for them. Aim for two to five.\n- **Safe, boring defaults.** Encryption on, sensible retention. Callers override only with a reason.\n- **Group related settings in a typed object.** `alarm = { threshold = 200 }` beats three loose variables. `optional(number, 100)` gives each field its own default, so the caller sets only what differs.\n- **Type everything.** `map(any)` accepts a typo like `retenion_days` without complaint. An `object` type fails at plan time, which is when you want to know.\n- **Output only what consumers use.** Output the queue URL and ARN, not the whole resource. Every output is a promise you have to keep.\n\n**Compose in the root, don't nest.** Suppose `service` calls `queue`, which calls `alarms`. To change an alarm threshold you thread a variable through three layers. Instead, keep modules flat and let the root wire them: `module.queue.queue_arn` goes into `module.worker`. Each module stays small, and the root reads like a diagram of the system. This is **composition** (building big things by plugging small ones together).\n\n**Providers belong in the root.** A child module should never contain a `provider` block. If it does, the module carries its own region and credentials, so callers can't override them. Worse, Terraform can't cleanly destroy a module whose provider config is gone, and removing one leaves orphaned resources. The module declares only `required_providers` with a lower-bound version such as `>= 5.40`. The root holds the `provider` block and pins the exact version through `.terraform.lock.hcl`. For multi-region modules, declare `configuration_aliases` and let the root pass providers in via `providers = { ... }`.\n\n**Version like an API.** Tag releases with semantic versioning: patch for fixes, minor for new optional variables, major for anything that breaks callers. Consumers pin with `?ref=v1.2.0` on git, or `version = \"~> 1.2\"` on a registry. To upgrade, bump the pin in dev, read the plan, and look for `must be replaced`. If you renamed a resource inside the module, add a `moved` block so state follows it instead of destroying and recreating.\n\n**Document it.** Give every variable and output a `description`. Run `terraform-docs` in CI to generate the inputs/outputs tables in the README, and fail the build if they drift. Add an `examples/basic/` root that CI actually plans. An example that compiles is worth ten paragraphs of README."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals you want a module:**\n\n- The same 20-60 lines are copy-pasted in three or more places.\n- Several resources always travel together: queue, dead-letter queue, alarm, IAM policy.\n- You want a rule enforced everywhere, such as 'every queue is encrypted'.\n\n**Signals you don't:**\n\n- **A thin wrapper around one resource.** A `module \"bucket\"` that forwards 12 variables to one `aws_s3_bucket` has recreated the resource's API with worse docs. Use the resource directly.\n- **A god module.** One module that builds the VPC, database, queues and service, with 80 variables and `enable_*` flags. Every flag doubles the cases you have to test, and every change risks someone.\n- **A module with one caller.** You're guessing at the abstraction. Wait.\n\nOften the simpler alternative is enough: a `for_each` over a map, a `locals` block, or two copies of the code. Duplication is cheap to read. A wrong abstraction is expensive to undo.\n\n**What seniors argue about:**\n\n- **Rule of three.** Copy once, abstract on the third use, when you can see what really varies.\n- **Central vs per-team modules.** A platform team gives consistency, but becomes a bottleneck. Team-owned modules move faster but drift.\n- **Community modules.** They save weeks, but the popular ones have hundreds of variables because they serve everyone. Wrap or fork them only if your needs are narrow."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A platform team owns a `service` module used by nine services. It started as a queue and a Lambda. Two years on it has 40 variables, eleven `enable_*` booleans, and a `config = map(any)` that three teams use differently. Adding a variable changes everyone's plan, so nobody dares clean up.\n\nThe redesign starts with the callers, not the code. They list what each service actually sets. Almost everyone sets a name, a handler and a memory size. A few set a scaling range. Nobody has touched 28 of the variables in a year.\n\nThey split it into three modules: `queue`, `worker` and `alarms`. Each has under eight variables, safe defaults, and a typed object where settings group naturally, like `scaling = object({ min = optional(number, 1), max = optional(number, 4) })`. The `provider \"aws\"` block moves out to the roots. Each module declares `required_providers` with a lower bound.\n\nEach service root now composes them: the queue ARN goes to the worker, the worker name goes to the alarms. No variable crosses more than one boundary.\n\nThey release it as `v2.0.0`, because the interface breaks. `moved` blocks keep state intact, so plans show no replacements. Services migrate one a week, each pinned to `?ref=v2.0.0`, and `terraform-docs` regenerates the README on every merge. v1 stays frozen and is deleted once the last caller leaves."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Provider blocks inside modules.** Callers lose control of region and credentials, and removing the module can leave undestroyable resources. Providers go in roots.\n- **Passing a whole object through four layers.** Every layer must know the shape, so one new field means four edits. Pass the one or two values each module needs.\n- **`map(any)` and untyped variables.** Typos and wrong shapes surface at apply time, or never. Use `object` types with `optional()`.\n- **Boolean flags that toggle resources.** Each `enable_x` doubles the combinations. Two modules beat one module with a switch.\n- **Outputting everything.** Exporting a whole resource makes every attribute part of your API. Output the few values consumers need.\n- **Unpinned sources.** Without `?ref=` or a `version`, a push to the default branch changes everyone's next plan.\n- **Renaming resources without `moved`.** Terraform sees a delete and a create. For a database, that's an outage.\n- **Missing descriptions.** `terraform-docs` can only document what you've written down."
+    }
+  ],
+  "code": [
+    {
+      "file": "modules/queue/variables.tf (before)",
+      "lang": "hcl",
+      "caption": "before: provider inside the module, untyped inputs, whole resource as output",
+      "source": "provider \"aws\" {\n  region = \"eu-west-2\"\n}\n\nvariable \"config\" {\n  type = map(any)\n}\n\nvariable \"enable_alarm\" {}\nvariable \"alarm_threshold\" {}\nvariable \"tags\" {}\nvariable \"retention\" {}\n\noutput \"all\" {\n  value = aws_sqs_queue.this\n}",
+      "bad": [
+        1,
+        2,
+        3,
+        5,
+        6,
+        7,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15,
+        16
+      ],
+      "good": []
+    },
+    {
+      "file": "modules/queue/variables.tf (after)",
+      "lang": "hcl",
+      "caption": "after: provider requirement only, one required input, typed object with per-field defaults",
+      "source": "terraform {\n  required_providers {\n    aws = { source = \"hashicorp/aws\", version = \">= 5.40\" }\n  }\n}\n\nvariable \"name\" {\n  type        = string\n  description = \"Queue name, e.g. orders.\"\n}\n\nvariable \"alarm\" {\n  type = object({\n    threshold = optional(number, 100)\n    topic_arn = optional(string)\n  })\n  default = {}\n}",
+      "bad": [],
+      "good": [
+        3,
+        8,
+        9,
+        13,
+        14,
+        15,
+        17
+      ]
+    },
+    {
+      "file": "modules/queue/outputs.tf (after)",
+      "lang": "hcl",
+      "caption": "after: two outputs, each described, each something a consumer actually uses",
+      "source": "output \"queue_url\" {\n  description = \"URL producers send messages to.\"\n  value       = aws_sqs_queue.this.url\n}\n\noutput \"queue_arn\" {\n  description = \"ARN for IAM policies and event sources.\"\n  value       = aws_sqs_queue.this.arn\n}",
+      "bad": [],
+      "good": [
+        1,
+        2,
+        3,
+        6,
+        7,
+        8
+      ]
+    }
+  ],
+  "soundbite": "I'd start from the callers: list what each one actually sets, because most of the 40 variables will be untouched. Then I'd split the module into two or three focused ones with typed objects and safe defaults, move provider config to the roots, and ship it as a new major version with `moved` blocks so nobody's plan breaks."
+}

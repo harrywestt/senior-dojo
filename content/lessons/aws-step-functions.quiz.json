@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Jilted Rollback",
+    "taunt": "The venue's booked and the band's cancelled. Who's going to tell the caterer?"
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "The wedding workflow's SeatingPlan step worked in testing with 60 guests. For a real 300-guest wedding the execution fails with States.DataLimitExceeded. What's the right fix?",
+      "code": {
+        "file": "SeatingPlanFunction.cs",
+        "lang": "cs",
+        "source": "public async Task<SeatingResult> Handle(SeatingInput input, ILambdaContext ctx)\n{\n    var guests = await _guests.ListAsync(input.WeddingId);\n    var plan = _planner.Arrange(guests, input.TableCount);\n\n    return new SeatingResult(\n        input.WeddingId,\n        plan.Tables,\n        guests.Select(g => new GuestCard(g.Name, g.PhotoBase64)).ToList());\n}"
+      },
+      "options": [
+        "Switch the workflow to Express, which allows larger payloads between states",
+        "Gzip and base64 the result inside the Lambda before returning it",
+        "Write the result to S3 and return only the object key and the wedding ID",
+        "Request a service quota increase for the state payload size"
+      ],
+      "answer": 2,
+      "explanation": "Every bit of data passed between states has a hard 256KB cap. That applies to both Standard and Express, and you can't raise it. Base64 photos for 300 guests blow straight past it. The fix is to stop passing the data and pass a pointer to it instead: put the seating plan in S3 and hand the next state the key. Later steps read what they need from S3. This is sometimes called the claim-check pattern — you hand over a ticket, not the luggage.",
+      "tempting": "Compression feels clever and works today. But base64 adds about a third back on top, photos barely compress, and the next wedding with 500 guests fails again. You've only moved the cliff edge, and every downstream state now has to decompress."
+    },
+    {
+      "type": "spot",
+      "situation": "Code review",
+      "prompt": "BookVenue and BookCaterer both succeed. BookBand also succeeds, but then SendInvites fails and its Catch routes to CancelBand → CancelCaterer → CancelVenue. CancelVenue fails with \"JSONPath '$.venue.bookingId' could not be found\". Click the line that causes it.",
+      "code": {
+        "file": "wedding-saga.asl.json",
+        "lang": "json",
+        "source": "\"BookBand\": {\n  \"Type\": \"Task\",\n  \"Resource\": \"arn:aws:states:::lambda:invoke\",\n  \"Parameters\": { \"FunctionName\": \"book-band\", \"Payload.$\": \"$\" },\n  \"ResultSelector\": { \"bookingId.$\": \"$.Payload.bookingId\" },\n  \"ResultPath\": \"$\",\n  \"Retry\": [{\n    \"ErrorEquals\": [\"States.TaskFailed\"],\n    \"IntervalSeconds\": 2, \"MaxAttempts\": 3, \"BackoffRate\": 2\n  }],\n  \"Next\": \"SendInvites\"\n}"
+      },
+      "answerLine": 6,
+      "explanation": "ResultPath says where to put this task's result inside the state's data. \"$\" means 'the whole thing', so the band's result replaces everything. The venue and caterer booking IDs vanish here, and nothing complains until a compensation step needs them several states later. Use \"ResultPath\": \"$.band\" so the result is added alongside the existing data. This matters doubly in a saga, because compensation only works if every booking ID is still around. (With JSONata you'd use Assign or Output to merge the result in the same way.)"
+    },
+    {
+      "type": "match",
+      "prompt": "Match each part of the wedding platform to the Step Functions feature you'd reach for.",
+      "pairs": [
+        {
+          "left": "Book caterer, venue and band at the same time; all three must finish before confirming",
+          "right": "Parallel state"
+        },
+        {
+          "left": "Send RSVP reminders to 40,000 guests listed in a CSV in S3",
+          "right": "Distributed Map state"
+        },
+        {
+          "left": "Pause until 14 days before the wedding, then chase final numbers",
+          "right": "Wait state with TimestampPath in a Standard workflow"
+        },
+        {
+          "left": "Validate dietary forms as they arrive, 2,000 a second, each done in under a second",
+          "right": "Express workflow"
+        }
+      ],
+      "explanation": "Parallel runs independent branches and waits for all of them. A Distributed Map reads items straight from S3 and runs them as child workflows. That's how you process tens of thousands of items without stuffing them into the 256KB payload. A Wait that lasts weeks needs a Standard workflow: Standard runs for up to a year and charges per state transition, so idle waiting is free. Express runs for at most five minutes and is cheap at high volume. That suits short, high-throughput work, as long as you accept at-least-once execution and less execution history."
+    },
+    {
+      "type": "order",
+      "prompt": "The saga has booked the venue and the caterer. BookBand then fails for good. Put these in the order they should happen.",
+      "items": [
+        "BookBand exhausts its retries, with backoff between attempts",
+        "Catch on BookBand routes to the compensation branch, storing the error at $.error",
+        "CancelCaterer runs using $.caterer.bookingId",
+        "CancelVenue runs using $.venue.bookingId",
+        "NotifyCouple tells the couple the booking was rolled back",
+        "A Fail state ends the execution with cause BandUnavailable"
+      ],
+      "explanation": "Retry comes first. Catch only fires once the retries are used up. Putting the error at $.error keeps the original data, so the booking IDs survive. Compensation runs in reverse order of the steps that succeeded, like unwinding a stack: the caterer was booked last, so it's cancelled first. CancelBand isn't on the list because the band was never booked. That's the point of a saga: each step is its own small transaction, and you only undo the ones that actually committed. End in a Fail state, not Succeed, so alarms and dashboards show the truth."
+    },
+    {
+      "type": "multi",
+      "prompt": "This compensation Lambda sits behind a Retry block. During an incident it refunded one caterer's deposit three times. It also failed outright for a wedding whose BookCaterer had timed out. Which changes make it safe? Select all that apply.",
+      "code": {
+        "file": "CancelCatererFunction.cs",
+        "lang": "cs",
+        "source": "public async Task<CancelResult> Handle(CancelCatererInput input, ILambdaContext ctx)\n{\n    var booking = await _db.CatererBookings\n        .SingleAsync(b => b.Id == input.BookingId);\n\n    booking.Status = BookingStatus.Cancelled;\n    await _caterer.RefundDepositAsync(booking.SupplierRef, booking.Deposit);\n    await _db.SaveChangesAsync();\n\n    return new CancelResult(booking.Id);\n}"
+      },
+      "options": [
+        "Remove the Retry block from the compensation state so it can never run twice",
+        "Treat 'booking not found' as success, because there's nothing to undo",
+        "Return early if the booking's Status is already Cancelled",
+        "Wrap the database update and the refund call in a TransactionScope",
+        "Send the supplier an idempotency key derived from the booking ID with the refund",
+        "Catch every exception and return success so the saga always finishes"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "Compensations run 'at least once'. Retries, timeouts and redrives mean they will sometimes run twice, so running them again must do no extra harm. That property is called idempotency. Here the refund fires before SaveChanges. If the save or the response fails, the retry refunds again. Checking Status stops a repeat after a successful save. The supplier's idempotency key covers the gap between the API call and the save. A missing booking means BookCaterer never committed, so 'nothing to cancel' is a correct result, not an error. Removing retries swaps a double refund for a stuck rollback. A TransactionScope can't roll back an HTTP call to a supplier. Swallowing every exception hides real failures."
+    },
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "One team owns a five-step wedding booking flow. Venue confirmation comes back from the supplier by callback, sometimes days later. Support needs to see where each wedding is stuck, and rollbacks must run in a strict order. What do you build?",
+      "options": [
+        "Choreography: each service publishes an event and the next reacts; compensations listen for failure events",
+        "One Lambda that calls all five services in sequence, with try/catch around each call",
+        "An Express workflow, because each individual API call finishes in a few seconds",
+        "A Standard workflow that calls each service, waits on a task token, and owns the compensation order"
+      ],
+      "answer": 3,
+      "explanation": "Here one team owns the flow, the rollback order matters, and support needs to see each wedding's state. That calls for a central coordinator (orchestration). A Standard workflow can pause for days using a task token: a callback ID that the supplier's webhook hands back to resume the execution. You also get a visual history of every execution. Choreography means services reacting to each other's events with no central coordinator. It shines when separate teams own loosely coupled steps. Here it would scatter the saga across five services, with no single place to see or fix a stuck wedding.",
+      "tempting": "Choreography sounds more decoupled and modern. But 'where is this wedding stuck?' and 'undo in this exact order' are questions about the whole flow. With events, nobody owns the whole flow, so you end up rebuilding an orchestrator out of event handlers and dashboards."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Draw a Mermaid stateDiagram of a Step Functions workflow that moves one customer's data between regions in stages: users → records → files → verify → cut over. Then add saga compensation paths for a failure halfway through (say, while copying files). Show where Retry and Catch sit, how the large set of files is handled without hitting the 256KB payload limit, and the order compensations run in. Use notes to say what makes each compensation safe to run twice.",
+    "starter": "stateDiagram-v2\n    [*] --> CopyUsers\n    CopyUsers --> CopyRecords\n    %% Add the rest of the happy path: files, verify (with a Choice), cut over\n    %% Add Catch transitions from each stage into compensation states\n    %% Add notes for Retry/backoff and idempotency\n",
+    "rubric": [
+      "Happy path runs users → records → files → verify → cut over and ends in a Succeed state (3)",
+      "Files are copied with a Distributed Map driven by an S3 manifest, passing pointers, not file contents (3)",
+      "Retry with backoff on stages with transient failures; each stage has a Catch routing to compensation (3)",
+      "Compensations run in reverse order and only undo stages that actually completed (4)",
+      "Compensations are idempotent (delete-if-exists, keyed by migration ID) and have their own retries (3)",
+      "A Choice on the verify result; the source region stays authoritative until cut over (2)",
+      "The compensation path ends in a Fail state with a meaningful cause, not Succeed (2)"
+    ],
+    "max": 20
+  }
+}

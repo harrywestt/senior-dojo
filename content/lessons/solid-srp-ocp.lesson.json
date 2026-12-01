@@ -1,0 +1,91 @@
+{
+  "oneLiner": "Group code by who asks it to change, and put a seam only where you can already see the next variation coming; then a new case means adding a class, not editing a switch.",
+  "onTheJob": [
+    {
+      "title": "The export service nobody wants to touch",
+      "story": "Customer success asks for a JSON export. The only place to add it is the 300-line ReportExporter, where one method queries the database, builds the file in a switch and emails it. You add one case, and now CSV, PDF and the email path all need retesting, because they share the same method and the same test fixture."
+    },
+    {
+      "title": "Two teams, one class",
+      "story": "InvoiceService calculates totals for Finance and lays out the PDF for the brand team. Finance changes rounding while brand changes the footer, both PRs edit the same file, and the merge quietly breaks a rounding test. Neither team did anything wrong. The class answers to both of them."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Picture a restaurant kitchen. The grill chef, the pastry chef and whoever runs the pass each own a station. When the dessert menu changes, nobody touches the grill. Keep that picture in mind, because everything below is that idea applied to code.\n\n**What a 'reason to change' is.** Code doesn't change on its own. It changes because someone asked for something. A *reason to change* is one kind of request. Suppose you can list three unrelated requests that would each force an edit to the same class. Then that class has three reasons to change.\n\n**Who asks: an 'actor'.** An *actor* is the group of people who ask for one kind of change: Finance, Marketing, the ops team. It isn't a role in your auth system. It's whoever owns the decision. Here is one export class and the requests that land on it:\n\n| Change request | Who asks | Part of the class it touches |\n|---|---|---|\n| Add a VAT column | Finance | the database query |\n| Use the brand font in PDFs | Marketing | the PDF layout |\n| Send an S3 link instead of an attachment | Ops | the email code |\n\nThat's three actors and one class. Every one of those requests edits the same file.\n\n**Cohesion: things that change together live together.** *Cohesion* means the code inside a module belongs together because it changes together. With high cohesion, all the PDF layout code sits in one place, so the font change touches one file. With low cohesion, one class holds the query, the layout and the email, and most edits only touch a third of it.\n\n**Change-coupling: files that always move together.** *Change-coupling* is when two files keep turning up in the same commits. You can read it straight from git history:\n\n| Commit | Files touched |\n|---|---|\n| Add VAT column | `OrderQuery.cs`, `CsvFormatter.cs` |\n| Fix VAT rounding | `OrderQuery.cs`, `CsvFormatter.cs` |\n| New PDF font | `PdfFormatter.cs` |\n\nWhat this tells you: `OrderQuery.cs` and `CsvFormatter.cs` changed together in two commits out of two. They are coupled, whatever the folder structure says. `PdfFormatter.cs` changes on its own. That's the healthy case.\n\n**Switch on type.** A *switch on type* is code that asks \"which kind is this?\" and branches: `format switch { Csv => ..., Pdf => ... }`. One switch is fine. The trouble starts when the same switch appears in five places. Then adding a new kind means finding all five.\n\n**Polymorphism: let the object answer.** *Polymorphism* means several classes share one interface. The caller calls the method without asking which class it has.\n\n```cs\n// before: the caller decides\nvar bytes = format switch { ReportFormat.Csv => Csv(rows), ReportFormat.Pdf => Pdf(rows) };\n\n// after: each formatter knows its own job\nvar bytes = formatter.Format(rows);\n```\n\nTo add XLSX in the 'before' version, you edit the switch. In the 'after' version, you write an `XlsxFormatter` class and leave existing code alone.\n\n**Dependency injection: hand the collaborators in.** *Dependency injection* (DI) means a class receives the things it uses through its constructor instead of creating them itself. In .NET, the DI container builds those objects for you. Register three classes as `IReportFormatter`, and a constructor that asks for `IEnumerable<IReportFormatter>` receives all three. That's how a new format plugs in without editing the class that uses it."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**SRP is about people, not tasks.** The Single Responsibility Principle (SRP) is usually quoted as \"a class should do one thing\". That's too vague to use. \"Export a report\" sounds like one thing, but it still hides a query, a layout and an email.\n\nRobert Martin's refined version is sharper: *a module should be responsible to one, and only one, actor.* To apply it, ask: \"whose request would make me edit this?\" If the answer is more than one team, split along that line.\n\nThe kitchen version: the pastry chef doesn't share a station with the grill. That's not because pastry is \"one task\". It's because when the dessert menu changes, nobody wants the grill disturbed.\n\nFor the exporter, the actor test gives three pieces:\n\n- **A query**, owned by Finance. It decides what data goes in.\n- **Formatters**, owned by whoever cares about the file. They decide what it looks like.\n- **A delivery**, owned by ops. It decides how the file gets there.\n\nEach piece is cohesive, and a request from one actor touches one piece.\n\n**OCP: add, don't edit.** The Open/Closed Principle (OCP) says a module should be *open for extension*: you can add new behaviour. It should also be *closed for modification*: you don't have to edit tested code to do it. In practice, adding a JSON export should mean writing a `JsonFormatter` class, not reopening `ReportExporter`.\n\nHere are the tools, from smallest to largest:\n\n- **Polymorphism.** An interface with one class per variant. Every other tool on this list is built on it.\n- **Strategy.** The *strategy pattern* is polymorphism used to pick an algorithm at runtime. The exporter holds \"some formatter\" and calls it. Formatters, payment providers and pricing rules are classic strategies.\n- **DI.** The container collects every registered strategy, so you don't need a switch to find one. A new variant is one new class plus one registration line in `Program.cs`. `Program.cs` is the *composition root*, the one place where classes get wired together. That registration line is an edit, but it's an edit to wiring, not to behaviour.\n- **Plugins.** The far end. Variants are discovered from separate assemblies or packages, often built by other teams. This is rarely worth it inside one product.\n\n**Protected variation: only close against what you can predict.** You can't make code closed against every possible change. Every seam costs you an interface, a registration and an extra hop when you read or debug the code. *Protected variation*, Craig Larman's term, says: find the points where you can already see variation coming, and put a stable interface around those.\n\nApply that to the exporter. Report formats have varied three times, so they're a predictable point and get an interface. The order query hasn't varied in two years. Leave it as a plain class until it does."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say split, or add a seam:**\n\n- **A god service.** For example, an `OrderService` with 40 methods and 15 constructor dependencies. Every team edits it, and every PR conflicts. That's SRP failing at scale.\n- **The same switch on an enum in many places.** You find `switch (provider)` in the charge path, the refund path, the webhook handler and the admin UI. Adding a provider means hunting for all of them, and you'll miss one.\n- **Shotgun surgery.** One small change forces edits across many files. It's the mirror image of a god class: the logic for one concept is scattered, so cohesion is low. Suppose adding a format means touching the enum, three switches, a validator and a test fixture. That's shotgun surgery.\n- **Git history.** One file shows up in nearly every commit, or two teams' names are all over the same `git blame`.\n\n**The simpler alternative is often enough.** One `switch`, in one place, with a `_ => throw` default, is honest and easy to read. With two variants and no third on the roadmap, a switch beats an interface plus two classes plus DI wiring.\n\nA rule of thumb many seniors use:\n\n1. Write it plainly the first time.\n2. Notice the pattern the second time.\n3. Refactor to a seam on the third.\n\nAlso, a private method is often enough to separate concerns inside a small class. Not every responsibility needs its own file.\n\n**What seniors argue about:**\n\n- **How small is too small?** Push SRP hard and you get `OrderTotalCalculator`, `OrderTotalCalculatorValidator` and `OrderTotalCalculatorFactory`. The actor test is the antidote. Split where different people ask for change, not wherever a method could become its own class.\n- **Interfaces \"just in case\".** An interface with exactly one implementation, added so you can swap it later. This is sometimes justified at a real I/O boundary, where your code talks to the outside world: the database, email, a payment API. A fake there makes tests fast and reliable. It's rarely justified for pure logic.\n- **Enum or classes?** If the variants carry their own data and behaviour, classes win. If they're just labels in a dropdown, keep the enum."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B bookings platform takes payments through three providers: one for cards, one for direct debit, and a regional one for a large customer. Each provider started as a `case` in a `switch (tenant.PaymentProvider)`. Over two years that same switch was copied into charging, refunds, the webhook endpoint, the reconciliation job and the admin screen. Then product asked for a fourth provider next sprint.\n\nThe team looked at git history first. Every provider change touched five files, which is textbook shotgun surgery. Each bug fix for one provider re-ran the regression tests for all of them. The variation point was obvious and had already happened three times. That made it a safe place for a seam.\n\nThey introduced `IPaymentProvider`, with a `Key`, `ChargeAsync`, `RefundAsync` and `ParseWebhook`. They wrote one class per provider and registered each with DI. The tenant's settings store the provider key. The webhook route became `/webhooks/{provider}`, which looks up the right class by key. All five switches went away, replaced by one dictionary lookup.\n\nJust as important was what stayed *out* of the interface:\n\n- **Ledger postings.** Finance owns them. Providers return a `PaymentResult`, and a separate ledger service records it. Finance's rules for recording money don't change because a new provider arrived.\n- **Retries and idempotency.** These wrap every provider the same way. Idempotency means a retried request doesn't charge the customer twice. They live in one decorator, a class that wraps any provider and adds behaviour around its calls.\n- **Currency handling.** Every provider so far took the same minor-unit amounts, such as pence rather than pounds. The team didn't invent an abstraction for a difference nobody had seen.\n\nOne real difference did exist. The direct-debit provider can't do partial refunds. Rather than have it throw `NotSupportedException`, the interface exposes `Capabilities`, and the refund UI reads them.\n\nThe fourth provider shipped as one class, its own contract tests, one registration line and a config row. The fifth, six months later, took two days."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Over-splitting.** If every change now touches six tiny files, you've swapped a god class for shotgun surgery. Merge back the pieces that always change together. Same actor, same file.\n- **Extension points for variation that never comes.** An interface, a factory and a plugin loader for one variant is YAGNI (\"you aren't gonna need it\"). You pay the extra indirection on every read and every debug session. And when a real second case finally arrives, it usually doesn't fit the shape you guessed.\n- **Splitting by technical layer instead of by actor.** `OrderValidator`, `OrderMapper` and `OrderHelper` all change together whenever Finance changes a rule. That's still one responsibility, just smeared across three files.\n- **Leaving a switch behind.** You add strategies, but `if (formatter is PdfFormatter)` survives somewhere. Now there are two places to update, and only one of them looks like it matters.\n- **A lowest-common-denominator interface.** If half the implementations throw `NotSupportedException`, the variants really do differ. Model those differences as capabilities, or split the interface.\n- **Trusting the wiring blindly.** Two formatters registered with the same key will break the lookup. Make it fail loudly at startup, and cover the DI registration with one test."
+    }
+  ],
+  "code": [
+    {
+      "file": "ReportExporter.cs",
+      "lang": "cs",
+      "caption": "before: one class answers to Finance (query), file consumers (format) and ops (email); every new format edits the switch",
+      "source": "public sealed class ReportExporter(AppDbContext db, ISmtpClient smtp)\n{\n    public async Task ExportAsync(ReportFormat format, Guid tenantId, string email)\n    {\n        var rows = await db.Orders.Where(o => o.TenantId == tenantId)\n            .Select(o => new OrderRow(o.Id, o.Total, o.PlacedAt)).ToListAsync();\n        byte[] file = format switch\n        {\n            ReportFormat.Csv => CsvWriter.Write(rows),\n            ReportFormat.Pdf => PdfRenderer.Render(rows, landscape: true),\n            ReportFormat.Xlsx => XlsxBuilder.Build(rows, sheetName: \"Orders\"),\n            _ => throw new NotSupportedException($\"{format}\")\n        };\n        await smtp.SendAsync(email, \"Your report\", file, $\"report.{format.ToString().ToLowerInvariant()}\");\n    }\n}",
+      "bad": [
+        1,
+        5,
+        6,
+        7,
+        12,
+        14
+      ],
+      "good": []
+    },
+    {
+      "file": "IReportFormatter.cs",
+      "lang": "cs",
+      "caption": "after: one interface per variation point; each format is its own small class",
+      "source": "public interface IReportFormatter\n{\n    string Key { get; }\n    string FileExtension { get; }\n    byte[] Format(IReadOnlyList<OrderRow> rows);\n}\n\npublic sealed class CsvFormatter : IReportFormatter\n{\n    public string Key => \"csv\";\n    public string FileExtension => \"csv\";\n    public byte[] Format(IReadOnlyList<OrderRow> rows) => CsvWriter.Write(rows);\n}",
+      "bad": [],
+      "good": [
+        1,
+        5,
+        8,
+        12
+      ]
+    },
+    {
+      "file": "ReportExporter.cs",
+      "lang": "cs",
+      "caption": "after: the exporter only orchestrates; data, formatting and delivery each answer to their own actor",
+      "source": "public sealed class ReportExporter(\n    IOrderReportQuery query,\n    IEnumerable<IReportFormatter> formatters,\n    IReportDelivery delivery)\n{\n    private readonly Dictionary<string, IReportFormatter> _byKey =\n        formatters.ToDictionary(f => f.Key, StringComparer.OrdinalIgnoreCase);\n\n    public async Task ExportAsync(string format, Guid tenantId, string recipient, CancellationToken ct)\n    {\n        if (!_byKey.TryGetValue(format, out var formatter))\n            throw new NotSupportedException($\"Unknown report format '{format}'.\");\n        var rows = await query.GetOrdersAsync(tenantId, ct);\n        var file = formatter.Format(rows);\n        await delivery.SendAsync(recipient, file, $\"report.{formatter.FileExtension}\", ct);\n    }\n}",
+      "bad": [],
+      "good": [
+        2,
+        3,
+        4,
+        6,
+        7,
+        14
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after: the composition root; a new format is one new class plus one line here",
+      "source": "builder.Services.AddScoped<IOrderReportQuery, EfOrderReportQuery>();\nbuilder.Services.AddScoped<IReportDelivery, EmailReportDelivery>();\nbuilder.Services.AddSingleton<IReportFormatter, CsvFormatter>();\nbuilder.Services.AddSingleton<IReportFormatter, PdfFormatter>();\nbuilder.Services.AddSingleton<IReportFormatter, XlsxFormatter>();\nbuilder.Services.AddSingleton<IReportFormatter, JsonFormatter>(); // the new format\nbuilder.Services.AddScoped<ReportExporter>();",
+      "bad": [],
+      "good": [
+        6
+      ]
+    }
+  ],
+  "soundbite": "I'd put an IPaymentProvider interface around exactly what differs between providers (charge, refund, webhook parsing), with one class per provider looked up by key from DI, and keep the ledger, retries and tenant config outside it because they don't change per provider. Then the fifth provider is one new class, its contract tests and one registration line, and I wouldn't abstract anything that hasn't actually varied across the four we already have."
+}

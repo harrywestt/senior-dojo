@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Replacement Butcher",
+    "taunt": "Rename one resource, doctor, and I'll take the whole database out with it — and your plan will call it '1 to add'."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "You moved the production database into a new module. The PR's plan looks like this. What do you add so the plan shows zero destroys?",
+      "code": {
+        "file": "main.tf",
+        "lang": "hcl",
+        "source": "# The DB now lives in modules/database/main.tf\nmodule \"database\" {\n  source         = \"./modules/database\"\n  vpc_id         = module.network.vpc_id\n  subnet_ids     = module.network.private_subnet_ids\n  instance_class = \"db.r6g.large\"\n}\n\n# Plan output:\n#  - aws_db_instance.main will be destroyed\n#  + module.database.aws_db_instance.this will be created\n# Plan: 1 to add, 0 to change, 1 to destroy."
+      },
+      "options": [
+        "Add lifecycle { prevent_destroy = true } to the database so the apply can't remove it",
+        "Add an import block that points the existing DB ID at module.database.aws_db_instance.this",
+        "Add a moved block from aws_db_instance.main to module.database.aws_db_instance.this",
+        "Run a state mv for the DB address from your laptop just before the PR merges"
+      ],
+      "answer": 2,
+      "explanation": "Terraform tracks resources by address, not by what they are. Change the address and Terraform sees one thing gone and one new thing. A moved block tells it the two addresses are the same object. It lives in the code, so it shows up in review, it shows up in the plan as 'has moved to', and it works the same for every workspace and every colleague.",
+      "tempting": "A state mv from your laptop does fix the state, but nobody reviews it and the plan can't show it. If someone else applies in between, or your PR is reverted, the state and the code no longer agree. prevent_destroy only makes the apply fail; it doesn't fix the address. An import would leave the old address still owning the DB, and it would still be destroyed."
+    },
+    {
+      "type": "spot",
+      "prompt": "Someone removes \"orders\" from the services list. The plan wants to replace the bookings and notify ECS services, even though nothing about them changed. Click the line that causes it.",
+      "code": {
+        "file": "services.tf",
+        "lang": "hcl",
+        "source": "variable \"services\" {\n  type    = list(string)\n  default = [\"orders\", \"bookings\", \"notify\"]\n}\n\nresource \"aws_ecs_service\" \"svc\" {\n  count           = length(var.services)\n  name            = var.services[count.index]\n  cluster         = aws_ecs_cluster.main.id\n  task_definition = aws_ecs_task_definition.svc[count.index].arn\n  desired_count   = 2\n}"
+      },
+      "answerLine": 7,
+      "explanation": "With count, each resource is identified by its position: svc[0], svc[1], svc[2]. Remove the first item and bookings slides from [1] to [0], and notify from [2] to [1]. Terraform now sees svc[0] with a different name, which forces a replacement, and so on down the list. Switch to for_each = toset(var.services). Each instance is then keyed by name (svc[\"bookings\"]), so removing orders only touches orders. Moving from one to the other needs moved blocks for each index-to-key pair, or the switch itself causes the very replacement you're trying to avoid."
+    },
+    {
+      "type": "order",
+      "prompt": "You're moving the orders service out of the shared prod state into a new services state with no replacement. Put these steps in the order they should be done.",
+      "items": [
+        "Agree a short change freeze on the orders resources in the old root",
+        "Create the services root with its own backend key and the orders resource code",
+        "Add import blocks for every orders resource to the services root",
+        "Plan the services root and confirm it shows only imports: 0 to add, 0 to change, 0 to destroy",
+        "Apply the services root",
+        "Replace the orders code in the old root with removed blocks that set destroy = false",
+        "Plan the old root, confirm 0 to destroy, and apply"
+      ],
+      "explanation": "Import into the new home first, then let the old home forget. That way the resources are never unmanaged. For a short window both states own them, which is why the freeze comes first: a change applied from either side would fight the other. A removed block with destroy = false is the reviewable way to say 'stop tracking this, don't delete it'. Doing the removed step first leaves a gap where nothing owns the service, and drift or a lost import ID during that gap hurts."
+    },
+    {
+      "type": "match",
+      "prompt": "You're using an LLM to help refactor Terraform. Match each thing you observe to the fix that addresses it.",
+      "pairs": [
+        {
+          "left": "It writes an aws_ecs_service argument that doesn't exist in the provider",
+          "right": "Put the relevant provider docs in the prompt and validate the HCL before trusting it"
+        },
+        {
+          "left": "The same prompt gives different moved blocks on each run",
+          "right": "Lower the temperature and ask for a fixed output format"
+        },
+        {
+          "left": "You paste the whole 1,500-line main.tf and it misses resources from the middle",
+          "right": "Send one module's resources at a time, not the whole file"
+        },
+        {
+          "left": "The monthly bill jumps because every request resends the full file",
+          "right": "Trim the context to what the task needs and cache the shared prefix"
+        }
+      ],
+      "explanation": "An LLM predicts likely text; it doesn't look anything up. If it hasn't seen the right argument, it produces a plausible-looking one (a hallucination). The fix is to give it the facts and check the result. Temperature controls how much randomness goes into each pick, so lower it for code you want to repeat. Models pay least attention to the middle of very long inputs, and you pay per token (a chunk of roughly ¾ of a word) sent every time. Smaller, focused context fixes both the quality problem and the cost problem."
+    },
+    {
+      "type": "multi",
+      "prompt": "A colleague's prompt asks an LLM to generate moved blocks for the module refactor. Which changes would make the output more reliable? Select all that apply.",
+      "code": {
+        "file": "prompts/moved-blocks.txt",
+        "lang": "text",
+        "source": "You are a world-class Terraform expert.\n\nWe refactored our main.tf into modules.\nWrite the moved blocks we need.\nBe creative and thorough.\n\n(old main.tf attached)\n(new module files attached)"
+      },
+      "options": [
+        "Include the actual plan output listing each destroyed and created address",
+        "Raise the temperature so it considers more possible mappings",
+        "Show one worked example of a correct moved block for a for_each resource",
+        "Tell it to output only HCL, one moved block per resource, with no commentary",
+        "Tell it to list any address it can't match as UNMATCHED rather than guess",
+        "Strengthen the role line to 'You are the best Terraform engineer alive'"
+      ],
+      "answers": [
+        0,
+        2,
+        3,
+        4
+      ],
+      "explanation": "The plan output gives the model the real addresses, so it's matching facts instead of inferring them from code. A worked example shows the exact shape, including for_each keys, which models often get wrong. A strict output format makes the result easy to paste and diff. An explicit way to say 'I don't know' stops it inventing a mapping just to look complete. Raising the temperature adds randomness, which is the opposite of what you want for exact addresses. Grander role lines change the tone, not the accuracy."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "Your lead wants a full 30-page design for the entire state split signed off before any PR. The team keeps stalling. What do you propose?",
+      "options": [
+        "Write the full document; infra mistakes are expensive, so all of the design has to be done upfront",
+        "A one-page plan, then split one low-risk service end-to-end behind a 0-destroy CI gate, then adjust the plan",
+        "Skip the planning and do the whole split in one big PR so the state is only in flux once",
+        "Let each service team split their own part whenever they're ready, with no shared plan"
+      ],
+      "answer": 1,
+      "explanation": "Working software over comprehensive documentation doesn't mean no planning. It means you learn fastest by delivering something real. One service done properly shows you the real problems: import IDs, cross-state outputs, how much of a freeze you need. You'd never have guessed those on page 17. The CI gate is what makes small steps safe, not a sign-off. Then you update the one-pager with what you learned (responding to change over following a plan).",
+      "tempting": "Upfront design feels responsible because a mistake in infra hurts. But a 30-page document still can't show you what the plan does, and the plan is the only thing that tells you the truth. A big-bang PR is worse still: the diff is too large to review, and when something goes wrong you can't tell which part caused it."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "This single main.tf (1,500 lines, one state) manages networking, the database and three services: orders, bookings and notify. Plan its split into modules and two states (platform: network + database; services: the three ECS services) with zero resource replacement. Write, as HCL plus short comments: (1) the target folder structure and backend keys; (2) every moved, import and removed block needed for the orders service, with exact addresses; (3) how the services state gets the VPC, subnet and DB values from the platform state, and the trade-off of your choice; (4) the order of PRs; (5) how CI proves '0 to destroy' on every PR and fails otherwise.",
+    "starter": "# main.tf — excerpt of 1,500 lines, one state (backend key: prod/terraform.tfstate)\nresource \"aws_vpc\" \"main\" { cidr_block = \"10.0.0.0/16\" }\n\nresource \"aws_subnet\" \"private\" {\n  for_each   = { a = \"10.0.1.0/24\", b = \"10.0.2.0/24\" }\n  vpc_id     = aws_vpc.main.id\n  cidr_block = each.value\n}\n\nresource \"aws_db_instance\" \"main\" { /* ... */ }\nresource \"aws_ecs_cluster\" \"main\" { name = \"prod\" }\n\nresource \"aws_ecs_task_definition\" \"orders\" { /* ... */ }\nresource \"aws_ecs_service\" \"orders\" {\n  name            = \"orders\"\n  cluster         = aws_ecs_cluster.main.id\n  task_definition = aws_ecs_task_definition.orders.arn\n  network_configuration { subnets = [for s in aws_subnet.private : s.id] }\n}\nresource \"aws_lb_target_group\" \"orders\" { /* ... */ }\nresource \"aws_sqs_queue\" \"orders\" { name = \"orders-events\" }\n# ...bookings and notify follow the same shape\n\n# ---------------- YOUR PLAN ----------------\n# 1. Target structure and backend keys\n\n# 2. moved / import / removed blocks for orders\n\n# 3. How outputs cross states (and the trade-off)\n\n# 4. PR order\n\n# 5. CI check proving 0 to destroy\n",
+    "rubric": [
+      "Clear target layout: reusable modules plus two roots (platform, services), each with its own backend key; the ECS cluster's owner is decided and justified (6)",
+      "moved blocks for every orders resource into its module, with exact from/to addresses; the module is called once per service, so the destination addresses are right (8)",
+      "import blocks for every orders resource in the services root and removed blocks with destroy = false in the platform root, sequenced so the service is never unmanaged (8)",
+      "Cross-state values: platform outputs consumed by a remote-state data source or by SSM parameters, with the coupling/permissions trade-off stated (6)",
+      "PR order is incremental: module refactor with moved blocks first (same state), then import into the new root, then removal from the old one; one service at a time with a short change freeze (6)",
+      "CI proof: reads the machine-readable plan JSON and fails the build if any action is delete or replace (including create-before-destroy), on both roots; explains why a plain plan exit code isn't enough (6)"
+    ],
+    "max": 40
+  }
+}

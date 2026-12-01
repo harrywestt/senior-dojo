@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Logless Kraken",
+    "taunt": "Six months from now, nobody aboard will remember why you turned north — and I'll drag the ship back south."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "Planning has four open decisions and two weeks of design time. The team has already burned three meetings arguing about one of them. Which one earns an RFC, a prototype and a written ADR?",
+      "options": [
+        "Which structured logging library sits behind ILogger<T>",
+        "Whether tenants share one Postgres database with a tenant_id column or get a database each",
+        "Whether new endpoints use minimal APIs or controllers",
+        "The folder layout for the new Next.js app router pages"
+      ],
+      "answer": 1,
+      "explanation": "Tenant isolation decides how every table, query, migration, backup and Auth0 claim works. Undoing it later means migrating every customer's live data. It's very expensive to go back through, so it deserves slow, written thinking. (A one-way door.) The others can be changed in a day or a sprint. (Two-way doors.) Decide those fast and move on.",
+      "tempting": "The logging library is the one people argue loudest about, so it feels important. But it sits behind ILogger<T>. You can swap it in an afternoon. Three meetings on it is bike-shedding: lots of debate because it's easy to have an opinion on, not because it matters."
+    },
+    {
+      "type": "spot",
+      "prompt": "Six months after this ADR went in, a new lead asks why the team didn't just add a sequence number to each event and reorder in the consumer. Nobody can say whether that was even considered. Click the line that causes it.",
+      "code": {
+        "file": "docs/adr/0014-sqs-fifo-for-order-events.md",
+        "lang": "markdown",
+        "source": "# ADR-014: Use SQS FIFO for order events\nStatus: Accepted (2026-03-02)\n## Context\nOrder events arrive out of sequence ~40 times a day, causing refunds on shipped orders.\n## Decision\nMove order events to an SQS FIFO queue with MessageGroupId = OrderId.\n## Alternatives considered\nNone — FIFO is the obvious fix for ordering problems.\n## Consequences\nThroughput is capped per API action unless we enable high-throughput mode.\nConsumers must stay idempotent; FIFO dedup only covers a 5-minute window.\nRevisit if peak order volume passes 200 events per second."
+      },
+      "answerLine": 8,
+      "explanation": "The rest of this ADR is good. The context has numbers, and the consequences admit real costs and set a trigger to revisit. But 'None — it's obvious' throws away the most useful thing an ADR records: what else you looked at, and why you turned it down. Without that, every future reader has to reopen the debate from scratch. Even one line would have helped, e.g. 'Sequence numbers + consumer reordering: rejected, needs a buffer and timeout per order, more code we own.' A missing alternatives section is also the clearest sign an ADR was written after the decision, to justify it."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "ADR-021 says modules talk only through published contracts, never each other's persistence. A reviewer asks what this test buys you that the ADR doesn't already. What's the best answer?",
+      "code": {
+        "file": "tests/Architecture/ModuleBoundaryTests.cs",
+        "lang": "cs",
+        "source": "[Fact]\npublic void Orders_does_not_depend_on_billing_persistence()\n{\n    var result = Types.InAssembly(typeof(PlaceOrderHandler).Assembly)\n        .That().ResideInNamespace(\"Shop.Orders\")\n        .ShouldNot().HaveDependencyOn(\"Shop.Billing.Persistence\")\n        .GetResult();\n\n    Assert.True(result.IsSuccessful,\n        string.Join(\", \", result.FailingTypeNames ?? Array.Empty<string>()));\n}"
+      },
+      "options": [
+        "It records the alternatives considered, so ADR-021 can skip that section",
+        "It proves the module boundaries hold up under production load",
+        "Little — a code review checklist item does the same job with less upkeep",
+        "It fails the build the moment someone breaks the decision, so ADR-021 can't quietly rot"
+      ],
+      "answer": 3,
+      "explanation": "An ADR is a promise written in prose. Nothing stops someone injecting BillingDbContext into an Orders handler at 6pm on a Friday. This test turns the decision into an automatic check that runs on every build. (That's a fitness function: an automated test of an architectural quality.) The ADR explains why. The test makes sure it stays true.",
+      "tempting": "A checklist relies on the reviewer remembering ADR-021, knowing every Billing namespace, and spotting dependencies that come in indirectly through another class. New joiners won't know the rule exists. The test costs ten lines and never forgets."
+    },
+    {
+      "type": "order",
+      "prompt": "You need the team to move from in-memory caching to a shared cache, and two senior engineers are against it. Put these steps in the order you should do them.",
+      "items": [
+        "Write up the problem with evidence: stale prices across pods, incidents, numbers — no solution yet",
+        "List the options and score them against the qualities that matter, with weights",
+        "Talk one-to-one with the two sceptics and fold their objections into the draft",
+        "Publish the RFC with a named decider and a fixed date for comments to close",
+        "Hold the decision meeting and settle any open points in the room",
+        "Record the outcome as an ADR marked Accepted, linking the RFC and the objections raised"
+      ],
+      "explanation": "Start with the problem, not your preferred answer. People sign up to a problem they recognise far more readily than to your solution. Score the options before you lobby, so the case rests on trade-offs and not on who's arguing. Talk to the sceptics privately before publishing. Nobody likes to back down in public, and their objections usually make the doc better. A named decider and a closing date stop the RFC from drifting forever. The ADR comes last and records what was decided and the dissent, so a year from now nobody thinks it was unanimous or arbitrary. None of this needs authority over anyone. It's influence through preparation."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to how you should handle it.",
+      "pairs": [
+        {
+          "left": "Swapping Serilog sinks behind the existing ILogger abstraction",
+          "right": "Two-way door: decide quickly, note it in the PR description"
+        },
+        {
+          "left": "Choosing a shared database vs a database per tenant for 400 B2B customers",
+          "right": "One-way door: RFC, a time-boxed prototype, and an ADR"
+        },
+        {
+          "left": "Hard-coding a retry policy to hit a launch date, knowing it must become configurable",
+          "right": "Deliberate debt: log it with an owner and a trigger for paying it off"
+        },
+        {
+          "left": "Finding the Booking entity has grown 40 nullable columns nobody planned",
+          "right": "Accidental debt: pay it down a slice at a time alongside feature work"
+        }
+      ],
+      "explanation": "Match the effort to the cost of being wrong. Easily reversed choices should be fast and cheap. Hard-to-reverse ones get the full write-up. Debt splits the same way. Debt you take on knowingly is fine if you write it down with a clear point at which it gets fixed ('before the second tenant uses retries'). Debt that crept in unplanned rarely gets a big-bang rewrite approved. You pay it off by tidying the area you're already changing for a feature."
+    },
+    {
+      "type": "multi",
+      "prompt": "A colleague's ADR for caching product prices in an API running 6 pods on ECS includes this trade-off matrix (1 = bad, 5 = good). What's wrong with it? Select all that apply.",
+      "code": {
+        "file": "docs/adr/0030-price-cache.md",
+        "lang": "markdown",
+        "source": "## Options scored (1-5, higher is better)\n\n| Option                          | Latency | Consistency across pods | Ops cost | Total |\n|---------------------------------|---------|-------------------------|----------|-------|\n| In-memory (IMemoryCache)        | 5       | 5                       | 5        | 15    |\n| Redis (ElastiCache)             | 3       | 5                       | 2        | 10    |\n| HybridCache (memory L1 + Redis) | 5       | 4                       | 3        | 12    |\n\n## Decision\nIn-memory wins on total score."
+      },
+      "options": [
+        "Redis should score 5 on latency because it also keeps data in memory",
+        "In-memory scores 5 on cross-pod consistency, yet each of the 6 pods holds its own copy",
+        "There's no column for which option the tech lead prefers",
+        "Every column counts equally, though a stale price costs real money and latency gaps are a few ms",
+        "Summing the scores lets an option that fails a must-have win on its strengths elsewhere",
+        "The matrix is wasted effort; caching has an industry-standard answer"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "Three real problems. First, a wrong score. With six pods, an update clears one pod's cache and the other five keep serving the old price, so in-memory is the worst option for consistency, not the best. Second, no weights. If a stale price means charging a customer the wrong amount, consistency should count for far more than a few milliseconds of latency. Third, a simple total lets a deal-breaker hide behind high scores in other columns. Treat 'all pods see the same price' as a pass/fail gate first, and only score the options that pass. Redis rightly scores lower on latency, because every read is a network round trip. And a tech lead's preference belongs in the discussion, not as a column in the scoring."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Part 1: Under 'Critique of ADR-007', list what's wrong with ADR-007 and why each problem would hurt someone reading it in a year. Part 2: Write ADR-008, 'Redis vs in-memory cache for a horizontally scaled API'. The API runs 4-12 pods on ECS, scaling with load. It caches tenant settings and product prices, which change a few times a day and must not be served stale for more than 30 seconds after an update. Fill in every section. Make the trade-offs explicit and be honest about the downsides of whatever you choose.",
+    "starter": "# ADR-007: Caching\nStatus: Accepted\nDate: written 2026-11-20 (cache went live in August)\n\nWe use Redis for caching because it's fast and everyone uses it.\nIt works well.\n\n---\n\n## Critique of ADR-007\n- \n\n---\n\n# ADR-008: Redis vs in-memory cache for a horizontally scaled API\nStatus: Proposed\nDate: 2026-11-23\nDecider:\n\n## Context\n(What forces are at play? Scale, what is cached, staleness tolerance, invalidation, failure modes.)\n\n## Options considered\n### Option A: In-memory per pod (IMemoryCache)\n### Option B: Shared Redis (ElastiCache)\n### Option C: \n\n## Trade-offs\n| Quality | Weight | A | B | C |\n|---------|--------|---|---|---|\n\n## Decision\n\n## Consequences\n(Good and bad. What new risks, costs or work does this create?)\n\n## Reversibility and guardrails\n(How hard is this to undo? Any fitness function or revisit trigger?)\n",
+    "rubric": [
+      "Critique names at least three concrete flaws (no context, no alternatives, no consequences/downsides, written after the fact, 'works well' with no evidence) and says why each hurts a future reader (4)",
+      "Context states the real forces: multiple autoscaling pods, what is cached, the 30-second staleness limit, how updates must reach every pod, behaviour when the cache is unavailable (3)",
+      "At least three genuine options, including per-pod in-memory, shared Redis and a two-tier hybrid (e.g. HybridCache or memory + Redis with pub/sub invalidation), each with a specific reason for or against (4)",
+      "Trade-offs scored against named, weighted quality attributes (cross-pod consistency, latency, availability when Redis is down, cost/ops); must-haves treated as a pass/fail gate, not just summed (3)",
+      "Consequences include the downsides and how to mitigate them: new infrastructure to run and pay for, network hop per read, fall back to the database if Redis is down, serialisation and key versioning (3)",
+      "Reversibility addressed: access through an abstraction (IDistributedCache/HybridCache) to keep it a two-way door, plus a fitness function or concrete revisit trigger (3)"
+    ],
+    "max": 20
+  }
+}

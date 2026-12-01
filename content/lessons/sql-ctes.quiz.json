@@ -1,0 +1,129 @@
+{
+  "monster": {
+    "name": "The Ouroboros Ancestor",
+    "taunt": "My grandfather reports to my grandson. Climb my family tree, and you'll still be climbing when the timeout fires."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "A data import made two managers report to each other. Since then, the 'my reporting line' endpoint hits the statement timeout. What's the right fix?",
+      "code": {
+        "file": "queries/reporting_line.sql",
+        "lang": "sql",
+        "source": "WITH RECURSIVE chain AS (\n  SELECT id, manager_id, name, 1 AS depth\n  FROM users\n  WHERE id = $1\n  UNION ALL\n  SELECT u.id, u.manager_id, u.name, c.depth + 1\n  FROM users u\n  JOIN chain c ON u.manager_id = c.id\n)\nSELECT id, name, depth FROM chain;"
+      },
+      "options": [
+        "Change UNION ALL to UNION, so repeated rows are thrown away and the loop stops",
+        "Add an index on users.manager_id, so each pass round the loop is fast enough",
+        "Mark the CTE AS MATERIALIZED, so Postgres evaluates the recursion only once",
+        "Carry a path array, skip ids already in it, and cap depth as a backstop"
+      ],
+      "answer": 3,
+      "explanation": "The recursion stops only when a pass returns no new rows. With a loop in the data, every pass finds the same two people again, so it never stops. Keep a list of the ids you've already visited (a path array), and refuse to step onto an id that's already in it. That breaks the loop at the exact point where it starts. A depth cap such as c.depth < 50 is a cheap safety net if bad data shows up in a shape you didn't expect. On Postgres 14+, the CYCLE clause does the path tracking for you.",
+      "tempting": "UNION only discards a row that is identical in every column. Here depth goes up by one on each lap, so the 'same' person comes back as a new row every time and nothing gets removed. UNION would stop the loop only if you dropped depth, which is the column you wanted."
+    },
+    {
+      "type": "spot",
+      "prompt": "A manager opens 'My team' and sees themselves, their own boss and the CTO, but none of their reports. Click the line that causes it.",
+      "code": {
+        "file": "queries/my_team.sql",
+        "lang": "sql",
+        "source": "WITH RECURSIVE reporting_line AS (\n  SELECT id, name, manager_id, 0 AS depth\n  FROM users\n  WHERE id = $1\n  UNION ALL\n  SELECT u.id, u.name, u.manager_id, r.depth + 1\n  FROM users u\n  JOIN reporting_line r ON u.id = r.manager_id\n  WHERE r.depth < 20\n)\nSELECT id, name, depth\nFROM reporting_line\nORDER BY depth, name;"
+      },
+      "answerLine": 8,
+      "explanation": "The join decides which way the query walks. u.id = r.manager_id finds the person whose id matches the current row's manager, so it climbs up the tree to the boss. To walk down the tree to the reports, flip the join to u.manager_id = r.id, which means 'find people whose manager is the current row'. The anchor, the depth guard and the outer query are all fine. It's a one-line direction bug, and it's easy to miss because the query still returns sensible-looking rows."
+    },
+    {
+      "type": "order",
+      "prompt": "You're explaining to a colleague how Postgres evaluates a recursive CTE. Put these in the order they happen.",
+      "items": [
+        "Run the anchor member once and hold its rows as the working set",
+        "Run the recursive member, joining only against the current working set",
+        "Add the newly produced rows to the result and make them the working set",
+        "Repeat the recursive member until it produces no new rows",
+        "Run the outer query against everything accumulated in the result"
+      ],
+      "explanation": "The anchor runs once. Each recursive pass sees only the rows from the previous pass (the working set), not the whole result so far. That's why each level of the org chart is produced exactly once on clean data. The loop ends only when a pass returns nothing. If your data has a cycle, that never happens, and that's why you need a depth guard or a cycle check. The outer SELECT reads the finished result."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each list-page requirement to the subquery shape you'd reach for in Postgres.",
+      "pairs": [
+        {
+          "left": "Flag each order that has at least one refund, without duplicating order rows",
+          "right": "EXISTS subquery in WHERE or SELECT"
+        },
+        {
+          "left": "Show every booking next to the tenant-wide average price, one number for the whole page",
+          "right": "Uncorrelated scalar subquery, evaluated once"
+        },
+        {
+          "left": "Show the 3 latest messages per conversation, with their full columns",
+          "right": "LEFT JOIN LATERAL (… ORDER BY … LIMIT 3)"
+        },
+        {
+          "left": "Total spend per customer, keep only totals over £10k, then join back to customer details",
+          "right": "Derived table (or named CTE) with GROUP BY"
+        }
+      ],
+      "explanation": "EXISTS answers yes or no, and it stops at the first match, so it can't multiply rows the way a JOIN to refunds would. A subquery that doesn't refer to the outer row runs once, however many rows there are. 'Top N per group' with whole rows is where LATERAL shines: for each outer row, it runs a small ordered, limited query. SQL Server calls this CROSS APPLY or OUTER APPLY. Aggregating first and joining afterwards is a derived table, which means a subquery used in FROM. A CTE is the same thing with a name, which helps readability."
+    },
+    {
+      "type": "multi",
+      "prompt": "This runs on Postgres 16. A reviewer leaves comments on it. Which of their claims are true? Select all that apply.",
+      "code": {
+        "file": "queries/tenant_controls.sql",
+        "lang": "sql",
+        "source": "WITH active_controls AS (\n  SELECT c.id, c.tenant_id, c.status, c.updated_at\n  FROM controls c\n  WHERE c.status <> 'retired'\n)\nSELECT ac.id, ac.status\nFROM active_controls ac\nWHERE ac.tenant_id = $1\nORDER BY ac.updated_at DESC\nLIMIT 20;"
+      },
+      "options": [
+        "Postgres inlines this CTE, so the tenant_id filter can use an index on controls(tenant_id, …)",
+        "The CTE is an optimisation fence, so every non-retired control is computed before the tenant filter",
+        "Adding AS MATERIALIZED would make Postgres build the CTE for all tenants first, then filter it",
+        "Rewriting the CTE as a subquery in FROM would make this query noticeably faster",
+        "If the CTE were referenced twice, Postgres would materialise it by default unless marked NOT MATERIALIZED",
+        "Splitting a long query into several named CTEs costs one extra pass over the table per CTE"
+      ],
+      "answers": [
+        0,
+        2,
+        4
+      ],
+      "explanation": "Since Postgres 12, a non-recursive CTE with no side effects that's referenced once gets folded into the main query, as if you'd written a subquery. So the outer filter is pushed down into it, and the subquery rewrite gains you nothing. Before version 12, CTEs were always computed separately first, which is where the 'fence' folklore comes from. MATERIALIZED brings that old behaviour back. That's useful when an expensive CTE is reused, and harmful here. When a CTE is referenced more than once, Postgres computes it once by default, and NOT MATERIALIZED overrides that. So naming parts of a query with CTEs is a readability choice, not a cost."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "The order list shows 50 rows per page, and there's an index on order_status_history(order_id, changed_at). A colleague wants to replace this with hand-written SQL using LATERAL 'for performance'. What do you say?",
+      "code": {
+        "file": "Orders/OrderListQuery.cs",
+        "lang": "cs",
+        "source": "var page = await db.Orders\n    .Where(o => o.TenantId == tenantId)\n    .OrderByDescending(o => o.CreatedAt)\n    .Skip(pageIndex * 50).Take(50)\n    .Select(o => new OrderRow(\n        o.Id,\n        o.Reference,\n        o.StatusHistory\n            .OrderByDescending(h => h.ChangedAt)\n            .Select(h => h.Status)\n            .FirstOrDefault()))\n    .ToListAsync(ct);"
+      },
+      "options": [
+        "Agree. Correlated subqueries always run per row, so LEFT JOIN LATERAL … LIMIT 1 is the fix",
+        "Keep the LINQ. 50 index lookups is cheap. Check EXPLAIN ANALYZE before rewriting",
+        "Load StatusHistory with Include() and pick the latest status in C# instead",
+        "Move the latest-status lookup into a CTE, so Postgres computes it once for all orders"
+      ],
+      "answer": 1,
+      "explanation": "EF Core turns this into a correlated scalar subquery in the SELECT list. A correlated subquery is one that refers to the outer row, so it does run once per row. But that's once for each of the 50 rows on the page, and each run is a single index lookup that reads the newest entry. The per-row trap only bites when the subquery has no supporting index, or when it runs over thousands of rows. Measure it with EXPLAIN (ANALYZE, BUFFERS). Swapping type-safe LINQ for raw SQL needs evidence first.",
+      "tempting": "LATERAL is the right tool for 'top N per group' with whole rows. Here it would produce essentially the same plan: one ordered index probe per order. You'd lose type safety and gain nothing measurable."
+    }
+  ],
+  "special": {
+    "kind": "sql",
+    "prompt": "Two queries for the sandbox. Use the Tables button to check exact column names. (1) Org chart: list every user with their depth (people with no manager are depth 0) and the chain of names from the top down to them, e.g. 'Ava > Ben > Cara'. Use a recursive CTE over users.manager_id, and include a guard so that bad data containing a loop can't run forever. (2) For each tenant, show its 3 most recently updated controls: tenant name, control id or name, and the last-updated timestamp. SQLite has no LATERAL, so use a window function or a correlated subquery. Make the result deterministic when two timestamps are equal.",
+    "starter": "-- Part 1: org chart with depth and chain of names\nWITH RECURSIVE chain AS (\n  -- anchor: people at the top (no manager)\n  SELECT u.id, u.name, 0 AS depth, u.name AS path\n  FROM users u\n  WHERE u.manager_id IS NULL\n  UNION ALL\n  -- recursive member: direct reports of the previous level\n  -- TODO\n)\nSELECT id, name, depth, path\nFROM chain\nORDER BY path;\n\n-- Part 2: 3 most recently updated controls per tenant\n-- TODO",
+    "rubric": [
+      "Anchor selects users with manager_id IS NULL at depth 0 (3)",
+      "Recursive member joins users to the CTE in the right direction (u.manager_id = chain.id), with depth + 1 (4)",
+      "Chain of names built by concatenating the parent path with the child's name and a separator (2)",
+      "Depth cap or path check (e.g. depth < 20, or the id not already in the path) stops runaway recursion (3)",
+      "Top 3 per tenant via ROW_NUMBER() OVER (PARTITION BY tenant ORDER BY updated DESC) filtered to <= 3, or an equivalent correlated subquery (5)",
+      "Ties broken deterministically (e.g. id as a second sort key), output ordered by tenant then recency (3)"
+    ],
+    "max": 20
+  }
+}

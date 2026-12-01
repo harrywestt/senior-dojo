@@ -1,0 +1,130 @@
+{
+  "monster": {
+    "name": "The Forged Manifest",
+    "taunt": "Rename one line, sailor, and I'll tell the captain your whole cargo is new. Then watch him throw the old lot overboard."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A teammate renamed the queue resource to make it clearer and opened a PR. Nothing else changed. What will terraform plan show?",
+      "code": {
+        "file": "queues.tf",
+        "lang": "hcl",
+        "source": "# Was: resource \"aws_sqs_queue\" \"events\" { ... }\nresource \"aws_sqs_queue\" \"order_events\" {\n  name                       = \"orders-events\"\n  message_retention_seconds  = 1209600\n  visibility_timeout_seconds = 60\n}\n\nresource \"aws_lambda_event_source_mapping\" \"orders\" {\n  event_source_arn = aws_sqs_queue.order_events.arn\n  function_name    = aws_lambda_function.orders.arn\n  batch_size       = 10\n}"
+      },
+      "options": [
+        "No changes. The queue name is identical, so Terraform matches it to the existing queue",
+        "Destroy the old queue, create a new one and touch the event source mapping. Any messages still in the queue are lost",
+        "An error. Terraform refuses to plan until someone runs terraform state mv",
+        "An in-place update that changes only the queue's address in state"
+      ],
+      "answer": 1,
+      "explanation": "State links each resource address to a real ID. Here the address is aws_sqs_queue.events, and the ID is the queue URL. Once the address is aws_sqs_queue.order_events, state has nothing recorded under the new address. So Terraform plans to create it. The old address is still in state but no longer in the code, so Terraform plans to destroy it. Messages waiting in the queue go with it. Add a moved block from the old address to the new one, and the plan shows a move with no changes.",
+      "tempting": "Terraform never matches resources by their name in AWS. It only matches by address in state. Two addresses that point at the same AWS name are, to Terraform, two separate objects."
+    },
+    {
+      "type": "spot",
+      "prompt": "The invoice exports bucket was being handed to the shared-platform stack. The PR description said 'keep it alive'. After apply, the bucket and seven years of exports were gone. Click the line that causes it.",
+      "code": {
+        "file": "refactor.tf",
+        "lang": "hcl",
+        "source": "# Bucket is moving to the shared-platform stack. Keep it alive.\nremoved {\n  from = aws_s3_bucket.invoice_exports\n\n  lifecycle {\n    destroy = true\n  }\n}\n\nmoved {\n  from = aws_sqs_queue.events\n  to   = module.events.aws_sqs_queue.this\n}"
+      },
+      "answerLine": 6,
+      "explanation": "A removed block tells Terraform to stop managing a resource. The lifecycle setting decides what happens to the real thing. With destroy = true, Terraform deletes it from AWS as well as forgetting it. With destroy = false, Terraform only drops it from state and leaves the bucket alone, ready for the other stack to import. The plan would have said '1 to destroy', which is the reason someone has to read the plan before apply. Compared with terraform state rm, the removed block is reviewable and lives in the PR. A mistyped address in state rm goes straight through with no review."
+    },
+    {
+      "type": "multi",
+      "prompt": "A CI apply for the bookings stack was cancelled halfway through. Now every plan fails with the error below, and the team is blocked. Which steps are sound? Select all that apply.",
+      "code": {
+        "file": "plan-output.txt",
+        "lang": "text",
+        "source": "Error: Error acquiring the state lock\n\nLock Info:\n  ID:        3f9c2e1a-7b4d-4c0e-9a51-0d2f8e6b1c77\n  Path:      platform-tfstate/bookings/terraform.tfstate\n  Operation: OperationTypeApply\n  Who:       runner@ci-7f3d\n  Created:   2026-11-23 09:14:02 UTC"
+      },
+      "options": [
+        "Check in CI that the 09:14 job is really dead, not just slow or still running on another runner",
+        "Delete the .tflock object from the bucket by hand so nobody has to copy the lock ID",
+        "Run terraform force-unlock with that lock ID, once you're sure the job holding it is gone",
+        "Run a plan straight after unlocking to see what the interrupted apply left half-done",
+        "Force-unlock right away. Any lock older than a few minutes is always stale",
+        "Switch to a local backend for one apply to get the team unblocked"
+      ],
+      "answers": [
+        0,
+        2,
+        3
+      ],
+      "explanation": "The lock exists to stop two applies writing to the same state at once. Force-unlock just removes that lock. If the job is still running, you now have two writers, and the last one to save overwrites the other's state, so resources end up untracked. So confirm the holder is dead first, then unlock using the exact lock ID. A cancelled apply may have created some resources but not others, so a fresh plan shows you where things stand. Deleting the lock file by hand does the same as force-unlock but skips its safety check. A local backend splits the state in two, which is far worse than waiting."
+    },
+    {
+      "type": "order",
+      "prompt": "A production S3 bucket was created by hand in the console last year. Put these steps in order to bring it under Terraform with no risk to the bucket.",
+      "items": [
+        "Find the bucket's real name and settings in the console (versioning, encryption, tags)",
+        "Add a resource block that describes the bucket, plus an import block pointing at it by name",
+        "Open a PR so the pipeline runs terraform plan",
+        "Adjust the config until the plan says 1 to import, 0 to add, 0 to change, 0 to destroy",
+        "Merge and let the pipeline apply, with state locking in place",
+        "Delete the import block in a follow-up PR once the bucket is in state"
+      ],
+      "explanation": "An import block is a config-driven import. Terraform records the existing object in state, against your resource address, as part of a normal plan and apply. That means it gets reviewed like any other change. The plan is your safety net. If it shows 'must be replaced', or even an update you didn't expect, your config doesn't match reality yet. Fix the config, not the bucket. Only apply once the plan shows a pure import. After that the import block does nothing, so remove it to keep the code tidy."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the tool you'd reach for first.",
+      "pairs": [
+        {
+          "left": "Moving a queue from the root into a new module, same state",
+          "right": "moved block"
+        },
+        {
+          "left": "A DLQ someone made by hand now needs to be managed in code",
+          "right": "import block"
+        },
+        {
+          "left": "A role is handed to another team's stack; it must keep existing",
+          "right": "removed block with destroy = false"
+        },
+        {
+          "left": "You suspect someone edited a security group in the console last week",
+          "right": "terraform plan -refresh-only"
+        }
+      ],
+      "explanation": "Each one changes what state records, never the real resource. A moved block gives an existing object a new address. An import block links a new address to an object that already exists. A removed block with destroy = false makes Terraform forget an object and leave it in place. A refresh-only plan reads what's actually live in AWS and shows how it differs from state, without proposing any config changes. That's how you catch ClickOps (changes made by hand in the console) before your next apply quietly undoes them. terraform state mv and state rm can do the first and third jobs. But they skip review, so keep them for emergencies."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "The network stack was split out of the monolith state. Its state also holds the RDS master password. A PR wires the bookings service up like this. What do you ask for?",
+      "code": {
+        "file": "bookings/network.tf",
+        "lang": "hcl",
+        "source": "data \"terraform_remote_state\" \"network\" {\n  backend = \"s3\"\n  config = {\n    bucket = \"platform-tfstate\"\n    key    = \"network/terraform.tfstate\"\n    region = \"eu-west-2\"\n  }\n}\n\nresource \"aws_ecs_service\" \"bookings\" {\n  network_configuration {\n    subnets = data.terraform_remote_state.network.outputs.private_subnet_ids\n  }\n}"
+      },
+      "options": [
+        "Approve it. Remote state is the standard way to share outputs between stacks",
+        "Merge the two stacks back into one state so the reference is direct and simple",
+        "Have the network stack publish subnet IDs to SSM; bookings reads them with an aws_ssm_parameter data source",
+        "Copy the subnet IDs into a tfvars file in the bookings repo"
+      ],
+      "answer": 2,
+      "explanation": "To read remote state, the bookings role needs read access to the whole network state file. That includes every secret Terraform stored there in plain text, such as the RDS password. It also ties bookings to the network team's internal layout. Publishing just the values bookings needs to SSM keeps the contract small and keeps access tight. A data source that looks up the subnets by tag works too. Either way, the state bucket stays locked down: encrypted, versioned, and readable only by the pipeline roles.",
+      "tempting": "Remote state does work, and the docs show it. But it shares the whole state file, not just the outputs you meant to share. Merging the stacks undoes the split, and you lose what it gave you: a smaller blast radius, faster plans and clear ownership."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "You're renaming aws_sqs_queue.events to module.events.aws_sqs_queue.this, and importing the hand-made exports bucket. Write the moved and import blocks. Then, in a comment, explain what terraform plan must show before you'd call this zero-risk, and what you'd do if it doesn't.",
+    "starter": "# Before: the queue lived at the root\n# resource \"aws_sqs_queue\" \"events\" { name = \"orders-events\" ... }\n\nmodule \"events\" {\n  source = \"./modules/events\"\n  name   = \"orders-events\"\n}\n\n# Created by hand in the console last year\nresource \"aws_s3_bucket\" \"exports\" {\n  bucket = \"orders-exports-prod\"\n}\n\n# TODO: moved block\n\n# TODO: import block\n\n# TODO: what should terraform plan show, and what do you do if it doesn't?\n",
+    "rubric": [
+      "moved block from aws_sqs_queue.events to module.events.aws_sqs_queue.this, with the addresses exactly right (4)",
+      "import block with to = aws_s3_bucket.exports and id = the bucket name (not the ARN) (4)",
+      "States the zero-risk plan: queue shown as moved, 1 to import, 0 to add, 0 to change, 0 to destroy (4)",
+      "Any destroy, replace or surprise update means stop and fix the config to match reality, not apply (3)",
+      "Keeps the moved block until every environment has applied, removes the import block afterwards, applies via the locked pipeline (3)",
+      "Notes that versioning, encryption and similar bucket settings are separate resources needing import too, or adds prevent_destroy (2)"
+    ],
+    "max": 20
+  }
+}

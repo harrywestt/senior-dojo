@@ -1,0 +1,91 @@
+{
+  "oneLiner": "Terraform can't be code-reviewed by reading the HCL alone, so you check it in layers (static checks, tests, policy on the plan, a human reading the plan) before anything touches AWS.",
+  "onTheJob": [
+    {
+      "title": "Catching a public S3 bucket before it ships",
+      "story": "A teammate adds a bucket for customer invoice PDFs and copies an old snippet with `acl = \"public-read\"`. The PR diff is eight lines of HCL, and it gets a quick thumbs-up. Without an automated check, the first person to notice is whoever finds invoices in a search engine."
+    },
+    {
+      "title": "Testing a module change",
+      "story": "You tweak the shared queue module so the dead-letter queue (DLQ) retention is configurable. Six services use it. Nobody wants to apply it to six environments just to find out that one of them now loses its redrive setup. You need a test that runs in seconds, with no AWS account behind it."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A plan.** When you run `terraform plan`, Terraform compares your code with what it believes exists and writes down what it would do. That list is the plan. Each item has an action:\n\n| Resource | Action |\n|---|---|\n| aws_sqs_queue.orders | no-op |\n| aws_s3_bucket.invoices | create |\n| aws_db_instance.main | update in-place |\n| aws_db_instance.main (after changing `identifier`) | delete, then create (a *replacement*) |\n\nThe last row is the one that hurts. A replacement on a database means the old one is destroyed. The HCL diff for that change might be one line.\n\n**The plan is data, not just text.** Run `terraform plan -out=tfplan`, then `terraform show -json tfplan`. You get a JSON file listing every resource, its action, and its values before and after. Other tools read that file. That matters later.\n\n**Static checks.** These read your code without talking to AWS. Think spell-check and grammar-check for HCL.\n\n| Tool | What it catches |\n|---|---|\n| `terraform fmt -check` | inconsistent formatting |\n| `terraform validate` | broken syntax, a reference to a variable that doesn't exist |\n| `tflint` | valid-looking mistakes, e.g. an instance type that AWS doesn't have |\n\nThey're fast and cheap. They can't tell you whether the infrastructure is a good idea.\n\n**Security scanners.** A scanner such as `checkov` or `trivy` (which absorbed the older `tfsec`) holds a big library of known-bad patterns. Feed it your code and it says \"this bucket has no encryption\" or \"this security group opens port 22 to the world\".\n\n**A test.** A test sets some inputs, runs your module, and checks an expectation. For example: input `name = \"orders\"`, expect a queue called `orders-dlq` to exist. If it doesn't, the test fails and the PR is red.\n\n**A policy.** A policy is a rule about *your organisation*, kept separate from the module: \"no bucket may be public\", \"every resource must carry an `owner` tag\". A tool evaluates the rule against the plan JSON and says pass or fail. (That's policy as code.)\n\n**Drift.** Drift is when the real world no longer matches your code. Someone clicks \"make public\" in the console. Your code still says private. Nothing complains until you look.\n\nSo the layers go from cheap and narrow to expensive and wide: format, validate, lint, scan, test, policy on the plan, human review of the plan."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Think of a building inspector. They check the drawings, then the poured foundations, then the finished rooms. You want inspections *before the concrete sets*. Here's what runs when.\n\n**1. Static and scanner checks (seconds, in every PR).**\n\n- `terraform fmt -check -recursive` and `terraform validate` first. They're free.\n- `tflint` for provider-aware mistakes.\n- `checkov` or `trivy config` for security smells: unencrypted storage, wide-open security groups, missing logging.\n\nScanners work on the code, so they miss anything that only becomes clear once variables and modules are resolved. That's why the plan-level checks below exist.\n\n**2. `terraform test` (seconds to minutes).** Since Terraform 1.6 the tool has its own test runner. Test files end in `.tftest.hcl`. Each `run` block executes your module and then evaluates `assert` blocks.\n\n- **Plan mode** (`command = plan`) only builds the plan. Nothing is created. It's fast and safe, but anything Terraform only learns after creation (an ARN, an ID) is *unknown*, so you can't assert on it directly.\n- **Apply mode** (`command = apply`, the default) really creates the resources, checks them, then destroys them. It's slower, needs credentials, and costs money, but it proves the thing works.\n- **Mocks.** `mock_provider \"aws\" {}` replaces the real provider with a fake that invents values. No account, no credentials. Use `override_resource` to pin a value you need, such as an ARN, so your assertions have something concrete to read.\n\nA good default: mock plan-mode tests in every PR, a few real apply-mode tests nightly in a sandbox account.\n\n**3. Policy on the plan.** Two common tools:\n\n- **OPA / Conftest.** OPA (Open Policy Agent) is a general rules engine. Its rules are written in a language called Rego. Conftest is the small CLI that runs Rego against files. It's open source and works with any CI.\n- **Sentinel.** HashiCorp's own policy language. It's built into HCP Terraform and Terraform Enterprise, so it runs inside the platform's workflow. Less portable, tighter integration.\n\nThe flow is the same either way:\n\n```bash\nterraform plan -out=tfplan\nterraform show -json tfplan > plan.json\nconftest test plan.json\n```\n\nA Rego rule that blocks public ACLs looks like this:\n\n```rego\npackage main\n\ndeny contains msg if {\n  some rc in input.resource_changes\n  rc.type == \"aws_s3_bucket_acl\"\n  rc.change.after.acl in {\"public-read\", \"public-read-write\"}\n  msg := sprintf(\"%s: public ACLs are not allowed\", [rc.address])\n}\n```\n\n**Which rules earn their place:** encryption at rest on storage and databases, no public access (buckets, security groups open to 0.0.0.0/0, public RDS), and mandatory tags (`owner`, `env`, `cost-centre`) so cost and incidents can be traced. Start with those three.\n\n**4. Plan review by a human.** In the PR, post the plan as a comment (Atlantis, Terraform Cloud, or a CI step). Read it for:\n\n- **Replacements.** Anything marked \"must be replaced\", especially databases, queues, buckets.\n- **IAM widening.** `\"*\"` in actions or resources, new trust relationships, a new principal.\n- **Data loss.** Deletes of stateful things, and a changed `identifier` or `name` that quietly forces a replace.\n\n**5. Drift detection on a schedule.** A nightly pipeline runs `terraform plan -detailed-exitcode` against each environment. Exit code 0 means no changes. Exit code 2 means there are changes, so either someone edited the real thing or the code moved ahead. Alert on 2. Don't auto-apply.\n\n**6. Cost estimation.** Infracost reads the plan and comments on the PR with the monthly cost delta: \"+£420/month: new NAT gateway\". It catches the expensive surprise while it's still a code review comment."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals you need more than `terraform apply` and hope:**\n\n- More than one person applies to production.\n- A shared module is used by several teams.\n- Anything holds customer data or faces the internet.\n- You've had an incident that began with \"someone changed it in the console\".\n- Audit or customer questionnaires ask \"how do you enforce encryption?\"\n\n**What is often enough.** For a small team with one account, start with `fmt`, `validate`, `tflint` and `checkov` in CI, plus a plan posted on every PR that a human actually reads. That alone stops most public-bucket accidents. Add policy as code when you have rules that must hold *everywhere*, with no exceptions by memory.\n\n**Where seniors argue:**\n\n- **Scanner or policy engine?** Scanners come with hundreds of rules you didn't write, which is fast to adopt but noisy. A policy engine does only what you tell it, which is quiet but needs you to write and maintain the rules. Many teams use both: scanner for breadth, three or four custom policies for the rules that matter.\n- **Mock or real?** Mocks are quick and run anywhere, but they only prove your logic, not that AWS accepts it. Real apply tests catch the AWS-side surprises, but they're slow and need a sandbox account. Use mocks by default and a few real runs on a schedule.\n- **Block or warn?** A hard fail on \"public bucket\" is right. A hard fail on a missing description tag is probably not. Match the severity to the damage.\n- **Test the module or test the stack?** Test shared modules properly, because many callers depend on them. A one-off environment stack usually needs the plan check, not a test suite."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A team runs a bookings platform with Terraform, three environments, and a shared `s3-bucket` module that six services use.\n\nA developer adds a new bucket for exported invoices. They copy an old snippet, and it sets `acl = \"public-read\"`. The PR opens. Here's what happens, in order.\n\n1. **fmt, validate, tflint** pass. The code is valid. It's just a bad idea.\n2. **checkov** flags the bucket: no encryption, public ACL. The job fails with a clear rule ID. That would have been enough, but the team also has:\n3. **A Conftest policy** on the plan JSON. It denies any `aws_s3_bucket_acl` with a public value, and any bucket with no matching `aws_s3_bucket_public_access_block`. This one can't be skipped with a code comment, because it reads the final plan, after modules and variables are resolved.\n4. The developer fixes it by moving the bucket onto the shared module, which blocks public access and enables encryption by default. Checks go green.\n5. **Infracost** comments \"+£3/month\". Nobody blinks.\n6. A reviewer reads the posted plan, not just the HCL. They see `1 to add, 0 to change, 0 to destroy`. That's what they expected.\n\nTwo weeks later, the nightly drift job pages on staging with exit code 2. Someone had added an inline IAM policy in the console during an incident and never removed it. The team codifies the policy that was needed and deletes the one that wasn't.\n\nNo single layer did everything. The scanner gave breadth, the policy gave a hard guarantee, the test protected the module, the plan review caught intent, and the drift job covered the gap after deployment."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Reviewing the HCL diff but not the plan.** A one-line change to a `name` or `identifier` can force a replacement of a database. The diff looks tiny. The plan says \"must be replaced\". Always read the plan, and search it for `replaced` and `destroy`.\n- **Policies so noisy everyone ignores them.** If the scanner reports 200 findings on day one, people learn to scroll past it. Start with the three rules that matter (encryption, public access, tags), fix or explicitly suppress the existing findings, then add more one at a time.\n- **Suppressions with no reason or owner.** An exception such as `#checkov:skip` with no comment turns into permanent blindness. Require a reason, and ideally an expiry.\n- **Asserting on unknown values in plan-mode tests.** An ARN or ID doesn't exist until apply, so the assertion errors or silently proves nothing. Assert on values you set, or use `override_resource` to supply the value.\n- **Trusting mocks as proof.** A mocked test shows your logic is consistent. It doesn't show AWS will accept the request. Keep a few real apply tests somewhere safe.\n- **Drift alerts that auto-apply.** A scheduled drift job should tell humans, not \"fix\" things. The drift might be an emergency change that is currently keeping production alive.\n- **Policy on code, not on the plan.** Checking HCL text misses values that arrive through variables and modules. Evaluate the plan JSON."
+    }
+  ],
+  "code": [
+    {
+      "file": "main.tf",
+      "lang": "hcl",
+      "caption": "before: a copied snippet ships a public bucket, with no encryption, no public-access block and no tags",
+      "source": "resource \"aws_s3_bucket\" \"invoices\" {\n  bucket = \"acme-invoices-prod\"\n}\n\nresource \"aws_s3_bucket_acl\" \"invoices\" {\n  bucket = aws_s3_bucket.invoices.id\n  acl    = \"public-read\"\n}",
+      "bad": [
+        1,
+        2,
+        3,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "main.tf",
+      "lang": "hcl",
+      "caption": "after: public access blocked, encryption on, required tags applied; a Conftest rule now guards this in CI",
+      "source": "resource \"aws_s3_bucket\" \"invoices\" {\n  bucket = \"acme-invoices-prod\"\n  tags   = local.required_tags\n}\n\nresource \"aws_s3_bucket_public_access_block\" \"invoices\" {\n  bucket                  = aws_s3_bucket.invoices.id\n  block_public_acls       = true\n  block_public_policy     = true\n  ignore_public_acls      = true\n  restrict_public_buckets = true\n}\n\nresource \"aws_s3_bucket_server_side_encryption_configuration\" \"invoices\" {\n  bucket = aws_s3_bucket.invoices.id\n  rule {\n    apply_server_side_encryption_by_default { sse_algorithm = \"aws:kms\" }\n  }\n}",
+      "bad": [],
+      "good": [
+        3,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ]
+    },
+    {
+      "file": "queue.tftest.hcl",
+      "lang": "hcl",
+      "caption": "a plan-mode test with a mocked provider: no AWS account, runs in seconds with `terraform test`",
+      "source": "mock_provider \"aws\" {}\n\nrun \"dlq_exists_and_redrive_set\" {\n  command   = plan\n  variables { name = \"orders\" }\n  override_resource {\n    target          = aws_sqs_queue.dlq\n    override_during = plan\n    values          = { arn = \"arn:aws:sqs:eu-west-2:111122223333:orders-dlq\" }\n  }\n  assert {\n    condition     = aws_sqs_queue.dlq.name == \"orders-dlq\"\n    error_message = \"DLQ missing or misnamed\"\n  }\n  assert {\n    condition     = jsondecode(aws_sqs_queue_redrive_policy.main.redrive_policy).maxReceiveCount == 5\n    error_message = \"Main queue must redrive to the DLQ after 5 receives\"\n  }\n}",
+      "bad": [],
+      "good": [
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17
+      ]
+    }
+  ],
+  "soundbite": "I'd stop it at three points: a scanner like checkov in CI for broad coverage, a Conftest or Sentinel policy that reads the plan JSON and hard-fails any public ACL or missing public-access block, and a shared bucket module that is private and encrypted by default so the safe path is also the easy one. Then a nightly drift plan catches anyone who makes a bucket public in the console afterwards."
+}

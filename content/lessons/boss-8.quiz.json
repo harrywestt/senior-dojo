@@ -1,0 +1,128 @@
+{
+  "monster": {
+    "name": "The Migration Hydra",
+    "taunt": "Retry a step that already committed and I grow two rows where one stood. Fail halfway and I keep both halves."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "A tenant migration Lambda crashed once during the night. The retry finished cleanly, yet verification shows 500 orders missing from the new region. Click the line that causes it.",
+      "code": {
+        "file": "Migration/OrderCopyStep.cs",
+        "lang": "cs",
+        "source": "public async Task<bool> CopyNextBatchAsync(TenantId tenant, CancellationToken ct)\n{\n    var cursor = await _checkpoints.GetAsync(tenant, ct);\n    var rows = await _source.ReadOrdersAsync(tenant, after: cursor, take: 500, ct);\n    if (rows.Count == 0) return false;\n\n    _log.LogInformation(\"Copying {Count} orders for {Tenant}\", rows.Count, tenant);\n    await _checkpoints.SaveAsync(tenant, rows[^1].Id, ct);\n    await _target.UpsertOrdersAsync(rows, ct);\n\n    return true;\n}"
+      },
+      "answerLine": 8,
+      "explanation": "The checkpoint says 'done up to here' before the batch has been written. If the process dies between line 8 and line 9, the next run reads the advanced cursor and starts after a batch that never landed. The retry looks healthy, but those orders are gone. Swap the two lines: write first, then save the checkpoint. A crash in between then means the batch gets written twice, and the upsert already absorbs that. The rule is to record progress only after the work has committed. That trades possible loss for a possible repeat, which is the right way round when your writes are idempotent."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The Lambda below commits its batch but times out before it can return. Step Functions retries the task with the same input. What happens?",
+      "code": {
+        "file": "Migration/CopyOrdersHandler.cs",
+        "lang": "cs",
+        "source": "public async Task CopyBatchAsync(IReadOnlyList<SourceOrder> batch, CancellationToken ct)\n{\n    var orders = batch.Select(s => new Order\n    {\n        Id = Guid.NewGuid(),\n        TenantId = s.TenantId,\n        Total = s.Total,\n        PlacedAt = s.PlacedAt\n    });\n\n    _db.Orders.AddRange(orders);\n    await _db.SaveChangesAsync(ct);\n}"
+      },
+      "options": [
+        "SaveChanges is transactional, so the retry is effectively a no-op and the data stays correct",
+        "The retry fails with a unique-key violation and the execution stops on that state",
+        "Every order in the batch is inserted again under fresh IDs, so the target silently holds duplicates",
+        "Step Functions sees the first attempt committed and skips the retry"
+      ],
+      "answer": 2,
+      "explanation": "Each attempt mints new GUIDs, so nothing in the database can tell that the second insert is a repeat. The batch lands twice, and nothing errors. Step Functions retries are at-least-once: the timeout tells it nothing about whether your commit happened. The fix is to carry the source order's ID (or another deterministic key) into the target. Then write with INSERT ... ON CONFLICT (id) DO UPDATE, or DO NOTHING, so a replay converges on the same rows.",
+      "tempting": "A transaction makes one attempt all-or-nothing. It says nothing about two attempts. The first attempt fully committed, and the second is a brand-new transaction that also fully commits."
+    },
+    {
+      "type": "order",
+      "prompt": "You are moving one tenant to the new region with zero data loss and a short write freeze. Put these steps in the order they should be done.",
+      "items": [
+        "Backfill the tenant's historical data into the new region while the old region keeps serving traffic",
+        "Stream ongoing changes to the new region and watch replication lag fall to near zero",
+        "Switch the tenant to read-only and drain in-flight requests and queued messages",
+        "Apply the last change delta and compare per-table counts and checksums for the tenant",
+        "Point the tenant's routing at the new region",
+        "Keep the old region's copy intact and read-only until the rollback window closes"
+      ],
+      "explanation": "Backfill first, because it's slow and safe while the tenant stays live. Change capture runs alongside it so writes made during the backfill aren't lost. You freeze writes only once lag is tiny, which keeps the read-only window to seconds or minutes. Verification happens after the freeze, because before it the numbers are still moving and a match proves nothing. Routing flips only after verification passes. The old copy stays put afterwards because it is your rollback. If you delete it early, rollback stops being an option and becomes a fresh migration."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation from the migration runbook to the pattern or tool that handles it.",
+      "pairs": [
+        {
+          "left": "An order row and its 'OrderMoved' event must both be written, or neither, even if the process dies between them",
+          "right": "Transactional outbox: write the event row in the same DB transaction, publish it afterwards"
+        },
+        {
+          "left": "The tenant move fails at step 5 of 7, and steps 1–4 already created resources in the new region",
+          "right": "Saga compensations: a Catch path that undoes each completed step in reverse"
+        },
+        {
+          "left": "The copy job saturates the source RDS, and live customers see latency spikes",
+          "right": "Bounded concurrency: Distributed Map MaxConcurrency plus batch-size throttling"
+        },
+        {
+          "left": "An SQS consumer gets the same change message twice after a visibility timeout expires",
+          "right": "Idempotent consumer: record processed message IDs and skip repeats"
+        }
+      ],
+      "explanation": "There are four different failure shapes here. With the outbox, a database write and a message can't drift apart: if the process dies, a relay publishes the row later. A saga accepts that you can't hold one transaction across a whole region move, so each step gets an explicit undo. Throttling protects live customers from your own migration, which is easy to forget at 2am. SQS delivers at least once, so duplicates are normal, not a bug, and the consumer has to absorb them."
+    },
+    {
+      "type": "multi",
+      "prompt": "Before flipping a tenant's routing to the new region, which checks should gate the flip? Select all that apply.",
+      "options": [
+        "Per-table row counts for the tenant match between source and target",
+        "A checksum over key columns per table for the tenant matches between source and target",
+        "The Step Functions execution for the tenant finished with status SUCCEEDED",
+        "A smoke test reads a known order through the new region's API and gets the expected result",
+        "Change-capture lag is zero and the migration dead-letter queue is empty",
+        "CloudWatch shows no Lambda errors for the migration in the last hour"
+      ],
+      "answers": [
+        0,
+        1,
+        3,
+        4
+      ],
+      "explanation": "Counts catch missing or duplicated rows. Checksums catch rows that are present but wrong, such as a truncated decimal or a time zone shifted on conversion. The smoke test proves the new stack can actually serve the data, not just store it. Zero lag plus an empty DLQ proves no change is still in flight or parked. SUCCEEDED and a quiet error graph only tell you the code believes it worked. A filter bug that skips half the rows also finishes green with no errors. Gate on evidence about the data, not on the orchestrator's opinion of itself."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "One tenant has malformed source data. The copy step throws SchemaMismatchException. The execution spins for ten seconds, then fails with half the tenant copied and nothing cleaned up. What's the right change?",
+      "code": {
+        "file": "stepfunctions/tenant-migration.asl.json",
+        "lang": "json",
+        "source": "\"CopyTenantOrders\": {\n  \"Type\": \"Task\",\n  \"Resource\": \"arn:aws:states:::lambda:invoke\",\n  \"Retry\": [\n    {\n      \"ErrorEquals\": [\"States.ALL\"],\n      \"IntervalSeconds\": 1,\n      \"MaxAttempts\": 10,\n      \"BackoffRate\": 1.0\n    }\n  ],\n  \"Next\": \"VerifyTenant\"\n}"
+      },
+      "options": [
+        "Raise MaxAttempts to 25 and IntervalSeconds to 5 so the step gets more time to succeed",
+        "Retry only transient errors with backoff and jitter, and Catch everything else into a compensation path",
+        "Remove the Retry block and rely on the Lambda's dead-letter queue to hold failed batches",
+        "Catch the exception inside the Lambda and return success, so one bad tenant doesn't stop the migration"
+      ],
+      "answer": 1,
+      "explanation": "Retries are for faults that can go away on their own, like throttling, timeouts or a dropped connection. Bad data fails identically every time, so retrying it ten times just burns time and load. Scope ErrorEquals to transient errors such as Lambda.TooManyRequestsException and States.Timeout, with BackoffRate above 1 and jitter. Add a Catch for the rest that routes to a compensation state. That state cleans up the partial copy and marks the tenant as needing a human. Without a Catch, a failed state just ends the execution and leaves the mess behind.",
+      "tempting": "More retries feels like resilience, but it only stretches out a failure that can't succeed and adds load on the source. It also still ends with half a tenant in the new region and nobody cleaning it up."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Design a zero-data-loss migration of every customer of a multi-tenant SaaS (Postgres on RDS, .NET services on ECS, SQS for async work) from one AWS region to another. Cover: orchestration, idempotent ETL steps, retries, compensations, verification, observability, cutover and rollback. Be concrete: name the AWS services, state the keys you upsert on, say when you write checkpoints, and say exactly when you stop being able to roll back cheaply. Bullet points are fine.",
+    "starter": "# Tenant region migration: design\n\n## 1. Orchestration\n- \n\n## 2. ETL steps and idempotency\n- \n\n## 3. Capturing changes during the backfill\n- \n\n## 4. Retries\n- \n\n## 5. Compensations (what each step undoes, and what can't be undone)\n- \n\n## 6. Verification gate\n- \n\n## 7. Observability\n- \n\n## 8. Cutover\n- \n\n## 9. Rollback (trigger, mechanism, point of no return)\n- \n",
+    "rubric": [
+      "Orchestration: per-tenant workflow (e.g. Step Functions with Distributed Map), bounded concurrency, explicit per-tenant state (5)",
+      "Idempotent ETL: deterministic keys carried from source, upserts, checkpoint written only after commit (6)",
+      "Retries: transient errors only, exponential backoff with jitter, capped attempts; permanent errors caught, not retried (4)",
+      "Compensations: a defined undo for each step, and honesty about steps that can't be undone (e.g. sent emails) (5)",
+      "Ongoing changes: CDC or outbox stream during backfill, duplicates handled, lag measured (5)",
+      "Verification: per-tenant counts and checksums plus a smoke test, gating the routing flip after the write freeze (5)",
+      "Observability: per-tenant progress, replication lag, DLQ depth, alarms, correlation ID through every step (4)",
+      "Cutover and rollback: short read-only window, drain, routing flip, old copy kept or reverse replication, explicit rollback trigger and point of no return (6)"
+    ],
+    "max": 40
+  }
+}

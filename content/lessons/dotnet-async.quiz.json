@@ -1,0 +1,130 @@
+{
+  "monster": {
+    "name": "The Waiter Who Stands at the Pass",
+    "taunt": "Every table's order is in, and every waiter is staring at the kitchen door. Your CPU is asleep. So are your customers."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Black Friday. The orders API on ECS drops from 2,000 to 80 requests per second. CPU sits at 12%. Postgres latency is normal. p99 climbs to 30 seconds and then requests time out. This is the hot endpoint. What do you do first?",
+      "code": {
+        "file": "OrdersController.cs",
+        "lang": "cs",
+        "source": "[HttpGet(\"{id:guid}\")]\npublic IActionResult Get(Guid id)\n{\n    var order = _orders.GetAsync(id).Result;\n    if (order is null) return NotFound();\n\n    var stock = _inventory\n        .CheckAsync(order.Sku)\n        .GetAwaiter().GetResult();\n\n    return Ok(new { order, stock });\n}"
+      },
+      "options": [
+        "Postgres is the bottleneck. Add a read replica and move to a bigger RDS instance class",
+        "Scale ECS out. Low CPU means each task has spare room, so more tasks will soak up the load",
+        "Make the action async and await both calls. Each request holds a pool thread hostage while it waits on I/O",
+        "Wrap both calls in Task.Run so the blocking happens off the request thread"
+      ],
+      "answer": 2,
+      "explanation": "Each request parks a thread-pool thread on .Result or GetResult() while it waits for the network. Nothing is computing, so CPU stays low. The pool only adds new threads slowly, at roughly one or two a second. Meanwhile incoming requests and the continuations that would unblock the waiting threads all queue behind the parked threads. This is thread-pool starvation caused by sync-over-async. Making the action async end to end hands each thread back while the I/O is in flight.",
+      "tempting": "Task.Run looks like it gets the blocking out of the way, but it only moves it to another pool thread from the same pool. You now use two threads per request instead of one, and starvation arrives sooner. Scaling out does buy time, but it pays for idle containers and leaves the cause in place."
+    },
+    {
+      "type": "spot",
+      "prompt": "A tenant dashboard endpoint fails on every call with: 'A second operation was started on this context instance before a previous operation completed.' _db is the scoped DbContext injected into the service. Click the line that causes it.",
+      "code": {
+        "file": "DashboardService.cs",
+        "lang": "cs",
+        "source": "public async Task<DashboardDto> GetDashboardAsync(Guid tenantId, CancellationToken ct)\n{\n    _logger.LogInformation(\"Building dashboard for {TenantId}\", tenantId);\n\n    var ordersTask = _db.Orders.CountAsync(o => o.TenantId == tenantId, ct);\n    var bookingsTask = _db.Bookings.CountAsync(b => b.TenantId == tenantId, ct);\n    var revenueTask = _db.Payments\n        .Where(p => p.TenantId == tenantId)\n        .SumAsync(p => p.Amount, ct);\n\n    await Task.WhenAll(ordersTask, bookingsTask, revenueTask);\n\n    return new DashboardDto(ordersTask.Result, bookingsTask.Result, revenueTask.Result);\n}"
+      },
+      "answerLine": 6,
+      "explanation": "Line 5 starts a query and returns an unfinished task straight away. Line 6 then starts a second query on the same DbContext while the first is still in flight. A DbContext owns a single database connection and isn't thread-safe, so EF Core's concurrency check rejects the second call. The error shows up at the await on line 11, but line 6 is where the rule is broken. Line 13's .Result is harmless, because WhenAll has already finished every task. There are two fixes. The simplest is to await the three counts one after another, which takes a few milliseconds and needs no cleverness. The other is to create a separate context per query with IDbContextFactory, which only pays off when the queries are genuinely slow."
+    },
+    {
+      "type": "multi",
+      "prompt": "A user starts a CSV export and then navigates away. Logs show the export carrying on for another 40 seconds and calling the FX service anyway. Which changes actually stop the wasted work? Select all that apply.",
+      "code": {
+        "file": "ExportEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapGet(\"/reports/{id:guid}/export\", async (Guid id, ReportService svc) =>\n{\n    var csv = await svc.BuildCsvAsync(id);\n    return Results.File(csv, \"text/csv\");\n});\n\npublic async Task<byte[]> BuildCsvAsync(Guid id)\n{\n    var rows = await _db.Bookings.Where(b => b.ReportId == id).ToListAsync();\n    var fx = await _http.GetFromJsonAsync<FxRates>(\"/rates\");\n    return CsvWriter.Write(rows, fx);\n}"
+      },
+      "options": [
+        "Add a CancellationToken parameter to the lambda (bound to RequestAborted) and pass it into BuildCsvAsync",
+        "Pass that token on to ToListAsync and GetFromJsonAsync",
+        "Inside BuildCsvAsync, make a new CancellationTokenSource(TimeSpan.FromSeconds(30)) and use its token instead",
+        "Give CsvWriter.Write the token and call ThrowIfCancellationRequested every few thousand rows",
+        "Catch OperationCanceledException in the endpoint and return a 500 so the failure is visible",
+        "Change the call to await Task.Run(() => svc.BuildCsvAsync(id), ct)"
+      ],
+      "answers": [
+        0,
+        1,
+        3
+      ],
+      "explanation": "Cancellation only works if the token reaches every slow operation. Minimal APIs bind a CancellationToken parameter to HttpContext.RequestAborted. That token fires when the client disconnects. Pass it into the service, then into EF Core and HttpClient. Each of them will abandon its own I/O. A long CPU loop such as the CSV writer won't notice the token unless it checks it. A fresh 30-second timeout on its own ignores the user leaving. If you do want a timeout too, link it to the request token with CreateLinkedTokenSource. The token you give Task.Run is only checked before the work starts, so it does nothing once the export is running. A cancelled request isn't a server fault, so don't report it as a 500. Let it go, or log it at a low level."
+    },
+    {
+      "type": "order",
+      "prompt": "A request in ASP.NET Core reaches `var order = await _db.Orders.FirstAsync(o => o.Id == id, ct);` and the query hasn't come back yet. Put what happens in order.",
+      "items": [
+        "The method runs normally on a thread-pool thread up to the await",
+        "The awaited task isn't complete, so the compiler-built state machine saves its place and registers a continuation",
+        "The method returns an unfinished Task to its caller, and the thread goes back to the pool to serve other work",
+        "Postgres replies, and the database driver marks the task as complete",
+        "With no SynchronizationContext to post back to, the continuation is queued to the thread pool",
+        "Whichever pool thread is free picks it up and resumes the method on the line after the await"
+      ],
+      "explanation": "This is the waiter from the theme. They hand the order to the kitchen, write down which table it belongs to, and go and serve someone else. When the dish is ready, any waiter can carry it out. The compiler rewrites an async method as a state machine, an object that remembers which await it stopped at. The 'what to do next' it registers is called a continuation. ASP.NET Core has no SynchronizationContext, which is a hook some environments use to force code back onto a particular thread. So the continuation runs on any free pool thread. That is also why .Result can't deadlock here the way it does in classic ASP.NET or WPF. In ASP.NET Core it starves the pool instead."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the approach a senior would choose.",
+      "pairs": [
+        {
+          "left": "Checkout should hand off a receipt email and respond at once; a worker in the same service sends it",
+          "right": "Write to a bounded Channel<T>; a BackgroundService reads from it and sends"
+        },
+        {
+          "left": "A NuGet package you publish awaits HttpClient calls, and some consumers are WPF desktop apps",
+          "right": "ConfigureAwait(false) on every await inside the library"
+        },
+        {
+          "left": "A price lookup called millions of times a minute, answered from an in-memory cache about 99% of the time",
+          "right": "Return ValueTask<T> so the cached path allocates no Task"
+        },
+        {
+          "left": "An ASP.NET Core endpoint spends 30 ms of pure CPU resizing an uploaded image",
+          "right": "Run it directly in the async method; no Task.Run"
+        }
+      ],
+      "explanation": "A Channel is a thread-safe in-memory queue with built-in backpressure. Backpressure means that when the channel is full, writers wait instead of eating memory. It's the right tool for producer/consumer work inside one process. If a message must survive a crash, reach for SQS instead. Library code can't know whether its caller has a SynchronizationContext. ConfigureAwait(false) stops the library from trying to return to the UI thread, which is what deadlocks a caller that blocks on it. ValueTask saves allocations only when the result is usually ready synchronously, and you must await it exactly once. CPU work in ASP.NET Core is already running on a pool thread. Task.Run would just swap one pool thread for another and add scheduling overhead."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "BookingService raises BookingConfirmed synchronously from Confirm(). The caller wraps `bookings.Confirm(id)` in try/catch and logs failures. The SMS provider returns a 503, so SendAsync throws. What happens in the ASP.NET Core service?",
+      "code": {
+        "file": "BookingNotifier.cs",
+        "lang": "cs",
+        "source": "public sealed class BookingNotifier\n{\n    private readonly ISmsClient _sms;\n\n    public BookingNotifier(BookingService bookings, ISmsClient sms)\n    {\n        _sms = sms;\n        bookings.BookingConfirmed += OnConfirmed;\n    }\n\n    private async void OnConfirmed(object? sender, BookingConfirmedEventArgs e)\n    {\n        await _sms.SendAsync(e.Phone, $\"Booking {e.Reference} confirmed\");\n    }\n}"
+      },
+      "options": [
+        "The caller's try/catch around Confirm() catches it, logs it, and the request returns a 500",
+        "The exception is stored on a Task nobody awaits, so it vanishes silently and the SMS just never arrives",
+        "HttpClient's default retry policy resends the SMS once, and the exception only surfaces if that also fails",
+        "Confirm() has already returned; the exception is rethrown on a pool thread, no catch is in scope, and it can crash the process"
+      ],
+      "answer": 3,
+      "explanation": "An async void method returns nothing the caller can await. Confirm() raises the event, OnConfirmed runs as far as its first await and then returns, and Confirm() carries on. The caller's try block is long gone by the time the SMS call fails. With no Task to hold the exception, .NET rethrows it on the thread pool. Unhandled exceptions there terminate the process, taking every in-flight request with it. Avoid async void outside UI event handlers. Give the event an async signature that returns Task and await the handlers, or have the handler write to a Channel and let a background worker send the SMS and catch failures.",
+      "tempting": "Silently vanishing is what happens with fire-and-forget on a Task, such as `_ = _sms.SendAsync(...)`. That is its own hazard, because failures disappear without a trace. async void is worse because there's no Task to hold the exception, so it goes up to the process instead."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Write a single-file C# console program that shows thread-pool starvation and then fixes it. Simulate a request handler that blocks on async I/O with .Result. Hit it with about 200 concurrent requests for 5 seconds and print the requests per second. Then write the async version and measure it the same way. It's fine to use Task.Run to simulate the blocking handler, because that mimics ASP.NET Core running each request on a pool thread, but the fixed path must not use it. Finish with a short comment explaining the difference in the numbers.",
+    "starter": "using System.Diagnostics;\n\n// A downstream call (DB, HTTP): 100 ms of pure waiting, no CPU.\nstatic async Task<int> CallDownstreamAsync(CancellationToken ct)\n{\n    await Task.Delay(100, ct);\n    return 42;\n}\n\n// BEFORE: a request handler that blocks on async work.\nstatic int HandleRequestBlocking(CancellationToken ct) => CallDownstreamAsync(ct).Result;\n\n// AFTER: TODO - the async version.\nstatic Task<int> HandleRequestAsync(CancellationToken ct) => throw new NotImplementedException();\n\nstatic async Task<double> MeasureAsync(string label, Func<CancellationToken, Task> request, int concurrent, TimeSpan duration)\n{\n    // TODO: start `concurrent` loops that keep calling `request` until `duration` has passed.\n    // Count completed requests, print label + requests/second, and return it.\n    throw new NotImplementedException();\n}\n\nConsole.WriteLine($\"Cores: {Environment.ProcessorCount}\");\n\n// TODO: measure the blocking handler, each request running on a pool thread.\n// TODO: measure the async handler.\n// TODO: print both results side by side.\n\n// Why the numbers differ:\n// TODO\n",
+    "rubric": [
+      "Blocking run puts each request on a pool thread and blocks with .Result/.Wait/GetResult (3)",
+      "Load driver runs N concurrent loops for a fixed duration, counts completions and prints requests/second (4)",
+      "Fixed handler awaits end to end, with no .Result, .Wait, GetResult or Task.Run in its path (4)",
+      "Both runs measured with the same settings; async throughput is clearly higher, near concurrency ÷ 0.1 s (3)",
+      "Comment explains starvation: threads parked on I/O, slow thread injection, work queued while CPU sits idle (4)",
+      "Uses a CancellationToken or stopwatch to end the run cleanly and passes the token through to the I/O call (2)"
+    ],
+    "max": 20
+  }
+}

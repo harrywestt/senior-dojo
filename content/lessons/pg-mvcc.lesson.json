@@ -1,0 +1,88 @@
+{
+  "oneLiner": "Postgres never overwrites a row: every UPDATE writes a new version and leaves the old one behind as garbage, and VACUUM can only clean up what no open transaction could still need to see.",
+  "onTheJob": [
+    {
+      "title": "The table that doubled overnight",
+      "story": "A backfill ran `UPDATE orders SET region = ...` across 40 million rows. By morning the table was 2x the size, queries were slower, and the row count hadn't changed. Nobody deleted anything, so where did the space go?"
+    },
+    {
+      "title": "The forgotten session",
+      "story": "Dashboards got slower week on week and autovacuum was running, yet dead rows kept climbing. Someone had opened `psql`, typed `BEGIN`, run one SELECT and gone on holiday. That one idle session stopped Postgres cleaning up anything newer than itself, in every table."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A row is really a stack of versions.** Say Ana is running a long report over accounts. Meanwhile Ben changes account 1 from 100 to 80. If Postgres overwrote the 100 in place, Ana's report would see a number change under her feet. So it doesn't overwrite. It writes a second copy of the row with the new value and leaves the old copy where it is. Each physical copy is called a **tuple**. (Letting readers and writers use different versions, so they don't block each other, is **MVCC**: multi-version concurrency control.)\n\n**Every tuple is stamped with who created it and who replaced it.** A **transaction** is a group of statements that commit or roll back together. When it first writes, it gets a number, its transaction ID (xid). Every tuple carries two hidden columns:\n\n- `xmin`: the xid that created this version.\n- `xmax`: the xid that deleted or replaced it. 0 means nobody has.\n\nAccount 1 was inserted by transaction 500, then updated by transaction 510:\n\n| id | balance | xmin | xmax |\n|---|---|---|---|\n| 1 | 100 | 500 | 510 |\n| 1 | 80 | 510 | 0 |\n\nSo an UPDATE is a new tuple plus a stamp on the old one. A DELETE is only the stamp. You can see these columns yourself: `SELECT xmin, xmax, * FROM accounts;`.\n\n**A snapshot decides which version you see.** A **snapshot** is Postgres's record of which transactions had already committed at the moment you started looking. The rule: you see a tuple if its `xmin` was committed in your snapshot, and its `xmax` is either 0 or not committed in your snapshot. (If 510 rolls back, its tuple is simply never visible and the old one lives on.)\n\n| Reader | Snapshot taken | Sees |\n|---|---|---|\n| Ana | while 510 was still running | balance 100 |\n| Cara | after 510 committed | balance 80 |\n\n**Dead tuples and VACUUM.** Once no snapshot anywhere can still see the old version, it is a **dead tuple**. It's useless, but it still sits in the table file. Postgres stores tables in 8 kB blocks called **pages**. **VACUUM** walks the table, finds dead tuples and marks their space as reusable.\n\n| slot | row | before VACUUM | after VACUUM |\n|---|---|---|---|\n| 1 | account 1, balance 100 | dead | free, reusable |\n| 2 | account 2, balance 50 | live | live |\n| 3 | account 1, balance 80 | live | live |\n\nThe file doesn't shrink. The next new tuple just lands in slot 1.\n\n**Bloat** is space in the file taken by dead tuples or by freed-but-unused slots. Update every row of a 1M-row table and you write 1M new tuples, so the file roughly doubles. VACUUM makes the dead half reusable, but it doesn't hand it back to the operating system. That is fine if the next update reuses the space. It becomes a problem when cleanup is blocked or can't keep up.\n\n**Autovacuum** is a background worker that runs VACUUM for you when enough dead tuples have piled up. Most of this lesson is about when it helps, when it's late, and when something stops it."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The cleanup horizon.** VACUUM may only remove a dead tuple if no running snapshot could still need it. So the oldest open snapshot in the whole database sets a line. Anything replaced after that line must stay, even if nobody will ever read it. Everything depends on this.\n\n**When autovacuum fires.** For each table it checks:\n\n`dead tuples > threshold + scale_factor × live rows`\n\nThe defaults are 50 and 0.2. On a 100M-row table that means about 20 million dead tuples before autovacuum even starts. That's fine for a small table and slow disaster for a big one. You tune it per table with `ALTER TABLE ... SET (autovacuum_vacuum_scale_factor = 0.01)`. Autovacuum also throttles itself so it doesn't hog disk I/O. On a busy table it can fall behind even when it's running all the time.\n\n**VACUUM vs VACUUM FULL.** Plain VACUUM runs alongside normal reads and writes. It frees space for reuse but rarely shrinks the file. `VACUUM FULL` rewrites the whole table into a new file, which does shrink it. But it takes an `ACCESS EXCLUSIVE` lock, the strongest lock there is, so nothing can read or write the table until it finishes. On a big hot table that's an outage. Tools like `pg_repack` rebuild the table online with only short locks.\n\n**What blocks cleanup.** Anything that holds an old snapshot pins the horizon:\n\n- A long-running query or transaction.\n- A session sitting `idle in transaction`: someone ran `BEGIN`, did some work, and never committed. It does nothing, but it holds its snapshot.\n- A replication slot that nobody is consuming, or an abandoned prepared transaction.\n\nThe cure for the idle case is `idle_in_transaction_session_timeout`, which makes Postgres end such sessions. Pair it with `statement_timeout` for runaway queries.\n\n**Transaction ID wraparound.** The xid is a 32-bit counter, so there are only about 4 billion of them. Postgres treats them as a circle: about 2 billion are 'in the past' and 2 billion 'in the future'. Without care, a tuple from long ago would drift into the future and vanish from every query. The fix is **freezing**: VACUUM marks old tuples as visible to everyone, forever, so their xmin stops mattering. Once a table's oldest unfrozen xid reaches `autovacuum_freeze_max_age` (200 million by default), Postgres forces an anti-wraparound autovacuum that can't be cancelled by a lock request. If something pins the horizon so freezing can't finish, the counter keeps running. When only a few million xids remain, Postgres refuses new writes to protect your data. Recovering from that means downtime. This is the scary one, which is why you watch `age(datfrozenxid)`.\n\n**HOT updates and fillfactor.** Normally every new tuple needs a new entry in every index. A **HOT update** (heap-only tuple) skips that. It happens when the update changes no indexed column and the new version fits on the same page. The old tuple just points to the new one inside the page, and page pruning can clean up old versions during ordinary reads, without waiting for vacuum. **Fillfactor** is how full Postgres packs each page on insert. Tables default to 100, which leaves no room for a same-page update. Setting 85 keeps 15% free. It costs some disk, and it only applies to newly written pages.\n\n**Monitoring.** Two views cover most of it:\n\n- `pg_stat_user_tables`: `n_live_tup`, `n_dead_tup`, `last_autovacuum`, and `n_tup_hot_upd` against `n_tup_upd` for the HOT ratio.\n- `pg_stat_activity`: `state`, `xact_start` and `backend_xmin` show who has been holding a transaction open the longest."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that MVCC tuning is your problem:**\n\n- Table or index size grows while the live row count stays flat.\n- Heavily updated rows: counters, `last_seen_at`, status columns, queue-style tables.\n- `n_dead_tup` is large and `last_autovacuum` is old, or recent but dead tuples still aren't going down.\n- Queries on a small table get slower as time passes.\n\n**The simpler fix is often enough.** Before anything exotic, set per-table autovacuum thresholds and add an idle-in-transaction timeout. That solves most real cases.\n\n**Better still, update less.** Append a new row instead of updating an old one, or only touch rows whose value actually changes (`WHERE col IS DISTINCT FROM new_value`). If you delete old data by date, partition by month and drop whole partitions. A dropped partition leaves no dead tuples at all.\n\n**What seniors argue about:**\n\n- **Fillfactor.** Lower values make HOT updates likely, but waste disk and cache on every table where you set it. Use it on hot, update-heavy tables, not everywhere.\n- **Aggressive autovacuum.** It keeps bloat down, but it spends I/O. On a tiny instance the cure can hurt more than the bloat.\n- **Timeouts that kill sessions.** Safer than a pinned horizon, but a surprise error in an app that really does hold transactions open. Roll it out per role and watch.\n- **Hot counters in Postgres.** Every increment is a new tuple. Sometimes the right answer is to batch increments in memory or put them in Redis.\n- **VACUUM FULL vs pg_repack.** The first is built in but locks hard. The second needs an extension and extra disk, but keeps the site up."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B SaaS product has an `audit_log` table with 50 million rows, about 20 GB. A nightly job stamps `reviewed_at = now()` on every row. The job runs in a single transaction that stays open for 40 minutes doing other work.\n\n**What happens to the table.** The UPDATE writes 50 million new tuples and leaves 50 million dead ones. The file roughly doubles to 40 GB. It's also slow: scans read twice the pages, and the table's indexes grew too. If `reviewed_at` is indexed, none of those updates can be HOT, so every new tuple adds an entry to every index.\n\n**What you'd see in `pg_stat_user_tables`:** `n_dead_tup` jumping by about 50 million after the job, `n_tup_upd` huge but `n_tup_hot_upd` near zero, and `last_autovacuum` either old or recent with dead tuples still high. The default 20% threshold means autovacuum waits until about 10 million dead rows, and then throttles itself. Worse, the next morning someone's `psql` session has been `idle in transaction` since Friday. Its snapshot pins the horizon, so vacuum runs but can't remove the newest garbage.\n\n**Three fixes, in order of how much they help:**\n\n1. **Stop updating every row.** An audit log should be append-only. Keep the review state in a small separate table, or only update rows that actually need it. Fewer new tuples means less garbage, full stop.\n2. **Batch the job and commit between batches.** Ten thousand rows per statement, each in its own transaction, with a short pause. Vacuum can then clean as you go, and the job no longer pins the horizon for 40 minutes.\n3. **Tune the table.** Per-table autovacuum thresholds, a lower fillfactor, no index on `reviewed_at` so updates can be HOT, and an idle-in-transaction timeout for the app roles. Partition by month so retention is a `DROP`, not a mass DELETE.\n\nIf the table is already bloated, don't run `VACUUM FULL` at 9am. Rebuild it online with `pg_repack` in a quiet window."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **A forgotten open transaction.** A `psql` session left on `BEGIN` for 3 days pins the cleanup horizon across the whole database, and in the worst case it drives wraparound risk. Set `idle_in_transaction_session_timeout` and alert on old `xact_start`.\n- **Mass UPDATE with no batching.** One huge transaction means one huge pile of dead tuples, long locks, a lot of write-ahead log, and a horizon pinned until it commits. Batch it, commit between batches, and restrict it to rows that actually change.\n- **Assuming VACUUM shrinks the file.** It makes space reusable. The file only shrinks if the free space is at the very end, or after a rebuild.\n- **`VACUUM FULL` in business hours.** It locks out reads and writes for the whole rewrite.\n- **Judging bloat by row count.** A flat `count(*)` tells you nothing. Compare table size to live rows, and watch `n_dead_tup`.\n- **Indexing a column you update constantly.** It kills HOT updates and multiplies index bloat.\n- **Only tuning globally.** The 20% default is wrong for your largest tables. Set per-table values on the ones that matter.\n- **Application code that holds transactions open.** In EF Core, a `BeginTransactionAsync` followed by an HTTP call or a slow external service call keeps a snapshot alive for as long as that call takes.\n- **Ignoring replication slots.** An unused slot silently pins the horizon, and WAL piles up on disk too."
+    }
+  ],
+  "code": [
+    {
+      "file": "nightly_review.sql",
+      "lang": "sql",
+      "caption": "before: one transaction, every row rewritten, held open while other work runs",
+      "source": "-- nightly job: re-stamp every audit row\nBEGIN;\n\nUPDATE audit_log\n   SET reviewed_at = now();   -- 50M new tuples, 50M dead ones\n\n-- ...40 minutes of other work, still inside the transaction...\n\nCOMMIT;",
+      "bad": [
+        2,
+        4,
+        5,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "AuditReviewJob.cs",
+      "lang": "cs",
+      "caption": "after: small batches, only rows that need it, each statement commits on its own",
+      "source": "const int batch = 10_000;\nint touched;\ndo\n{\n    touched = await db.Database.ExecuteSqlInterpolatedAsync($\"\"\"\n        UPDATE audit_log SET reviewed_at = now()\n        WHERE id IN (SELECT id FROM audit_log\n                     WHERE reviewed_at IS NULL\n                     ORDER BY id LIMIT {batch})\n        \"\"\", ct);\n    await Task.Delay(TimeSpan.FromMilliseconds(200), ct);\n} while (touched == batch);",
+      "bad": [],
+      "good": [
+        1,
+        5,
+        9,
+        11,
+        12
+      ]
+    },
+    {
+      "file": "tune_audit_log.sql",
+      "lang": "sql",
+      "caption": "after: leave room for HOT updates, vacuum earlier, stop forgotten sessions (fillfactor applies to new pages; the role setting applies to new sessions)",
+      "source": "-- leave 15% free in each page so updates can stay HOT\nALTER TABLE audit_log SET (fillfactor = 85);\n\n-- vacuum at ~1% dead rows instead of the default 20%\nALTER TABLE audit_log SET (\n    autovacuum_vacuum_scale_factor = 0.01,\n    autovacuum_vacuum_threshold = 10000\n);\n\n-- end forgotten sessions before they pin the cleanup horizon\nALTER ROLE app_user SET idle_in_transaction_session_timeout = '5min';",
+      "bad": [],
+      "good": [
+        2,
+        5,
+        6,
+        7,
+        8,
+        11
+      ]
+    },
+    {
+      "file": "bloat_check.sql",
+      "lang": "sql",
+      "caption": "diagnose: which tables are full of dead rows, and who is holding the horizon back",
+      "source": "-- which tables are drowning in dead rows?\nSELECT relname, n_live_tup, n_dead_tup,\n       round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0), 1) AS dead_pct,\n       n_tup_hot_upd, n_tup_upd, last_autovacuum\nFROM pg_stat_user_tables\nORDER BY n_dead_tup DESC\nLIMIT 10;\n\n-- who is holding the cleanup horizon back?\nSELECT pid, state, now() - xact_start AS xact_age,\n       backend_xmin, left(query, 60) AS last_query\nFROM pg_stat_activity\nWHERE xact_start IS NOT NULL\nORDER BY xact_start\nLIMIT 5;",
+      "bad": [],
+      "good": []
+    }
+  ],
+  "soundbite": "A stable row count with a growing file means dead tuples are piling up faster than VACUUM can reclaim them, usually from heavy UPDATEs, lazy autovacuum thresholds, or a long-running or idle-in-transaction session pinning the cleanup horizon. I'd check n_dead_tup and last_autovacuum in pg_stat_user_tables and old xact_start in pg_stat_activity, fix the cause, and only then reach for pg_repack or VACUUM FULL."
+}

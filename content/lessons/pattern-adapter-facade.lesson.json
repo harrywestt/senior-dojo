@@ -1,0 +1,79 @@
+{
+  "oneLiner": "Own the interface and rent the vendor: define a port in your own words, translate at the edge in an adapter, and never let their data model into your domain.",
+  "onTheJob": [
+    {
+      "title": "The vendor's status names are all over your UI",
+      "story": "Your booking screens show linked support tickets from a Jira-like API. Six components check strings like 'indeterminate' and 'done' straight from the vendor's JSON. A big customer is on a Linear-like tool, and now forty places need an if/else for a second vendor's vocabulary."
+    },
+    {
+      "title": "Swapping email providers should take a day, not two sprints",
+      "story": "Finance wants to leave the current email provider by month end because of a price rise. You grep and find the vendor SDK imported in 14 files, template ids hard-coded in constants, and tests that stub raw JSON. Business code knows exactly how this vendor works, so the swap touches everything."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**The problem, in one picture.** You land in London with a Spanish plug. The wall socket won't change. Your plug won't change. So you buy a small adapter that sits between them. Code has the same problem. Your code wants data in one shape, and a vendor's API hands you another.\n\n**Port.** A port is an interface that you own, named in your business's words. (An interface is a list of methods a class promises to have.) For example, `IGuestNotifier` with one method, `SendBookingConfirmationAsync`. It says nothing about which email company sits behind it. Think of it as the socket on your wall, shaped by you.\n\n**Adapter.** An adapter is a small class that implements your port and calls the vendor inside. It translates in one direction on the way in, and back again on the way out. Here is what that looks like for an email vendor:\n\n| Our side (the port) | Vendor side (inside the adapter) |\n|---|---|\n| `GuestEmail = \"ana@example.com\"` | `personalizations[0].to[0].email = \"ana@example.com\"` |\n| `Reference = \"BK-1042\"` | `dynamic_template_data.ref_no = \"BK-1042\"` |\n| method returns normally | HTTP status 202 |\n| throws `NotificationFailedException` | any other HTTP status |\n\nNobody outside the adapter ever sees the right-hand column.\n\n**Facade.** This is a different problem. The plug fits, but there are too many sockets. Picture a hotel with twenty departments. You don't phone the kitchen, then the taxi firm, then housekeeping. You tell the concierge 'dinner at 8, taxi at 7.30' and they make the calls. A facade is one simple method that hides several calls behind it. `CheckoutAsync(cart)` might reserve stock, charge the card and issue a receipt, and the caller just sees one call.\n\nThe difference is this. An adapter changes the *shape* of one thing. A facade reduces *how many things* you need to know about.\n\n**Anti-corruption layer.** Sometimes the difference is meaning, not shape. Say a ticketing vendor has statuses that don't match how your business talks:\n\n| Vendor says | Our domain says |\n|---|---|\n| In Progress | Active |\n| Backlog | Queued |\n| Done | Closed (resolved) |\n| Won't Do | Closed (dismissed) |\n\nAn adapter that translates *meaning* like this is called an anti-corruption layer, or ACL. The idea comes from domain-driven design. It protects your ubiquitous language, which is the shared vocabulary your team and your code use for the business. The vendor's model stays outside, so it can't corrupt yours."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Ports and adapters.** This is the naming you'll hear in architecture talks (also called hexagonal architecture). The port lives in your core, next to the business code. The adapter lives at the edge, in your infrastructure project, and depends on the core. The core never depends on the adapter. That is why swapping vendors can't ripple inward.\n\nIn a .NET app the wiring is one line per port:\n\n```csharp\nbuilder.Services.AddHttpClient<MailVendorClient>();\nbuilder.Services.AddScoped<IGuestNotifier, MailVendorGuestNotifier>();\n```\n\nChange vendors and you write a new adapter, then change the second line.\n\n**Shape the port by what you need.** Don't copy the vendor's methods. Ask what your business wants to say. `SendBookingConfirmationAsync(BookingConfirmation)` is a good port. `PostToMailApiAsync(MailRequest)` is a vendor wearing a costume.\n\n**The adapter owns translation both ways.** It maps your types to theirs. It maps their response back into your types. It also maps their failures into yours: a 429 or a 5xx becomes your own `NotificationFailedException` or a result type. Callers then never learn what an HTTP status code is.\n\n**Where the ACL fits.** Every ACL is an adapter. Not every adapter is an ACL. Rename-and-reshape is a plain adapter. Once you're converting vendor concepts into your domain concepts (statuses, IDs, lifecycles), you're in ACL territory. Unknown values need a decision there. Map an unrecognised vendor status to an explicit `Unknown`, log it, and carry on. Don't throw, and don't pass the raw string through.\n\n**A facade looks like this:**\n\n```csharp\npublic sealed class CheckoutFacade(IStock stock, IPayments payments, IReceipts receipts)\n{\n    public async Task<Receipt> CheckoutAsync(Cart cart, CancellationToken ct)\n    {\n        await stock.ReserveAsync(cart.Lines, ct);\n        var payment = await payments.ChargeAsync(cart.Total, ct);\n        return await receipts.IssueAsync(cart, payment, ct);\n    }\n}\n```\n\nIt coordinates and does nothing else. The real rules stay in the services it calls.\n\n**Testing through the port.** Write a fake: a tiny working class that implements the port and records what it was given. Business tests use the fake. They assert on your types, like 'a confirmation went to ana@example.com'.\n\nThe alternative is mocking HTTP, where every test stubs the vendor's JSON. Those tests break whenever the vendor changes its wire format, even if your behaviour didn't change. They also teach nobody anything about your business.\n\nThe adapter still needs its own tests. Run them against recorded vendor responses, or the vendor's sandbox, so you know the translation is right. That is a handful of tests in one place, not hundreds scattered everywhere."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say 'wrap it':**\n\n- Vendor type names (`MailVendorSendRequest`, `JiraIssue`) appear in domain code, controllers or React components.\n- The vendor SDK is referenced in more than one project, or imported in many files.\n- Someone says 'what if we move to another provider?' and the honest answer is 'a sprint or two'.\n- Tests stub HTTP handlers with big JSON blobs.\n- The same four calls happen in the same order in six places. That's a facade waiting to be written.\n\n**When a simpler thing is enough.** If the call is trivial, stable and used in one place, a thin wrapper class with your own method name and return type is plenty. You don't need a full port, a folder structure and a fake for a single call that reads a feature flag. Also, don't wrap things that are already abstractions you chose to depend on. Wrapping `DbContext` in a generic repository by reflex mostly adds a layer with no new meaning.\n\nA good rule of thumb is to wrap what you don't own and what speaks a different language from yours.\n\n**What seniors argue about:**\n\n- **One adapter only: is that speculative?** The usual answer is that the fake in your tests is the second implementation. The port already pays for itself.\n- **Lowest common denominator.** If vendor A can schedule sends and vendor B can't, does the port expose scheduling? Keep the port to what your business needs. Put vendor-only features behind a separate, optional port rather than polluting the main one.\n- **Facade or god object?** A facade has a narrow job and delegates. Once it has its own rules, state and ten unrelated methods, it has become a god object (one class that knows and does everything). Split it by use case."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking platform sends confirmation, reminder and cancellation emails through one provider. The provider announces the end of its v3 API in six months. Nobody panics until someone counts: the SDK is referenced in 14 files, template ids sit in constants next to business logic, and the vendor's response type is checked in three controllers.\n\nThe team does the boring thing first. They define `IGuestNotifier` with three methods in the application layer, named after what the business does: confirm, remind, cancel. They write one adapter around the existing vendor and move all 14 call sites onto the port, with no behaviour change. Tests switch from stubbed JSON to a `FakeGuestNotifier`, and the suite gets shorter.\n\nThen the migration is small. They write a second adapter for the new provider, and a config flag chooses which one a tenant gets. They roll it out to 5% of tenants, watch delivery and bounce metrics, and move everyone over in two weeks. Business code is not touched.\n\nThe same team later builds ticket linking for Jira-like and Linear-like tools. This time they start with an ACL. The port exposes `Ticket` with an `Active`, `Queued`, `Closed` or `Unknown` status, and each adapter translates its vendor's state names into those. Unknown vendor states are mapped to `Unknown` and logged. When a customer renames a status in their own workflow, a dashboard shows a warning instead of a crash."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Leaking vendor DTOs through the adapter.** (A DTO is a plain object that carries data across a boundary.) If a port returns `MailVendorResponse`, takes a vendor enum, or hands back a `JsonElement`, you have an adapter in name only. A quick test: could you delete the vendor package reference from your domain project and still compile? If not, something leaked.\n- **A facade that becomes a god object.** It starts as `CheckoutAsync`. Then it gains pricing rules, retry policy and email sending, and everything depends on it. Keep facades thin: they coordinate and delegate. Rules belong in the services behind them.\n- **A port that mirrors the vendor one-to-one.** If every method just renames a vendor endpoint, you've added a layer and removed no coupling. Design the port from your use cases instead.\n- **Leaking vendor failures.** HTTP status codes, vendor exception types and vendor error codes should be translated into your own errors at the adapter.\n- **Business logic in the adapter.** The adapter translates and calls. If it decides who gets an email or whether a ticket counts as overdue, that rule is now hidden in infrastructure.\n- **One fat `IEmailService` with 30 methods.** Split ports by what callers need. Small ports are easier to fake and easier to keep honest.\n- **A fake that drifts from reality.** If the adapter isn't tested against real or recorded vendor behaviour, your fake can go on happily passing tests for something production no longer does."
+    }
+  ],
+  "code": [
+    {
+      "file": "BookingConfirmationService.cs",
+      "lang": "cs",
+      "caption": "before: business code builds the vendor's request and knows its status codes",
+      "source": "public class BookingConfirmationService(MailVendorClient mail)\n{\n    public async Task SendAsync(Booking booking, CancellationToken ct)\n    {\n        var request = new MailVendorSendRequest\n        {\n            Personalizations = [new() { To = [new() { Email = booking.GuestEmail }] }],\n            TemplateId = \"d-8f3a91\",\n            DynamicTemplateData = new { ref_no = booking.Reference }\n        };\n        var response = await mail.PostAsync(request, ct);\n        if (response.StatusCode != 202)\n            throw new InvalidOperationException($\"Mail vendor said {response.StatusCode}\");\n    }\n}",
+      "bad": [
+        1,
+        5,
+        7,
+        8,
+        9,
+        12
+      ],
+      "good": []
+    },
+    {
+      "file": "GuestNotifier.cs",
+      "lang": "cs",
+      "caption": "after: a port in our words, and one adapter that is the only code that knows the vendor",
+      "source": "public interface IGuestNotifier\n{\n    Task SendBookingConfirmationAsync(BookingConfirmation m, CancellationToken ct);\n}\npublic sealed class MailVendorGuestNotifier(MailVendorClient mail) : IGuestNotifier\n{\n    public async Task SendBookingConfirmationAsync(BookingConfirmation m, CancellationToken ct)\n    {\n        var request = new MailVendorSendRequest\n        {\n            Personalizations = [new() { To = [new() { Email = m.GuestEmail }] }],\n            TemplateId = \"d-8f3a91\",\n            DynamicTemplateData = new { ref_no = m.Reference }\n        };\n        var response = await mail.PostAsync(request, ct);\n        if (response.StatusCode != 202) throw new NotificationFailedException(m.Reference);\n    }\n}",
+      "bad": [],
+      "good": [
+        1,
+        3,
+        5,
+        16
+      ]
+    },
+    {
+      "file": "BookingConfirmationTests.cs",
+      "lang": "cs",
+      "caption": "after: tests use a fake of the port, with no HTTP and no vendor JSON",
+      "source": "public sealed class FakeGuestNotifier : IGuestNotifier\n{\n    public List<BookingConfirmation> Sent { get; } = [];\n    public Task SendBookingConfirmationAsync(BookingConfirmation m, CancellationToken ct)\n    {\n        Sent.Add(m);\n        return Task.CompletedTask;\n    }\n}\n\n[Fact]\npublic async Task Confirms_booking_to_the_guest()\n{\n    var fake = new FakeGuestNotifier();\n    await new BookingConfirmationService(fake).SendAsync(TestData.Booking(), default);\n    Assert.Equal(\"ana@example.com\", fake.Sent.Single().GuestEmail);\n}",
+      "bad": [],
+      "good": [
+        3,
+        6,
+        14,
+        16
+      ]
+    }
+  ],
+  "soundbite": "I define a port in my own domain language, then write an adapter that translates the vendor's shapes, statuses and errors at the edge, so their model never crosses into my domain. Tests run against a fake of that port, and the adapter alone gets contract-tested against real or recorded responses."
+}

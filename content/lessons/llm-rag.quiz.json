@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Misfiled Librarian",
+    "taunt": "Ask me anything. I'll hand you a page, confidently. I never promised it was yours."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Small customers say the questionnaire assistant keeps answering 'I couldn't find this in your policies', even though the policy is uploaded and indexed. Large customers are fine. Click the line that puts the tenant boundary in the wrong place.",
+      "code": {
+        "file": "Retrieval/ChunkSearch.cs",
+        "lang": "cs",
+        "source": "var queryVec = new Vector(await embedder.EmbedAsync(question, ct));\n\nvar candidates = await db.Chunks\n    .OrderBy(c => c.Embedding.CosineDistance(queryVec))\n    .Take(20)\n    .ToListAsync(ct);\n\nvar top = candidates\n    .Where(c => c.TenantId == tenantId)\n    .Take(5)\n    .ToList();\n\nreturn top;"
+      },
+      "answerLine": 9,
+      "explanation": "The database returns the 20 nearest chunks across every tenant. Only after that does line 9 keep the ones that belong to this customer. A large tenant owns lots of the corpus, so some of its chunks usually make the top 20. A small tenant often has none in there, so it gets nothing back. It also means other tenants' text is pulled into your process on every request, one refactor away from a leak. Put the Where before the OrderBy so Postgres only ranks this tenant's rows: filter first, then rank by similarity, never the reverse."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "The RAG feature gives confident wrong answers on about 15% of security questions. You have a day to fix it. What do you do first?",
+      "options": [
+        "Swap to a larger model and add 'answer only from the provided context' to the prompt",
+        "Raise k from 5 to 30 so the right passage is more likely to be in the context",
+        "Log the retrieved chunks for the failing questions and check whether the right chunk was in the top k",
+        "Fine-tune the model on the company's policies so it stops guessing"
+      ],
+      "answer": 2,
+      "explanation": "There are two separate places this can break. Either retrieval never found the right passage, or the model had it and ignored or twisted it. Looking at what was retrieved for each failing question tells you which. If the right chunk is missing, fix chunking, search or reranking. If it's there, look at the prompt, the model and faithfulness. Turn those failing questions into a labelled set, and you have recall@k from then on.",
+      "tempting": "A bigger model and a stricter prompt feels like the obvious lever. But if the right passage never reached the model, no model can answer correctly. All you get is a more fluent 'I don't know', or a more convincing wrong answer."
+    },
+    {
+      "type": "order",
+      "prompt": "A user asks a follow-up question in the questionnaire chat. Put the query-time steps in the order they should run.",
+      "items": [
+        "Rewrite the follow-up into a standalone search query using the chat history",
+        "Embed the rewritten query",
+        "Run full-text and vector search inside the tenant, and fuse the two ranked lists",
+        "Rerank the top ~50 fused candidates with a cross-encoder",
+        "Send the best 5–8 chunks to the model, each tagged with its chunk ID",
+        "Check that every citation in the answer points at a chunk that was actually supplied"
+      ],
+      "explanation": "A follow-up like 'what about contractors?' is useless as a search, so rewrite it first. Then embed that rewritten text, not the original. Hybrid search is cheap and casts a wide net. Reranking is more expensive and more accurate, so it only runs on that shortlist. The model sees a small, tagged set, which makes citations possible. Checking the citations last catches IDs the model invented and answers with no support."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each retrieval symptom to the fix you'd reach for first.",
+      "pairs": [
+        {
+          "left": "Searching 'SOC 2 CC6.1' returns general access-control prose, not the control itself",
+          "right": "Hybrid search: add full-text (BM25-style) matching alongside vectors"
+        },
+        {
+          "left": "The right chunk is usually in the top 50 but sits around position 30",
+          "right": "Rerank the candidates with a cross-encoder"
+        },
+        {
+          "left": "A retrieved chunk reads 'As described above, it must be rotated every 90 days'",
+          "right": "Prepend the document title and heading path to each chunk"
+        },
+        {
+          "left": "'And for third parties?' retrieves nothing useful on the second turn",
+          "right": "Rewrite the query into a standalone question using the chat history"
+        }
+      ],
+      "explanation": "Embeddings capture meaning but blur exact identifiers. Control IDs, product names and error codes need keyword matching, so use hybrid search. If the answer is found but ranked too low, that's an ordering problem, and a reranker scores each query and chunk pair together. A chunk that says 'it' or 'the above' has lost its context, so put the context back at ingestion time. A follow-up question only makes sense with the conversation, so rewrite it before you search."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're reviewing the chunker for customers' policy PDFs. Retrieval is weak on questions about specific controls. Which changes would genuinely improve retrieval? Select all that apply.",
+      "code": {
+        "file": "Ingestion/PolicyChunker.cs",
+        "lang": "cs",
+        "source": "public static IEnumerable<Chunk> ChunkDocument(PolicyDocument doc)\n{\n    var text = doc.PlainText; // headings and tables flattened to text\n    const int size = 2000;\n\n    for (var i = 0; i < text.Length; i += size)\n    {\n        var len = Math.Min(size, text.Length - i);\n        yield return new Chunk(doc.Id, text.Substring(i, len));\n    }\n}"
+      },
+      "options": [
+        "Raise size to 8,000 characters so a policy section is never split",
+        "Split on headings first, and only size-limit within a section",
+        "Lower-case the text and strip punctuation before embedding",
+        "Prepend the document title and heading path to each chunk's text",
+        "Keep each table in one chunk, or repeat its header row in every piece",
+        "Overlap neighbouring chunks by roughly 10–15%"
+      ],
+      "answers": [
+        1,
+        3,
+        4,
+        5
+      ],
+      "explanation": "Right now chunks are cut at arbitrary character counts. Sentences break mid-way, table rows lose their column headers, and nothing tells a chunk which policy or section it came from. Splitting on headings, adding a context header, keeping tables readable and overlapping the edges all fix that. Huge chunks blur several topics into one embedding and spend your context budget. Stripping punctuation throws away signal that modern embedding models use."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "chunks has 2M rows across 400 tenants. This tenant owns 3,000 of them. pgvector 0.7, hnsw.ef_search left at its default of 40, and no index on tenant_id. What do you expect?",
+      "code": {
+        "file": "db/retrieval.sql",
+        "lang": "sql",
+        "source": "CREATE INDEX chunks_embedding_hnsw\n  ON chunks USING hnsw (embedding vector_cosine_ops);\n\nSELECT id, document_id, content\nFROM chunks\nWHERE tenant_id = $1\nORDER BY embedding <=> $2\nLIMIT 10;"
+      },
+      "options": [
+        "The 10 nearest chunks from this tenant: the WHERE runs first, so the index searches only its rows",
+        "Often fewer than 10 rows, sometimes zero: the index finds ~40 nearest overall, then the filter drops most",
+        "An error: an HNSW index can't be used in a query that also has a WHERE clause",
+        "Other tenants' rows fill the gap whenever this tenant has fewer than 10 good matches"
+      ],
+      "answer": 1,
+      "explanation": "Writing the WHERE in SQL is necessary, but it isn't enough. The HNSW scan only gathers about ef_search candidates from the whole table. The tenant filter runs on that small set afterwards, so a tenant with 0.15% of the rows rarely has 10 of them left. To get the tenant's real top 10, you can turn on iterative index scans (hnsw.iterative_scan, pgvector 0.8+), partition or use partial indexes per large tenant, or add a btree index on tenant_id so small tenants get an exact scan. Then check with EXPLAIN ANALYZE.",
+      "tempting": "It reads like the database filters first, because that's what the SQL says. But an approximate vector index decides which rows it visits before the filter runs. That's why filtered vector search needs a deliberate plan."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Design RAG for answering security questionnaires from a company's policies and evidence (policy PDFs, SOC 2 reports, screenshots with captions). Cover: ingestion, chunking, schema (pgvector DDL), the retrieval query with its tenant filter, reranking, the citation format, and two retrieval metrics with how you'd measure them. Be concrete. Write real DDL and a real query, not just prose.",
+    "starter": "## Ingestion\n- Sources and parsing:\n- Versioning / re-ingest / deletion:\n\n## Chunking\n- Strategy:\n- Context header:\n- Tables:\n- Metadata:\n\n## Schema\n```sql\nCREATE EXTENSION IF NOT EXISTS vector;\n\nCREATE TABLE chunks (\n  -- \n);\n```\n\n## Retrieval query (tenant-filtered, hybrid)\n```sql\n\n```\n\n## Reranking\n\n## Citation format\n\n## Retrieval metrics\n1.\n2.\n",
+    "rubric": [
+      "Ingestion: structure-preserving parsing, document versions, re-ingest on change and removal of deleted docs (3)",
+      "Chunking: heading-aware splits, overlap, title/heading-path header, tables kept readable, useful metadata (3)",
+      "Schema: tenant_id, document/version/section columns, vector(n), HNSW cosine index, tsvector with GIN, tenant index (4)",
+      "Retrieval: tenant filter inside both vector and full-text searches, fused results (e.g. RRF), and filtered-HNSW recall handled (4)",
+      "Reranking: cross-encoder over a ~50-candidate shortlist, keep top 5–8, a score threshold for 'no evidence found' (2)",
+      "Citations: chunk ID plus document, version and section, validated against the chunks actually supplied (2)",
+      "Metrics: recall@k and MRR on a labelled question set, measured separately from answer faithfulness (2)"
+    ],
+    "max": 20
+  }
+}

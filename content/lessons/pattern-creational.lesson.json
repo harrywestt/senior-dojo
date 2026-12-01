@@ -1,0 +1,71 @@
+{
+  "oneLiner": "Put object creation in one deliberate place, so callers say what they need rather than how to assemble it, and invalid objects never get built in the first place.",
+  "onTheJob": [
+    {
+      "title": "Twenty lines of setup per test",
+      "story": "You add a required `Owner` to the `Control` aggregate, and 140 tests stop compiling because each one calls the constructor by hand. Most of those tests care about one field, such as the last review date. The other nineteen lines are noise that hides what the test is actually checking."
+    },
+    {
+      "title": "The right API client per integration and environment",
+      "story": "A tenant moves from Stripe sandbox to Stripe live. Somewhere a `new HttpClient()` still points at the sandbox URL, and a webhook verifier for the old provider is still wired in. Nobody can say where clients get created, because they get created everywhere."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**Plain `new`.** `new Control(\"A.5.1\", owner)` runs a constructor and hands you an object. That's fine when the caller knows exactly which class it wants and has every value to hand. It starts to hurt in two cases: the caller doesn't know the class until runtime, or building a valid object needs ten values the caller doesn't care about.\n\n**Invariant.** An invariant is a rule that must always be true about an object, such as \"every control has an owner\". If any code can `new` up the object with any values, any code can break the rule.\n\n**Simple Factory.** This is one method, usually static with a `switch`, that takes a value and returns the right object. The caller asks for \"a runner for this check type\" and never names a class. In car-factory terms, it's the order desk that reads the model name and sends you to the right line.\n\n| checkType | what comes back |\n|---|---|\n| Manual | ManualCheckRunner |\n| AwsConfig | AwsConfigCheckRunner |\n| Unknown | exception |\n\n**Factory Method.** A base class does the shared work but leaves one step, \"create the thing\", as an abstract method. Each subclass overrides that step. The subclass decides what gets created, and the base class never names it. Each assembly line runs the same process but bolts on its own engine.\n\n```cs\nabstract class CheckJob {\n    protected abstract ICheckRunner CreateRunner(); // subclass decides\n    public Task RunAsync(Control c) => CreateRunner().RunAsync(c);\n}\n```\n\n**Abstract Factory.** This is an interface with several create methods. Their results are meant to work together, which makes them a family. You write one implementation per family, so you can't fit an estate body to a saloon chassis.\n\n| factory | client | webhook verifier |\n|---|---|---|\n| StripeKit | StripeClient | StripeSignatureVerifier |\n| AdyenKit | AdyenClient | AdyenHmacVerifier |\n\n**Builder.** A builder is an object you configure step by step. When you're done, you call `Build()` once to get the finished thing. It holds sensible defaults, so you only state what differs. Think of the car configurator: you pick the colour, and everything else stays standard.\n\n| calls | result |\n|---|---|\n| `new ControlBuilder().Build()` | code A.5.1, manual, reviewed 7 days ago |\n| `.Automated().Build()` | code A.5.1, AwsConfig, reviewed 7 days ago |\n\n**Immutability.** An immutable object can't change after it's built. In C#, that usually means a `record` or `init`-only properties. The builder is mutable while you configure it. The product is not.\n\n**Dependency injection (DI).** With DI, a class doesn't create its own collaborators. It lists them in its constructor, and a container supplies them. In .NET that container is `IServiceProvider`. The container is itself a factory, just a very general one."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Protect invariants with a static `Create`.** Make the entity's constructor private. EF Core can still use it when loading rows. Everyone else goes through one door that checks the rules:\n\n```cs\npublic static Control Create(string code, User owner, CheckType type,\n    Frequency frequency, DateTimeOffset? lastReviewedAt = null)\n{\n    ArgumentException.ThrowIfNullOrWhiteSpace(code);\n    ArgumentNullException.ThrowIfNull(owner);\n    return new Control(Guid.CreateVersion7(), code, owner, type, frequency, lastReviewedAt);\n}\n```\n\nThis beats a public constructor because it has a name, it can return a different subtype, and it can refuse to build.\n\n**Builders sit on top of `Create`.** A test-data builder holds defaults in private fields. It exposes fluent methods that each set one thing and `return this`. `Build()` then calls `Control.Create`. That means the builder can never produce an object the domain would reject. Tests read as `new ControlBuilder().Automated().Build()`, and adding a required field means changing one default rather than 140 tests.\n\n**Let DI be the factory when it can.** For \"the right `ICheckRunner` for this check type\", register each runner, then write a small factory over the container:\n\n```cs\npublic sealed class CheckRunnerFactory(IServiceProvider sp) : ICheckRunnerFactory\n{\n    public ICheckRunner For(CheckType type) =>\n        sp.GetRequiredKeyedService<ICheckRunner>(type);\n}\n// services.AddKeyedScoped<ICheckRunner, AwsConfigCheckRunner>(CheckType.AwsConfig);\n```\n\nThe runners still get their own dependencies from DI. The factory only chooses which one you get.\n\n**Other tools in the box:**\n\n- **`ActivatorUtilities.CreateInstance<T>(sp, args)`** builds an object whose constructor needs both services from the container and a value you only have at runtime, such as a tenant ID.\n- **`Func<T>` factories.** You inject a function that creates on demand. The built-in container doesn't generate these for you, so you register one yourself: `services.AddSingleton<Func<CheckType, ICheckRunner>>(sp => t => ...)`.\n- **`IHttpClientFactory`.** You configure named or typed clients once, with base address and headers per integration. The factory pools the underlying connection handlers. That avoids running out of sockets and keeps up with DNS changes, both of which `new HttpClient()` gets wrong."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say reach for a creational pattern:**\n\n- The same `switch` on a type or provider name shows up in three places.\n- Tests spend more lines on setup than on the act and the assert.\n- Two objects must always match, such as client and verifier, or sandbox and live, and nothing stops you mixing them.\n- An entity can be created in an invalid state because its constructor is public.\n\n**The simpler thing that's often enough:**\n\n- If there is one implementation, inject it. No factory.\n- If an object has three fields, `new` or an object initialiser is fine. A builder for a three-field record is ceremony.\n- For test data on records, a `with` expression off one valid default often does the job: `Defaults.Control with { Code = \"A.9\" }`.\n- Factory Method relies on inheritance, which makes it rare in modern .NET. Injecting a factory or a strategy (an interchangeable object passed in to do one job) is usually cleaner.\n\n**What seniors argue about:**\n\n- **Injecting `IServiceProvider` directly.** Inside a small factory class it's fine. Scattered through business code, it becomes a service locator: dependencies are hidden, and missing registrations only show up at runtime.\n- **Builders vs object mothers vs AutoFixture.** An object mother is a static class of ready-made objects like `Controls.Overdue()`. Mothers multiply into `OverdueAutomatedOwnedByAdmin()`. Random generators hide which value matters. Builders make the relevant value visible.\n- **Abstract Factory overhead.** It's worth it when families genuinely vary together. For one family plus a mock, it's overkill."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B bookings platform takes payments through Stripe for most tenants and Adyen for a few enterprise ones. Each tenant also has a sandbox and a live environment.\n\nThe first version had `if (tenant.Provider == \"stripe\")` in the checkout handler, the refund handler and the webhook endpoint. One day a refund for an Adyen tenant went out through the Stripe client. The code compiled, the call failed, and finance found it a week later.\n\nThe fix was an Abstract Factory. `IPaymentKit` exposes `Client`, `WebhookVerifier` and `Mapper`, with `StripeKit` and `AdyenKit` as implementations, each registered as a keyed service. A small `PaymentKitResolver` picks the kit from the tenant's settings once per request. After that, handlers only ever hold a kit, so they can't mix a Stripe verifier with an Adyen client.\n\nThe HTTP side uses `IHttpClientFactory`. The team registered typed clients for `StripeClient` and `AdyenClient`. Base URLs and API keys come from configuration per environment, loaded from AWS Secrets Manager. Switching a tenant from sandbox to live is now a settings change, not a code hunt.\n\nOn the test side, `PaymentBuilder` and `BookingBuilder` default to a valid paid booking. A refund test reads `new BookingBuilder().PaidWith(Provider.Adyen).Build()`. When `Booking` later gained a required `Currency`, one default changed and the suite stayed green."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **A factory that's just `new` with extra steps.** `UserFactory.Create(name, email)` returning `new User(name, email)` adds an interface, a class and a registration but protects nothing. A factory earns its place by choosing a type, hiding complex wiring, or enforcing a rule.\n- **Builders that let invalid objects escape.** If `Build()` calls the public constructor and skips `Create`, or if the builder exposes the half-built object through a property, tests will happily pass with states production rejects. Always build through the domain's own door.\n- **Builders that return the product mid-chain.** If `WithCode()` returns the `Control` rather than the builder, callers can mutate the result afterwards. Fluent methods return the builder. Only `Build()` returns the product.\n- **Shared mutable builders.** A static builder instance reused across tests leaks one test's overrides into the next. Create a fresh builder in every test.\n- **Hidden test intent.** If a builder's defaults secretly make the control overdue, a test that never mentions overdue still depends on it. Defaults should be boring and valid. Anything a test asserts on, the test should set explicitly.\n- **Service locator creep.** `IServiceProvider` belongs in a factory class or composition root (the one place where the app wires its objects together), not in a handler's constructor.\n- **`new HttpClient()` per call.** It looks harmless, but under load it exhausts sockets. Use `IHttpClientFactory`."
+    }
+  ],
+  "code": [
+    {
+      "file": "ControlTests.cs",
+      "lang": "cs",
+      "caption": "before: the one line that matters (line 10) is buried in setup",
+      "source": "[Fact]\npublic void Control_not_reviewed_for_four_months_is_overdue()\n{\n    var owner = new User(Guid.NewGuid(), \"owner@example.test\", Role.Admin);\n    var framework = new Framework(\"ISO27001\", \"2022\");\n    var control = new Control(\n        Guid.NewGuid(), \"A.5.1\", \"Access control policy\", framework,\n        owner, CheckType.Manual, Frequency.Quarterly,\n        status: ControlStatus.Active,\n        lastReviewedAt: DateTimeOffset.UtcNow.AddMonths(-4),\n        createdAt: DateTimeOffset.UtcNow.AddYears(-1));\n    control.AttachEvidence(new Evidence(\"policy.pdf\", owner));\n\n    Assert.True(control.IsOverdue(DateTimeOffset.UtcNow));\n}",
+      "bad": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        11,
+        12
+      ],
+      "good": []
+    },
+    {
+      "file": "ControlBuilder.cs",
+      "lang": "cs",
+      "caption": "after: valid defaults, fluent overrides, built through Control.Create",
+      "source": "public sealed class ControlBuilder\n{\n    private string _code = \"A.5.1\";\n    private User _owner = TestUsers.Admin;\n    private CheckType _checkType = CheckType.Manual;\n    private DateTimeOffset _lastReviewedAt = TestClock.Now.AddDays(-7);\n\n    public ControlBuilder WithCode(string code) { _code = code; return this; }\n    public ControlBuilder OwnedBy(User owner) { _owner = owner; return this; }\n    public ControlBuilder Automated() { _checkType = CheckType.AwsConfig; return this; }\n    public ControlBuilder LastReviewed(TimeSpan ago) { _lastReviewedAt = TestClock.Now - ago; return this; }\n\n    public Control Build() =>\n        Control.Create(_code, _owner, _checkType, Frequency.Quarterly, _lastReviewedAt);\n}\n\n// The test now states only what matters:\nvar control = new ControlBuilder().LastReviewed(TimeSpan.FromDays(120)).Build();",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        5,
+        6,
+        13,
+        14,
+        18
+      ]
+    }
+  ],
+  "soundbite": "I'd introduce test-data builders with boring, valid defaults that build through the entity's own `Create` method, so each test sets only the one or two values it asserts on. A new required field then changes one default instead of every test, and the builder can't hand out an object production would reject."
+}

@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Runaway Delegator",
+    "taunt": "One more step, one more sub-agent, one more call. Nobody's counting the bill, are they?"
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "Product wants 'AI triage' for support tickets. The flow is to classify the ticket as billing, bookings or technical, pull the customer's latest order, and draft a reply that a human edits before sending. Your lead suggests an autonomous agent with tools. What do you build?",
+      "options": [
+        "An agent with classify, lookup-order and draft tools, capped at 10 steps",
+        "An orchestrator agent that delegates to three specialist worker agents, one per category",
+        "A fixed workflow: one classify call, route to a per-category prompt, fetch the order in code, then draft",
+        "A fine-tuned model that classifies, looks up and drafts in a single call"
+      ],
+      "answer": 2,
+      "explanation": "You already know every step and the order they run in. When the steps are known up front, write them down as code and only call the model where you need language. Here that means a classify call, a routing switch, a plain database query for the order, and a draft call. This version is cheap and predictable. You can test each step on its own, and a failure points to one specific step. (That's a workflow: routing plus prompt chaining.) An agent earns its cost only when the model genuinely has to decide what to do next.",
+      "tempting": "The capped agent feels safe because the step limit contains the damage. But it pays for the model to rediscover the same three steps on every ticket. It sometimes skips the lookup or loops on it, and its traces are harder to test. A cap limits the cost of an agent. It doesn't justify using one."
+    },
+    {
+      "type": "spot",
+      "prompt": "MaxSteps is 20, yet traces show runs doing 160+ steps and only stopping when they've burned the full $5. Click the line that causes it.",
+      "code": {
+        "file": "Agents/AgentRunner.cs",
+        "lang": "cs",
+        "source": "var messages = new List<ChatMessage> { ChatMessage.User(goal) };\nvar budget = new CostBudget(maxUsd: 5m);\nvar steps = 0;\nwhile (steps < MaxSteps || budget.RemainingUsd > 0)\n{\n    var reply = await _llm.CompleteAsync(messages, _tools.Definitions, ct);\n    budget.Record(reply.Usage);\n    messages.Add(reply.ToAssistantMessage());\n    if (reply.ToolCalls.Count == 0) return reply.Text;\n    foreach (var call in reply.ToolCalls)\n        messages.Add(await _tools.InvokeAsync(call, ct));\n    steps++;\n}\nthrow new AgentBudgetExceededException(steps, budget.SpentUsd);"
+      },
+      "answerLine": 4,
+      "explanation": "Both limits are there, but the || joins them so the loop keeps going while either one still has room. Once steps reaches 20, the left side is false. The money is still under $5, so the right side is true, and the loop carries on until the cash runs out. Every budget is a ceiling, so the loop should stop when any one of them is hit: steps < MaxSteps && budget.RemainingUsd > 0. Add a wall-clock deadline as well, through the CancellationToken. With &&, the first limit reached wins."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're giving a bookings-assistant agent these tools. Which calls should pause the run for human approval before they execute? Select all that apply.",
+      "code": {
+        "file": "Agents/BookingAgentSetup.cs",
+        "lang": "cs",
+        "source": "var tools = new ToolRegistry()\n    .Add(\"search_availability\", SearchAvailabilityAsync)\n    .Add(\"get_booking\", GetBookingAsync)\n    .Add(\"draft_customer_reply\", DraftReplyAsync)\n    .Add(\"send_customer_email\", SendCustomerEmailAsync)\n    .Add(\"cancel_booking\", CancelBookingAsync)\n    .Add(\"issue_refund\", IssueRefundAsync);\n\nservices.AddSingleton(tools);"
+      },
+      "options": [
+        "cancel_booking",
+        "get_booking",
+        "send_customer_email",
+        "issue_refund",
+        "draft_customer_reply",
+        "search_availability"
+      ],
+      "answers": [
+        0,
+        2,
+        3
+      ],
+      "explanation": "Ask one question about each tool: if the model gets it wrong, can you undo it quietly? Reads and drafts are safe. A bad search or a bad draft only costs you a retry. Cancelling a booking can release a slot someone else then takes. A refund moves real money. An email lands in a customer's inbox, and you can't unsend it. Those three are irreversible, or visible outside your system. Gate them: the agent proposes the action, the run parks, and a human approves before the tool fires. (That's a human-in-the-loop gate.) Enforce the gate in the tool layer, not in the prompt, because the model can't be trusted to ask permission."
+    },
+    {
+      "type": "order",
+      "prompt": "A spec-writing agent runs async on ECS workers fed by SQS, and it needs approval before publishing. Put these in the order they happen.",
+      "items": [
+        "API writes a run record with status Queued and puts a message on SQS",
+        "Worker receives the message and loads the run's saved state and message history",
+        "Worker executes one step and stores its trace: tool, tokens, cost, latency",
+        "Agent proposes publishing; the run is saved as AwaitingApproval with a 48-hour deadline and the worker exits",
+        "Approver signs off in the UI, which enqueues a resume message for the run",
+        "Worker reloads the last checkpoint and continues the loop from the next step"
+      ],
+      "explanation": "The run record is created first, so a crash at any point leaves something you can find and retry. Each step loads state, does one thing and saves a checkpoint plus a trace. The trace is how you answer 'why did this run cost £40?' later. When the run hits the gate, it parks: it saves its state and frees the worker, instead of holding a container open while someone is on holiday. The deadline gives you a timeout path, such as escalating or expiring the run. Approval arrives as just another message, and the run resumes from its checkpoint. It doesn't start the run again from scratch."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each feature request to the pattern you'd reach for.",
+      "pairs": [
+        {
+          "left": "An inbound email is a refund, a booking change or a complaint, and each needs a different prompt and tools",
+          "right": "Routing"
+        },
+        {
+          "left": "Check 40 supplier contracts for the same three clauses and combine the findings",
+          "right": "Parallelisation (fan-out, then aggregate)"
+        },
+        {
+          "left": "A research brief where you only learn which sub-questions exist after reading it",
+          "right": "Orchestrator–workers"
+        },
+        {
+          "left": "Release notes must meet a style guide; keep revising until a checker passes them or 3 rounds are up",
+          "right": "Evaluator–optimiser (critic loop)"
+        }
+      ],
+      "explanation": "Routing makes one decision up front and then follows a fixed path. Fan-out does the same job on many independent inputs at once and merges the results. Both are workflows, because you know the shape of the work in advance. Orchestrator–workers is for when the subtasks themselves only appear at run time: a planner model splits the work and hands it to workers. Evaluator–optimiser pairs a writer with a critic, and it needs a clear pass condition plus a round cap. Otherwise the two can bounce drafts back and forth forever."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "A document-review agent fails on long runs with context-length errors. Even before failing, step 30 costs about 12x what step 1 costs. Here's the tool handler. What's the best fix?",
+      "code": {
+        "file": "Agents/Tools/ReadDocumentTool.cs",
+        "lang": "cs",
+        "source": "public async Task<ChatMessage> InvokeAsync(ToolCall call, CancellationToken ct)\n{\n    var key = call.Args.GetString(\"key\");\n    using var obj = await _s3.GetObjectAsync(_bucket, key, ct);\n    using var reader = new StreamReader(obj.ResponseStream);\n    var text = await reader.ReadToEndAsync(ct);\n\n    _logger.LogInformation(\"Read {Key} ({Chars} chars)\", key, text.Length);\n    return ChatMessage.Tool(call.Id, text);\n}"
+      },
+      "options": [
+        "Move to a model with a 1M-token context window",
+        "Save the text to the run's scratchpad and return a short summary plus a handle the agent can re-read",
+        "Lower MaxSteps from 40 to 10 so runs never get long enough to overflow",
+        "Trim the message list to the last 5 messages before every model call"
+      ],
+      "answer": 1,
+      "explanation": "Every model call re-sends the whole conversation. Each 200 KB document is pasted into the history, then paid for again on every later step, so the cost per step keeps rising. Keep big content outside the context. Write it to scratchpad storage (S3 or a row keyed by run ID). Return a summary and a reference, and give the agent a tool to read a specific section when it needs one. Combine that with summarising older turns, and the context stays small while nothing is actually lost.",
+      "tempting": "A bigger window makes the error go away, so it looks like a fix. But you still re-send every document on every step. The bill gets worse, latency rises, and models also get worse at finding details buried in a huge context. Trimming to the last 5 messages is the other trap: it throws away the original goal and earlier decisions, so the agent starts repeating work."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Draw a Mermaid flowchart for a pipeline that turns an interview transcript into a product spec: researcher → writer ⇄ critic → human sign-off. Label every step as WORKFLOW or AGENT. Show the stop conditions on the writer–critic loop and the budgets for the run. Then show where a long-running run parks, what happens when it times out, and how it resumes. Include where per-step state and traces are stored.",
+    "starter": "flowchart TD\n    T[Transcript uploaded] --> Q[(Run record + SQS)]\n    Q --> R[Researcher - ?]\n    R --> W[Writer - ?]\n    W --> C{Critic - ?}\n    C -->|revise| W\n    C -->|pass| H[Human sign-off]\n    H --> P[Spec published]\n    %% TODO: label each node WORKFLOW or AGENT\n    %% TODO: loop exit (pass criteria, max rounds) and run budgets\n    %% TODO: park, timeout and resume paths; checkpoint and trace store",
+    "rubric": [
+      "Researcher, writer, critic and human sign-off are all present and in a sensible order (3)",
+      "Every step is labelled WORKFLOW or AGENT with a defensible choice, e.g. extraction as a fixed step, the writer as the model-driven part (4)",
+      "The writer–critic loop has an explicit exit: pass criteria plus a maximum number of rounds (4)",
+      "Run-level budgets are shown: steps, tokens or cost, and wall-clock time (2)",
+      "Human sign-off is a park point with a timeout path, such as escalate, remind or expire (3)",
+      "Resume reloads a saved checkpoint rather than re-running, and per-step traces are written to a store (4)"
+    ],
+    "max": 20
+  }
+}

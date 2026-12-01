@@ -1,0 +1,128 @@
+{
+  "monster": {
+    "name": "The No-Show Phantom of Gate NULL",
+    "taunt": "Is your passenger on the flight? I don't know. And neither will your WHERE clause."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Customer success says the monthly usage report has stopped listing customers with zero activity. They are the ones churn-risk outreach is for. What's the fix?",
+      "code": {
+        "file": "reports/usage_last_30d.sql",
+        "lang": "sql",
+        "source": "SELECT c.id,\n       c.name,\n       COUNT(e.id) AS events_last_30d\nFROM customers c\nLEFT JOIN usage_events e\n       ON e.customer_id = c.id\nWHERE e.occurred_at >= now() - interval '30 days'\nGROUP BY c.id, c.name\nORDER BY events_last_30d DESC;"
+      },
+      "options": [
+        "Change COUNT(e.id) to COUNT(*) so customers with no events are counted as zero",
+        "Move the occurred_at condition out of WHERE and into the LEFT JOIN's ON clause",
+        "Change the WHERE to (e.occurred_at >= now() - interval '30 days' OR e.occurred_at IS NULL)",
+        "Switch the LEFT JOIN to a FULL OUTER JOIN so unmatched customers are kept"
+      ],
+      "answer": 1,
+      "explanation": "The LEFT JOIN does keep idle customers, with NULLs in every e column. Then WHERE runs. NULL >= anything is 'don't know', and WHERE throws away anything that isn't a clear yes. So those rows vanish, and the query quietly behaves like an inner join. Put the date condition in ON. It then only decides which events get matched. Every customer survives, and COUNT(e.id) returns 0 for the idle ones.",
+      "tempting": "The OR IS NULL patch looks like it works, and it does bring back customers with no events at all. But a customer whose only events are older than 30 days still has matched rows. Those rows fail the date test and aren't NULL, so the customer still disappears. It hides the bug rather than fixing it."
+    },
+    {
+      "type": "spot",
+      "prompt": "This compliance query worked for months. Since a release that lets users save draft evidence with no control attached (evidence.control_id is now nullable), it returns zero rows. Click the line that causes it.",
+      "code": {
+        "file": "queries/controls_missing_evidence.sql",
+        "lang": "sql",
+        "source": "-- Active controls nobody has submitted evidence for\nSELECT ctl.id,\n       ctl.name,\n       ctl.status\nFROM controls ctl\nWHERE ctl.status = 'active'\n  AND ctl.id NOT IN (\n        SELECT ev.control_id\n        FROM evidence ev\n      )\nORDER BY ctl.name;"
+      },
+      "answerLine": 7,
+      "explanation": "x NOT IN (1, 2, NULL) means x <> 1 AND x <> 2 AND x <> NULL. That last comparison is always 'don't know', so the whole condition can never be a clear true. One draft row with a NULL control_id wipes out every result. Use NOT EXISTS (SELECT 1 FROM evidence ev WHERE ev.control_id = ctl.id), which ignores NULLs. You could also add WHERE ev.control_id IS NOT NULL to the subquery, but that guard is easy to lose in a later edit."
+    },
+    {
+      "type": "order",
+      "prompt": "A colleague asks why WHERE events_last_30d > 0 errors with 'column does not exist' but ORDER BY events_last_30d works fine. Put these clauses in the order the database logically evaluates them.",
+      "items": [
+        "FROM and JOIN assemble the combined set of rows",
+        "WHERE discards rows that aren't a clear true",
+        "GROUP BY collapses rows into groups",
+        "HAVING filters the groups",
+        "SELECT evaluates expressions and assigns aliases",
+        "ORDER BY sorts the rows",
+        "LIMIT keeps only the first N rows"
+      ],
+      "explanation": "The alias events_last_30d is created in SELECT. WHERE runs before SELECT, so the alias doesn't exist yet. ORDER BY runs after SELECT, so it can see the alias. To filter on an aggregate, use HAVING COUNT(e.id) > 0, or wrap the query and filter outside it. This order is also why a WHERE condition on an outer-joined table runs after the join has added its NULL rows, and then removes them."
+    },
+    {
+      "type": "multi",
+      "prompt": "You need customers with no invoices at all. invoices.customer_id is nullable, and production contains at least one invoice with customer_id = NULL. Which of these return the correct rows? Select all that apply.",
+      "options": [
+        "WHERE NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)",
+        "WHERE c.id NOT IN (SELECT customer_id FROM invoices)",
+        "LEFT JOIN invoices i ON i.customer_id = c.id WHERE i.id IS NULL",
+        "LEFT JOIN invoices i ON i.customer_id = c.id AND i.status = 'paid' WHERE i.id IS NULL",
+        "WHERE c.id NOT IN (SELECT customer_id FROM invoices WHERE customer_id IS NOT NULL)",
+        "LEFT JOIN invoices i ON i.customer_id = c.id WHERE i.customer_id <> c.id"
+      ],
+      "answers": [
+        0,
+        2,
+        4
+      ],
+      "explanation": "NOT EXISTS ignores NULLs, so it's the safe default. LEFT JOIN … WHERE i.id IS NULL works because i.id is never NULL on a real invoice, so a NULL there can only mean 'no match'. NOT IN works only once the subquery's NULLs are filtered out. Without that filter, one NULL returns zero rows. The 'paid' version answers a different question: it finds customers with no paid invoices, which includes customers who only have drafts. The <> version fails for every customer. Matched rows are equal, so the test is false. Unmatched rows compare against NULL, so the answer is 'don't know'."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each piece of work to the SQL tool that fits it best.",
+      "pairs": [
+        {
+          "left": "Audit trigger must log a change when a nullable phone column goes from NULL to a value, or back",
+          "right": "IS DISTINCT FROM"
+        },
+        {
+          "left": "Bookings export should show 'Unassigned' wherever a booking has no staff member",
+          "right": "COALESCE"
+        },
+        {
+          "left": "Reconcile Stripe payouts against the ledger, showing rows missing from either side",
+          "right": "FULL OUTER JOIN"
+        },
+        {
+          "left": "Build a pricing grid with a row for every plan in every region",
+          "right": "CROSS JOIN"
+        }
+      ],
+      "explanation": "old.phone <> new.phone gives 'don't know' when either side is NULL, so the trigger never fires on that change. IS DISTINCT FROM treats two NULLs as equal and NULL-versus-value as different, which is the behaviour you want. COALESCE picks the first non-NULL value, which is ideal for display defaults. FULL OUTER JOIN keeps unmatched rows from both sides, so gaps show up in either column. CROSS JOIN pairs every row with every row. That's deliberate here, and a disaster when it happens by accident."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "Order 4812 has 3 order lines of £30 each and 2 payments. What does this query return for it?",
+      "code": {
+        "file": "reports/order_summary.sql",
+        "lang": "sql",
+        "source": "SELECT o.id,\n       SUM(l.amount) AS order_total,\n       COUNT(p.id)   AS payment_count\nFROM orders o\nJOIN order_lines l ON l.order_id = o.id\nJOIN payments p    ON p.order_id = o.id\nWHERE o.id = 4812\nGROUP BY o.id;"
+      },
+      "options": [
+        "order_total 90, payment_count 2",
+        "order_total 90, payment_count 6",
+        "order_total 180, payment_count 6",
+        "order_total 270, payment_count 2"
+      ],
+      "answer": 2,
+      "explanation": "Both joins hang off the order, and lines and payments aren't linked to each other. So every line pairs with every payment: 3 × 2 = 6 rows. Each £30 line appears twice, giving a total of 180, and COUNT sees 6 payment rows. This is join fan-out: each extra join can multiply the rows. Fix it by totalling each child table separately, in a subquery or CTE per table, and then joining the totals to orders.",
+      "tempting": "'90 and 6' feels plausible if you think SUM somehow knows which rows are copies. It doesn't. Every duplicated row counts. People only catch it when finance asks why revenue has doubled."
+    }
+  ],
+  "special": {
+    "kind": "sql",
+    "prompt": "Three short queries against the sandbox. Click Tables first to check the exact column names. (1) List every tenant with its user count, including tenants with no users, who must show 0. (2) Find controls with no evidence, using two different techniques: one NOT EXISTS, and one LEFT JOIN anti-join. Run both and confirm they return the same rows. (3) Find users who have never logged in and who own at least one control. Each user must appear once, however many controls they own. Add one SQL comment explaining why you avoided NOT IN for part 2.",
+    "starter": "-- 1. Every tenant with its user count (empty tenants show 0)\nSELECT\n  -- ...\nFROM tenants t\n-- ...\n;\n\n-- 2a. Controls with no evidence: NOT EXISTS\nSELECT\n  -- ...\nFROM controls c\n-- ...\n;\n\n-- 2b. Controls with no evidence: LEFT JOIN anti-join\nSELECT\n  -- ...\nFROM controls c\n-- ...\n;\n\n-- Why not NOT IN?\n-- \n\n-- 3. Users who never logged in and own at least one control\nSELECT\n  -- ...\nFROM users u\n-- ...\n;",
+    "rubric": [
+      "Part 1 starts from tenants, uses a LEFT JOIN to users, and uses COUNT(u.id) rather than COUNT(*), so empty tenants show 0 (4)",
+      "Part 1 groups by the tenant's id, not just its name, so two tenants with the same name aren't merged (2)",
+      "Part 2a uses a correlated NOT EXISTS that returns the correct controls (3)",
+      "Part 2b uses LEFT JOIN … WHERE on a never-null evidence column (e.g. e.id) IS NULL, and returns the correct controls (3)",
+      "Parts 2a and 2b return identical rows, and no filter on evidence sits in WHERE in a way that breaks the anti-join (2)",
+      "Part 3 tests last_login_at IS NULL, not = NULL (2)",
+      "Part 3 uses EXISTS (or IN on owner_id) so each user appears once, rather than a plain JOIN that duplicates users with several controls (3)",
+      "The comment correctly explains that one NULL in the subquery makes NOT IN return nothing (1)"
+    ],
+    "max": 20
+  }
+}

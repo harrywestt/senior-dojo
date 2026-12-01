@@ -1,0 +1,104 @@
+{
+  "oneLiner": "Metrics tell you something is wrong and for whom, traces tell you where the time went, logs tell you what happened, and a shared trace ID stitches the three together.",
+  "onTheJob": [
+    {
+      "title": "Slow, but which service?",
+      "story": "Support forwards a ticket: a customer's document upload took 40 seconds on Tuesday. The request went through the API, a queue, a worker and an AI provider, and every dashboard is green. You open four log groups in four tabs and match timestamps by eye, and an hour later you still can't say which hop was slow."
+    },
+    {
+      "title": "Logs too noisy to read",
+      "story": "Debug logging was left on after an incident. One failed payment now writes nine ERROR lines, one from each layer that caught and rethrew the exception. Searching for 'error' returns 4,000 hits, the real failure is buried, and the CloudWatch bill has doubled."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What observability means.** A customer writes: 'checkout was slow at 14:05.' You need three answers. What happened to that one request? Is it everyone or just them? Where did the time go? Logs, metrics and traces answer one question each. (Observability just means you can ask a running system new questions like these without shipping new code first.)\n\n**Logs: the diary.** A log is a timestamped line a program writes when something happens. The old way is a plain sentence: `Order 42 failed for acme after 3 retries`. To find every failure for acme you grep text and hope nobody rewords it.\n\nThe better way is a sentence plus named fields. (That's a structured log.)\n\n| field | value |\n|---|---|\n| Message | Order failed |\n| OrderId | 42 |\n| TenantId | acme |\n| Retries | 3 |\n\nNow `TenantId = acme and Retries > 2` is a query, not a guess.\n\nEvery line also has a level, which says how much it matters. Debug is detail for developers. Information is a normal business event. Warning is odd but handled. Error means this operation failed. Critical means the app can't carry on. Production usually runs at Information and above.\n\n**Correlation ID: the thread through the maze.** One request touches the API, a queue and a worker. Each writes lines, and the lines from different requests interleave. A correlation ID is one value stamped on every line that belongs to the same request.\n\n| time | service | message | correlationId |\n|---|---|---|---|\n| 14:05:01 | api | Upload accepted | a1 |\n| 14:05:01 | api | Upload accepted | b2 |\n| 14:05:03 | worker | Extraction started | a1 |\n| 14:05:09 | worker | Extraction failed | b2 |\n\nFilter on `b2` and you get that customer's story, across services, in order.\n\n**Metrics: vital signs.** A metric is a number sampled over time, like a pulse. It doesn't remember individual events, it only counts them. That makes it cheap to store, quick to chart and ideal for alarms. There are three shapes:\n\n- **Counter**: only goes up. `orders_placed_total` reads 1000 at 14:00 and 1060 at 14:01, so you chart the rate: 60 a minute.\n- **Gauge**: goes up and down, showing the current value. `queue_depth` is 12 right now.\n- **Histogram**: for durations. Instead of one average, it counts how many observations fell into each bucket.\n\nFour requests take 40, 60, 80 and 2000 ms. The average is 545 ms, a number nobody actually experienced. The histogram tells the truth:\n\n| bucket | count |\n|---|---|\n| up to 100 ms | 3 |\n| 101 to 1000 ms | 0 |\n| over 1000 ms | 1 |\n\nFrom buckets you read percentiles. The p99 is the time that 99 in 100 requests beat. The slow tail is what customers complain about.\n\n**Labels and cardinality.** A label (also called a tag or dimension) slices one metric: `http_requests_total{route=\"/orders\", status=\"500\"}`. Every distinct combination of label values becomes its own stored time series. The number of distinct values is the cardinality.\n\n| labels | distinct values | series |\n|---|---|---|\n| status | 5 | 5 |\n| status × route | 5 × 40 | 200 |\n| status × route × user_id | 5 × 40 × 100,000 | 20,000,000 |\n\nBounded labels are fine. An unbounded label like user ID blows up storage, slows dashboards and inflates the bill.\n\n**Traces and spans.** A span is one timed piece of work: a name, a start, a duration and a parent. A trace is all the spans for one request, linked as a tree under one trace ID.\n\n| span | parent | duration |\n|---|---|---|\n| GET /orders/42 | none | 1200 ms |\n| SQL: load order | GET /orders/42 | 50 ms |\n| HTTP: pricing service | GET /orders/42 | 1100 ms |\n\nRead it top down: not the database, 1100 of 1200 ms is the pricing call.\n\n**Context propagation.** How does the pricing service know its work belongs to this trace? The caller sends the trace ID along in an HTTP header: `traceparent: 00-<trace-id>-<parent-span-id>-01`. That format is the W3C Trace Context standard. The callee reads it and hangs its spans under the caller's span. Skip this step and you get two unconnected traces. Across a queue it's the same idea, with the value carried in the message attributes instead of a header."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Logs in .NET.** `ILogger` is the built-in logging interface. Serilog is a popular library that plugs in behind it and writes JSON. The key habit is the message template.\n\nBad: `logger.LogInformation($\"Order {id} failed\")`. The string is built before the logger sees it, so `id` is just text.\n\nGood: `logger.LogInformation(\"Order {OrderId} failed\", id)`. The logger keeps the template and the values separately, so `OrderId` becomes a real searchable field, and every occurrence of the same template groups together.\n\nA scope attaches fields to every line written inside a block. `using var _ = logger.BeginScope(\"{DocumentId} {TenantId}\", ...)` means you set them once and every line below carries them.\n\n**Correlation without inventing anything.** ASP.NET Core starts an `Activity` (.NET's built-in object for a span) for each incoming request. It reads `traceparent` if the caller sent one. The logging provider stamps the trace ID on every line. So use the trace ID as your correlation ID. Return it in error responses so support can quote it.\n\n**One exception, one log line.** Log an exception once, where you actually handle it. That is usually a boundary: middleware, or the queue host that decides retry or dead-letter. Lower layers either handle the error or let it travel up. If they need to add context, they wrap the exception or put attributes on the span. They don't write another ERROR line.\n\n**Metrics: RED and USE.** Which metrics should you create? Two checklists cover most cases.\n\n- **RED** is for anything serving requests: **R**ate (requests per second), **E**rrors (how many fail), **D**uration (a histogram, read as p50/p95/p99).\n- **USE** is for resources that get used up: **U**tilisation (how busy), **S**aturation (how much work is waiting), **E**rrors. A DB connection pool, worker threads and a queue are all USE. Queue depth and oldest-message age are saturation.\n\nIn .NET you use `System.Diagnostics.Metrics`: a `Meter` creates `Counter<T>`, `Histogram<T>` and observable gauges. Name metrics in snake_case with a unit, like `document_processing_duration_seconds`.\n\n**Tracing and OpenTelemetry.** OpenTelemetry (OTel) is a vendor-neutral standard, with SDKs, for emitting logs, metrics and traces. You instrument once and pick the destination by configuration. Auto-instrumentation gives you spans for incoming HTTP, `HttpClient`, EF Core and AWS SDK calls. You add manual spans for business steps with an `ActivitySource`.\n\nPut attributes on spans, such as `tenant.id` and `document.id`. High cardinality is fine on spans and logs, because each is stored as one event. It is not fine on metric labels, where each combination becomes a series.\n\nThe data leaves your process over OTLP (OpenTelemetry's wire protocol) to a collector, a small process that receives, batches and forwards it. On AWS that is usually ADOT (AWS Distro for OpenTelemetry), which sends traces to X-Ray and metrics to CloudWatch. Sampling means keeping only a fraction of traces, say 10%, to control cost.\n\n**CloudWatch and X-Ray.**\n\n- **Logs**: one log group per service. ECS and Lambda ship stdout automatically, so write JSON to stdout. Query with Logs Insights. Set a retention period, because the default is to keep everything forever.\n- **Metrics**: AWS services publish their own (SQS, ALB, RDS, Lambda). Custom metrics are billed per unique name plus dimension combination, so cardinality shows up on the invoice.\n- **Alarms**: an alarm watches a metric against a threshold, for example 3 breaches out of 5 minutes. It then changes state and notifies, typically through SNS (AWS's notification topic) to a pager or Slack. Alarm on what customers feel (error rate, p99, oldest message age), not on causes like CPU at 70%.\n- **X-Ray**: AWS's trace store, with a service map showing which hop is slow or failing.\n\n**Secrets, PII and tenants.** Never log secrets (tokens, passwords, keys, the `Authorization` header) or PII (personally identifiable information: names, emails, addresses, document contents). Log IDs and look the rest up when needed. Watch for `{@Request}`, which dumps the whole object, and for request-body logging. Logs get copied, retained and read by many people, so treat them as less protected than your database.\n\nIn a B2B product, put `TenantId` on every log line and every span. Support will ask 'is it just this customer?' constantly. On metrics, add it only if the tenant count is small and bounded, and you truly need per-tenant charts. Otherwise find the noisy tenant by querying logs or traces."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you need more.**\n\n- Support asks 'which service was slow?' and you answer by opening tabs.\n- A request crosses a process boundary: a queue, a Lambda, a third-party API.\n- You learn about outages from customers, not from alarms.\n- After a deploy you can't tell whether things got better or worse.\n\n**The simpler thing that's often enough.** One monolith, one database? Structured logs with the trace ID, a request-duration histogram, the free ALB and RDS metrics, and one alarm on the 5xx rate will carry you a long way. Add distributed tracing when requests start crossing processes, because that is where logs alone stop being able to show you the gap. Don't build a 40-panel dashboard nobody opens. Five panels per service, drawn from RED and USE, beat it.\n\n**What seniors argue about.**\n\n- **Sampling.** Head sampling decides at the start of a request. It's cheap, but it may throw away the slow or failed ones. Tail sampling decides after seeing the whole trace, so it can keep every error and every slow trace, but the collector must hold traces in memory.\n- **Tenant as a metric label.** Per-tenant charts are useful for contracts and noisy neighbours. They are expensive at 5,000 tenants.\n- **OTel versus the vendor's agent.** OTel avoids lock-in, but the vendor agent is often quicker to set up.\n- **Auto versus manual spans.** Auto-instrumentation is free but generic. Manual spans carry the business meaning, such as 'extract page 3'.\n- **Alarm volume.** An alarm that fires weekly without action trains people to ignore it. Delete it or fix it."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B document service takes uploads, queues them, and has workers extract fields with an AI provider before notifying the customer. A customer says it's slow sometimes.\n\nYou start with metrics. The histogram `document_processing_duration_seconds`, split by `stage`, shows p99 for `extract` jumping from 8 s to 45 s between 14:00 and 15:00. The other stages are flat. So it's not everyone, it's one stage, in one window.\n\nNext you pull a slow trace from that window. The trace crosses the queue because the publisher put `traceparent` in the SQS message attributes. One span, 'call extraction provider', takes 41 s. Inside it are three child spans for the HTTP calls, and the first two are short with a gap between them.\n\nNow you use the trace ID to read the logs for that exact request. They show two `Warning` lines: `Provider returned 429, retrying in {Delay}`, with `TenantId = acme`. A second query shows acme had uploaded 3,000 files at 14:00. The provider was rate limiting you, the workers retried, and everyone behind acme waited.\n\nThe fix has three parts. The worker backs off with jitter and caps concurrency per tenant. You add a counter, `provider_throttled_total{provider}`, which has a few values and therefore low cardinality. And you add an alarm on `ApproximateAgeOfOldestMessage` above 5 minutes, which is the symptom customers feel. The next time it happens, the alarm fires before the ticket arrives."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **High-cardinality metric labels.** A `user_id`, `document_id` or raw URL as a label creates millions of series. Put those on spans and logs. Keep metric labels to small, bounded sets.\n- **Log-and-rethrow at every layer.** One failure becomes nine ERROR lines. Log once, at the boundary that handles the exception.\n- **String interpolation in log calls.** `$\"Order {id}\"` flattens the fields into text, so you can't filter or group on them.\n- **Logging secrets or PII.** Tokens, `Authorization` headers, emails and document contents end up in a store many people can read, kept for months. Log IDs.\n- **Trusting averages.** The mean hides the slow tail. Record histograms and alarm on p95 or p99.\n- **Alarming on causes.** CPU at 70% may be fine. A queue whose oldest message is 10 minutes old never is.\n- **Dropping context at the queue.** If you forget to send `traceparent` in the message attributes, the trace ends at the publisher. On the receive side you must also ask for those attributes (`MessageAttributeNames`), or SQS won't return them.\n- **Debug level left on in production.** It costs money and buries the signal. Raise levels temporarily, per namespace, and put them back.\n- **No retention policy.** CloudWatch log groups keep data forever by default. Set 14 to 90 days, and archive to S3 only what compliance requires."
+    }
+  ],
+  "code": [
+    {
+      "file": "DocumentWorker.cs",
+      "lang": "cs",
+      "caption": "before: flattened log text, PII, a user_id label, and a log before the rethrow",
+      "source": "public async Task HandleAsync(DocumentMessage msg, CancellationToken ct)\n{\n    _logger.LogInformation($\"Processing {msg.DocumentId} for {msg.UserEmail}\");\n    try\n    {\n        await _extractor.ExtractAsync(msg.DocumentId, ct);\n        _processed.Add(1, new KeyValuePair<string, object?>(\"user_id\", msg.UserId));\n    }\n    catch (Exception ex)\n    {\n        _logger.LogError(ex, \"Extraction failed\");\n        throw;\n    }\n}",
+      "bad": [
+        3,
+        7,
+        11
+      ],
+      "good": []
+    },
+    {
+      "file": "DocumentWorker.cs",
+      "lang": "cs",
+      "caption": "after: scoped fields, bounded labels, a duration histogram, and the error logged once by the host",
+      "source": "public async Task HandleAsync(DocumentMessage msg, CancellationToken ct)\n{\n    using var _ = _logger.BeginScope(\"{DocumentId} {TenantId}\", msg.DocumentId, msg.TenantId);\n    _logger.LogInformation(\"Extraction started, {PageCount} pages\", msg.PageCount);\n    var start = Stopwatch.GetTimestamp();\n    var outcome = \"ok\";\n    try\n    {\n        await _extractor.ExtractAsync(msg.DocumentId, ct);\n    }\n    catch (Exception) { outcome = \"error\"; throw; } // logged once, by the queue host\n    finally\n    {\n        _duration.Record(Stopwatch.GetElapsedTime(start).TotalSeconds,\n            new KeyValuePair<string, object?>(\"outcome\", outcome));\n    }\n}",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        10,
+        14,
+        15
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after: wire OpenTelemetry once, for traces, metrics and logs",
+      "source": "builder.Services.AddOpenTelemetry()\n    .ConfigureResource(r => r.AddService(\"doc-worker\"))\n    .WithTracing(t => t\n        .AddAspNetCoreInstrumentation()\n        .AddHttpClientInstrumentation()\n        .AddSource(\"Docs.Pipeline\")\n        .AddOtlpExporter())\n    .WithMetrics(m => m\n        .AddAspNetCoreInstrumentation()\n        .AddMeter(\"Docs.Pipeline\")\n        .AddOtlpExporter());\n\nbuilder.Logging.AddOpenTelemetry(o => o.AddOtlpExporter());",
+      "bad": [],
+      "good": [
+        1,
+        6,
+        10,
+        13
+      ]
+    },
+    {
+      "file": "Propagation.cs",
+      "lang": "cs",
+      "caption": "after: carry the trace across the SQS queue",
+      "source": "// producer\nvar request = new SendMessageRequest { QueueUrl = queueUrl, MessageBody = body };\nrequest.MessageAttributes[\"traceparent\"] = new MessageAttributeValue\n{\n    DataType = \"String\",\n    StringValue = Activity.Current?.Id\n};\nawait sqs.SendMessageAsync(request, ct);\n\n// consumer (ReceiveMessage must ask for MessageAttributeNames)\nvar parentId = message.MessageAttributes.GetValueOrDefault(\"traceparent\")?.StringValue;\nusing var activity = Source.StartActivity(\"process document\", ActivityKind.Consumer, parentId);",
+      "bad": [],
+      "good": [
+        3,
+        6,
+        11,
+        12
+      ]
+    },
+    {
+      "file": "alarms.tf",
+      "lang": "hcl",
+      "caption": "after: alarm on the symptom (oldest message age), not on CPU",
+      "source": "resource \"aws_cloudwatch_metric_alarm\" \"doc_queue_stale\" {\n  alarm_name          = \"doc-queue-oldest-message-age\"\n  namespace           = \"AWS/SQS\"\n  metric_name         = \"ApproximateAgeOfOldestMessage\"\n  dimensions          = { QueueName = aws_sqs_queue.documents.name }\n  statistic           = \"Maximum\"\n  period              = 60\n  evaluation_periods  = 5\n  datapoints_to_alarm = 3\n  comparison_operator = \"GreaterThanThreshold\"\n  threshold           = 300\n  treat_missing_data  = \"notBreaching\"\n  alarm_actions       = [aws_sns_topic.oncall.arn]\n}",
+      "bad": [],
+      "good": [
+        4,
+        8,
+        9,
+        11,
+        13
+      ]
+    }
+  ],
+  "soundbite": "I'd start with metrics to see whether it's everyone or one route, stage or tenant, looking at p99 latency over time. Then I'd open a slow trace from that window to see which span ate the time, and use its trace ID to read the logs for that exact request."
+}

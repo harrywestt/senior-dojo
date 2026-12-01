@@ -1,0 +1,102 @@
+{
+  "oneLiner": "A cache is a copy that's allowed to be wrong for a while, so decide how wrong, for whom, and what happens when a hundred requests miss at once.",
+  "onTheJob": [
+    {
+      "title": "The menu endpoint melts the database at 9am",
+      "story": "Every tablet in every venue polls GET /menu on opening, and the same query runs 400 times a minute for data that changes twice a week. Postgres CPU sits at 85% and p95 latency doubles. Someone adds a cache, and now the question is how long the copy lives, what the key is, and what happens when it expires at 9:00:00 exactly."
+    },
+    {
+      "title": "Dana is demoted but can still refund orders",
+      "story": "An admin downgrades Dana to viewer, but her permissions are cached for 15 minutes. For a quarter of an hour she can still issue refunds. Support files it as a security bug, and the fix isn't 'turn the cache off', it's deciding which data may be stale and which may not."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What a cache is.** Think of a kitchen. The chef doesn't walk to the walk-in fridge for every pinch of salt. Salt, chopped onions and oil sit on the bench within arm's reach. That's mise en place. A cache is the same idea: a copy of an answer kept close, so you don't redo the slow work (a database query, an API call) every time.\n\nTwo words you'll hear constantly. A **hit** is when the copy is there. A **miss** is when it isn't, so you do the slow work and keep the result.\n\n| Request | In cache? | What happens | Time |\n|---|---|---|---|\n| get product 7 | no (miss) | query the database, store the result | 80 ms |\n| get product 7 | yes (hit) | return the stored copy | 1 ms |\n| get product 7 | yes (hit) | return the stored copy | 1 ms |\n\n**The key.** A cache is a lookup table. A label (the **key**) points to a stored answer (the **value**). The key decides who shares an answer: two requests with the same key get the same copy. A **tenant** is one customer company in your B2B app.\n\n| Key | Value | Who gets it |\n|---|---|---|\n| `products` | the product list | everyone, every tenant |\n| `t:acme:products` | Acme's product list | Acme only |\n\nIf the answer depends on something (tenant, user, language) and the key doesn't say so, you've just handed one customer another customer's data.\n\n**Going off.** A copy is **stale** when the real data has changed and the copy hasn't. There are two basic ways to deal with it. A **TTL** (time to live) is a timer: throw the copy away after N seconds. **Invalidation** is you deleting the copy yourself the moment the real data changes.\n\n| Time | What happens | Cache says | Truth |\n|---|---|---|---|\n| 0:00 | Sam's role cached, TTL 5 min | admin | admin |\n| 0:30 | Sam demoted in the database | admin | viewer |\n| 1:00 | Sam makes a request | admin (stale) | viewer |\n| 5:00 | copy expires | NULL | viewer |\n| 5:01 | next request: miss, reload | viewer | viewer |\n\nBetween 0:30 and 5:00 Sam still has admin powers. That's the price of a TTL: you accept being wrong for up to N seconds.\n\n**The stampede.** A popular key expires. In the next 50 ms, 100 requests arrive. Each one sees a miss, so each one runs the slow query.\n\n| Time | Event | Database queries |\n|---|---|---|\n| 0 ms | popular key expires | 0 |\n| 5 ms | 100 requests all miss | 100, at once |\n| 80 ms | all 100 store the same result | 100 wasted |\n\nThe cache was meant to protect the database, and at the worst moment it sent the database a spike. That's a **cache stampede** (also called a thundering herd). The fixes are below."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Four strategies: who loads and who writes.**\n\n- **Cache-aside.** Your code checks the cache. On a miss it loads from the database and stores the result. On a write you update the database, then delete the cache entry. This is the default. If the cache dies, the app still works, just slower.\n- **Read-through.** You only ever ask the cache. On a miss, the cache calls a loader you gave it. Same behaviour, less ceremony. .NET's `HybridCache.GetOrCreateAsync` has this shape.\n- **Write-through.** Every write goes to the cache and the database together, and succeeds only when both do. Reads are fresh. Writes are slower.\n- **Write-behind.** Write to the cache, return straight away, and flush to the database later. Writes are fast, but if the cache dies before the flush, the data is gone. Don't use it for orders, bookings or payments.\n\n**Staying fresh.**\n\n- **TTL only.** Simplest. Wrong for up to N seconds. Add a little random jitter so a thousand keys don't all expire together.\n- **Explicit invalidation.** Delete on write. Exact, but you must find every code path that writes. Tags help: tag entries `t:acme:products` and remove by tag.\n- **Versioned keys.** Put a version in the key: `t:acme:menu:v42`. When the menu changes, bump to v43. Nobody reads v42 again and it expires quietly. No delete, no race. It's the same trick as `app.3f9a1c.js` filenames.\n\n**Stampede protection.**\n\n- **Request coalescing (single-flight).** The first miss starts the load. Everyone else asking for that key awaits the same in-flight call. One load per key.\n- **Locking.** The first miss takes a lock (in Redis: `SET key token NX PX 5000`, meaning set only if absent, auto-expire in 5 s). Others wait or retry. Always give the lock an expiry, or a crashed holder blocks everyone.\n- **Stale-while-revalidate.** Serve the slightly old copy and refresh it once in the background. Users never wait. You accept a little staleness.\n\nSingle-flight is per process. Ten ECS tasks can still make ten loads. That's usually fine. If it isn't, add a lock.\n\n**Layers, nearest the user first.**\n\n- **Browser/HTTP.** `Cache-Control: max-age=60` lets the browser reuse the response for 60 s. `private` means only this user's browser may keep it. `public` lets shared caches keep it too. An **ETag** is a fingerprint of the response: the browser asks 'still this version?' and the server answers `304 Not Modified` with no body.\n- **CDN.** A content delivery network: servers around the world that store responses near users. It keys on the URL, not on who is asking.\n- **App memory.** `IMemoryCache` is fast but per instance and lost on restart. `HybridCache` puts memory in front of a shared cache and adds single-flight.\n- **Redis.** An in-memory store that runs as its own service, shared by every instance.\n- **Database.** It caches pages too. Don't forget it exists.\n\nThe nearer the user, the faster the hit and the harder the invalidation. You can't reach into someone's browser and delete a copy.\n\n**Tenants and authorisation.** The key must contain everything the answer depends on. Cache raw tenant data under a tenant key, then run the permission check after the cache read. If you must cache per-user answers, key them by user and permission version. Remember that a JWT's role claims are a cache too: a role change doesn't reach the client until the token refreshes.\n\n**TanStack Query is a client cache.** It stores results by `queryKey`. `staleTime` is how long a result counts as fresh. After that it shows the cached data and refetches in the background, which is stale-while-revalidate by default. After a mutation, call `invalidateQueries`. Put tenant and user in the key, and call `queryClient.clear()` on logout or tenant switch."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say cache.**\n\n- One read runs hundreds of times a minute and the answer changes rarely: a menu, a venue's opening hours, feature flags.\n- A call to a third party is slow, costs money or is rate-limited.\n- Your p95 latency is dominated by one query that many users share.\n\n**Simpler things to try first.** Often one of these is enough, with no invalidation to get wrong:\n\n- Add the missing index or fix the N+1 query.\n- Send `ETag` or `Cache-Control` headers and let the browser do the work.\n- Use a materialised view (a stored query result the database refreshes for you).\n- Add a read replica.\n\nA cache hides a slow query. It doesn't fix it.\n\n**When not to cache.**\n\n- Data that must be right this instant: a balance, stock at checkout, payment status.\n- Answers unique per user, where the hit rate is near zero.\n- Write-heavy data, where you invalidate more often than you read.\n\n**What seniors argue about.**\n\n- **TTL vs invalidation.** TTL is simple and bounded-wrong. Invalidation is exact but fragile, because one forgotten write path leaves a stale entry forever. Many teams use both: invalidate on write, with a TTL as the safety net.\n- **In-memory vs Redis.** Memory is faster and has no network hop, but each instance has its own copy and they drift. Redis is shared but adds latency and a new thing that can fail. `HybridCache` is the usual compromise.\n- **Caching authorisation.** Fine if the staleness window is short and a version bump invalidates it. Not fine for the high-risk action itself. Check the database before a refund."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "An ordering platform serves a dashboard endpoint, `GET /api/orders/summary`, with today's totals. It's slow, so a developer puts `Cache-Control: public, max-age=60` on it and the CDN takes the load off. Latency drops. Two days later a venue manager at tenant B sees tenant A's revenue.\n\nWhat happened: the CDN keys on the URL. The URL was identical for everyone. The tenant came from the bearer token, which the CDN ignored. The first request filled the cache and everyone else got that copy. Because the header said `public`, the CDN was allowed to store it.\n\nThe fix has three parts. Per-user and per-tenant responses go out as `private, no-store`, so shared caches never keep them. The expensive part moves into the app, in `HybridCache`, under `t:{tenantId}:orders-summary`, with a 60 s TTL. And a test hits the endpoint as two tenants and asserts the bodies differ.\n\nThen the permissions bug. User roles were cached for 15 minutes under `roles:{userId}`. When an admin demoted Dana, nothing deleted the entry. The fix: the key becomes `roles:{userId}:v{permissionVersion}`, where the version is a column bumped in the same transaction as the role change. The TTL drops to 2 minutes as a backstop. Refunds, the one action where a stale answer costs real money, skip the cache and read the database.\n\nLast, the 9am spike. Every tablet reloaded the menu at opening, the key expired once, and 400 requests hit Postgres together. Moving to `GetOrCreateAsync` gave single-flight for free. One request loads, the other 399 await it. The code below is that migration, followed by the same idea written by hand in TypeScript."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Per-user responses at the CDN.** `public` on anything that depends on the token. Use `private` or `no-store`, or make the URL carry everything the answer depends on.\n- **Missing tenant in the key.** The classic data leak. Build keys in one helper so nobody types them by hand.\n- **Unbounded in-memory caches.** `IMemoryCache` has no size limit unless you set `SizeLimit`. A key per user or per search term grows until the ECS task is out of memory and killed. Always bound the size and set an expiry.\n- **Invalidation races.** A load starts, an update lands, then the load finishes and stores the old value. Version your keys, or discard in-flight loads when you invalidate.\n- **Synchronised expiry.** Every key written at deploy time with the same TTL expires together. Add jitter.\n- **Caching failures.** Storing a null or an error for the full TTL turns a blip into an outage. Cache failures briefly or not at all.\n- **TTL as an authorisation control.** 'It expires in 15 minutes' is not a revocation plan.\n- **Caching EF entities.** Cache plain DTOs, not tracked entities. They carry state and context with them.\n- **Write-behind for money.** Losing the cache loses the writes."
+    }
+  ],
+  "code": [
+    {
+      "file": "ProductsEndpoints.cs",
+      "lang": "cs",
+      "caption": "before: one shared key, no expiry, and every miss runs its own query",
+      "source": "app.MapGet(\"/products\", async (AppDb db, IMemoryCache cache) =>\n{\n    if (cache.TryGetValue(\"products\", out List<ProductDto>? hit))\n        return Results.Ok(hit);\n\n    var rows = await db.Products.Select(p => p.ToDto()).ToListAsync();\n    cache.Set(\"products\", rows);\n    return Results.Ok(rows);\n});",
+      "bad": [
+        3,
+        6,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "ProductsEndpoints.cs",
+      "lang": "cs",
+      "caption": "after: tenant in the key, single-flight, 5 minute TTL, invalidate by tag on update",
+      "source": "app.MapGet(\"/products\", async (AppDb db, HybridCache cache, ITenantContext tenant, CancellationToken ct) =>\n{\n    var tag = $\"t:{tenant.Id}:products\";\n    var rows = await cache.GetOrCreateAsync(\n        $\"{tag}:list\",\n        async token => await db.Products.Select(p => p.ToDto()).ToListAsync(token),\n        new HybridCacheEntryOptions { Expiration = TimeSpan.FromMinutes(5) },\n        tags: [tag],\n        cancellationToken: ct);\n    return Results.Ok(rows);\n});\n\napp.MapPut(\"/products/{id:guid}\", async (Guid id, UpdateProduct body, AppDb db, HybridCache cache, ITenantContext tenant) =>\n{\n    await db.Products.Where(p => p.Id == id).ExecuteUpdateAsync(s => s.SetProperty(p => p.Name, body.Name));\n    await cache.RemoveByTagAsync($\"t:{tenant.Id}:products\");\n    return Results.NoContent();\n});",
+      "bad": [],
+      "good": [
+        3,
+        5,
+        7,
+        8,
+        16
+      ]
+    },
+    {
+      "file": "tenant-cache.ts",
+      "lang": "ts",
+      "caption": "after (1/2): cache-aside read with single-flight, tenant in every key",
+      "source": "export class TenantCache<T> {\n  private store = new Map<string, { value: T; expires: number }>();\n  private inflight = new Map<string, Promise<T>>();\n  constructor(private ttlMs: number, private max = 5_000) {}\n\n  async get(tenant: string, id: string, load: () => Promise<T>): Promise<T> {\n    const key = `t:${tenant}:${id}`;\n    const hit = this.store.get(key);\n    if (hit && hit.expires > Date.now()) return hit.value;\n    const running = this.inflight.get(key);\n    if (running) return running;\n    const p: Promise<T> = load()\n      .then((value) => this.put(key, p, value))\n      .finally(() => { if (this.inflight.get(key) === p) this.inflight.delete(key); });\n    this.inflight.set(key, p);\n    return p;\n  }\n  // put() and invalidate() are in the next block",
+      "bad": [],
+      "good": [
+        7,
+        10,
+        11,
+        15
+      ]
+    },
+    {
+      "file": "tenant-cache.ts",
+      "lang": "ts",
+      "caption": "after (2/2): bounded store, invalidation that also cancels an in-flight load",
+      "source": "  private put(key: string, p: Promise<T>, value: T): T {\n    if (this.inflight.get(key) !== p) return value; // invalidated mid-load: don't store\n    if (this.store.size >= this.max) this.store.delete(this.store.keys().next().value!);\n    this.store.set(key, { value, expires: Date.now() + this.ttlMs });\n    return value;\n  }\n\n  invalidate(tenant: string, id: string) {\n    const key = `t:${tenant}:${id}`;\n    this.store.delete(key);\n    this.inflight.delete(key);\n  }\n}",
+      "bad": [],
+      "good": [
+        2,
+        3,
+        10,
+        11
+      ]
+    },
+    {
+      "file": "tenant-cache.test.ts",
+      "lang": "ts",
+      "caption": "test: 100 concurrent misses cause one load; tenants don't share; invalidation reloads",
+      "source": "import { it, expect, vi } from \"vitest\";\n\nit(\"100 concurrent misses cause one load\", async () => {\n  const cache = new TenantCache<string>(60_000);\n  const load = vi.fn(async () => { await new Promise((r) => setTimeout(r, 20)); return \"row\"; });\n  const results = await Promise.all(\n    Array.from({ length: 100 }, () => cache.get(\"acme\", \"product-1\", load)),\n  );\n  expect(load).toHaveBeenCalledTimes(1);\n  expect(new Set(results)).toEqual(new Set([\"row\"]));\n\n  await cache.get(\"globex\", \"product-1\", load);\n  expect(load).toHaveBeenCalledTimes(2); // other tenant, own key\n  cache.invalidate(\"acme\", \"product-1\");\n  await cache.get(\"acme\", \"product-1\", load);\n  expect(load).toHaveBeenCalledTimes(3);\n});",
+      "bad": [],
+      "good": [
+        9,
+        13,
+        16
+      ]
+    }
+  ],
+  "soundbite": "The key didn't include everything the answer depends on, usually the tenant or user. Or a shared layer like a CDN stored a per-user response and served it to everyone. I'd put the tenant (and the user or permission version) in every key, mark per-user responses `private`, and add a test that calls the endpoint as two tenants and asserts the bodies differ."
+}

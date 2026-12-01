@@ -1,0 +1,138 @@
+{
+  "monster": {
+    "name": "The Half-Baked Hydra",
+    "taunt": "Your server baked 14:00, your browser tasted 15:00, and I feast on the difference."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "You're building the public product catalogue for a bakery ordering site in the Pages Router. There are 4,000 products, Google must index every one, and prices change a few times a day. Product pages get heavy traffic. Which rendering approach do you choose?",
+      "options": [
+        "getServerSideProps, so every visitor sees the exact current price",
+        "getStaticProps at build time only, with a redeploy whenever prices change",
+        "getStaticProps with revalidate: 300, plus fallback: 'blocking' for products added after the build",
+        "Ship an empty shell and fetch the product with useQuery in the browser"
+      ],
+      "answer": 2,
+      "explanation": "These pages are read thousands of times and change a few times a day, so you want them pre-baked but not stale for long. Static generation with a revalidate window serves cached HTML instantly. In the background, Next.js rebuilds a page at most once every 5 minutes when someone requests it. fallback: 'blocking' renders brand-new products on their first request instead of returning a 404. (That's Incremental Static Regeneration, or ISR.) Checkout still re-reads the price on the server, so a 5-minute-old price on the listing can never be what the customer is charged.",
+      "tempting": "getServerSideProps feels safest because it's always fresh. But you'd run a server render and a database hit on every request, for data that changes a few times a day. You'd pay for that in latency and RDS load. The freshness that matters is enforced at checkout anyway."
+    },
+    {
+      "type": "spot",
+      "prompt": "This Pages Router component renders fine on your machine. In production, users in London get a 'Text content does not match server-rendered HTML' warning, and the timestamp flickers on load. The server runs in a container set to UTC. Click the line that causes it.",
+      "code": {
+        "file": "components/OrderSummary.tsx",
+        "lang": "tsx",
+        "source": "const money = new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP' });\n\nexport function OrderSummary({ order }: { order: OrderView }) {\n  return (\n    <section>\n      <h2>Order {order.reference}</h2>\n      <p>Total: {money.format(order.totalPence / 100)}</p>\n      <p>Placed: {new Date(order.placedAt).toLocaleString()}</p>\n      <p>Items: {order.lines.length}</p>\n    </section>\n  );\n}"
+      },
+      "answerLine": 8,
+      "explanation": "The server renders the HTML first. Then React runs the same component again in the browser and expects identical output, so it can attach event handlers to the existing markup. (That second pass is hydration.) toLocaleString() with no arguments uses the machine's own locale and time zone. The server in UTC prints one string, and a browser in London during summer time prints another, an hour later and possibly in a different format. React spots the mismatch. The money line is safe because it pins 'en-GB' and GBP explicitly. Fix the date line the same way: pass a fixed locale and timeZone (for example 'Europe/London', or the tenant's zone). Or format it only on the client after mount."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review. The backend team has renamed an order's `status` field to `state` without telling anyone. Which of these ways of reading the response would fail loudly at the boundary, rather than letting `undefined` leak into the UI? Select all that apply.",
+      "options": [
+        "const order = (await res.json()) as Order;",
+        "const order = OrderSchema.parse(await res.json());",
+        "const order: Order = await res.json();",
+        "const order = await fetchJson<Order>(url); // fetchJson returns res.json() as Promise<T>",
+        "const raw: unknown = await res.json(); if (!isOrder(raw)) throw new Error('Bad order'); // isOrder checks each field",
+        "const order = (await res.json()) satisfies Order;"
+      ],
+      "answers": [
+        1,
+        4
+      ],
+      "explanation": "res.json() returns `any`. `any` is TypeScript switching itself off: it can be assigned to anything and anything can be called on it. So the cast, the type annotation, the generic wrapper and even `satisfies` all compile happily. They are promises you made to the compiler, not checks. None of them run any code. Only something that inspects the data at runtime can notice that `status` has gone. That means a Zod schema's parse, or starting from `unknown` (which forces you to check before use) and narrowing it with a real type guard. The generic fetchJson<T> is the sneaky one. It looks typed, but it's an `as` cast hidden one function away."
+    },
+    {
+      "type": "order",
+      "prompt": "A customer opens /orders/123 on a Pages Router page that uses getServerSideProps. Put these in the order they happen.",
+      "items": [
+        "The request reaches the Next.js server and getServerSideProps fetches the order",
+        "The page component renders to HTML on the server using those props",
+        "The browser receives the HTML and paints it; the page is visible but the buttons do nothing yet",
+        "The JavaScript bundle and the serialised props download and execute",
+        "React re-renders the tree in the browser and attaches event handlers to the existing HTML",
+        "The 'Cancel order' button responds to clicks"
+      ],
+      "explanation": "Server-side rendering gives the user something to look at early, but looking isn't the same as working. There's a window between paint and hydration where clicks are lost. Big bundles widen that window. The props are serialised into the page so the browser can re-run the render with exactly the same input. If that re-run produces different output, you get a hydration mismatch."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation from this week's PRs to the TypeScript feature that solves it most directly.",
+      "pairs": [
+        {
+          "left": "A routes config must conform to RouteConfig, but you want its literal keys kept for autocomplete elsewhere",
+          "right": "satisfies"
+        },
+        {
+          "left": "A refund handler accepted a CustomerId where an OrderId belonged, and both are plain strings",
+          "right": "Branded type"
+        },
+        {
+          "left": "Event names like 'order.created' and 'booking.cancelled' must be built from an entity union and a verb union",
+          "right": "Template literal type"
+        },
+        {
+          "left": "You need the resolved value type of whatever an API client's async methods return",
+          "right": "Conditional type with infer"
+        }
+      ],
+      "explanation": "`satisfies` checks the shape without widening the type, so you keep the exact keys. Annotating with `: RouteConfig` would throw them away. A brand adds a compile-time-only tag, so two strings stop being interchangeable. Template literal types build string unions from other unions, much like string interpolation but for types. `infer` lets a conditional type pull a type out of another one, e.g. `T extends Promise<infer R> ? R : T`. The built-in Awaited<ReturnType<...>> is this idea packaged up."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A colleague adds the 'refunded' variant today and ships. What happens when a refund event arrives for a captured payment?",
+      "code": {
+        "file": "payments/reducer.ts",
+        "lang": "ts",
+        "source": "type PaymentEvent =\n  | { type: 'authorised'; amountPence: number }\n  | { type: 'captured'; amountPence: number }\n  | { type: 'failed'; reason: string }\n  | { type: 'refunded'; amountPence: number }; // added today\n\nfunction reduce(state: PaymentState, e: PaymentEvent): PaymentState {\n  switch (e.type) {\n    case 'authorised': return { ...state, status: 'authorised' };\n    case 'captured':   return { ...state, status: 'captured' };\n    case 'failed':     return { ...state, status: 'failed', reason: e.reason };\n    default:           return state;\n  }\n}"
+      },
+      "options": [
+        "The build fails because the switch no longer covers every member of PaymentEvent",
+        "The reducer throws at runtime because 'refunded' matches no case",
+        "TypeScript narrows e to never in the default branch and flags the return",
+        "It compiles, and the refund is silently ignored, so the payment still shows as captured"
+      ],
+      "answer": 3,
+      "explanation": "`default: return state` quietly catches anything the switch didn't list, including variants that didn't exist when it was written. The fix is to make the default prove it can't be reached: `default: return assertNever(e)`, where `assertNever(x: never): never` throws. In the default branch, TypeScript has already ruled out every listed case, so `e` should be the 'no possible value' type, `never`. The day someone adds 'refunded', `e` becomes the refunded variant, which isn't assignable to `never`, and the build breaks at exactly the right line. (That's an exhaustive switch.)",
+      "tempting": "It's easy to assume TypeScript checks that a switch over a union is complete. It only does that if you ask it to: through a `never` check in the default, or a declared return type with no default at all. A catch-all default switches that check off."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "App Router. The page loads a tenant's orders on the server. StatusFilter needs useState and onChange, and it writes ?status= to the URL. The build fails: useState doesn't work in a Server Component. What's the right fix?",
+      "code": {
+        "file": "app/[tenant]/orders/page.tsx",
+        "lang": "tsx",
+        "source": "export default async function OrdersPage({\n  params,\n  searchParams,\n}: {\n  params: Promise<{ tenant: string }>;\n  searchParams: Promise<{ status?: string }>;\n}) {\n  const [{ tenant }, { status }] = await Promise.all([params, searchParams]);\n  const orders = await getOrders(tenant, status);\n  return (\n    <main>\n      <StatusFilter />\n      <OrdersTable orders={orders} />\n    </main>\n  );\n}"
+      },
+      "options": [
+        "Add 'use client' to the top of page.tsx so the whole page can use hooks",
+        "Add 'use client' only to StatusFilter.tsx; the page stays a Server Component",
+        "Move getOrders into a useQuery call inside the page and render it all in the browser",
+        "Convert the route to getServerSideProps, which supports hooks and data fetching together"
+      ],
+      "answer": 1,
+      "explanation": "In the App Router, components run on the server by default. They can be async and fetch data, but they ship no JavaScript, so they can't use state or handlers. (Those are React Server Components.) 'use client' marks the point where code starts being sent to the browser, and everything it imports comes along too. Put that marker on the small interactive leaf. The filter changes the URL, the server page re-renders with the new searchParams, and the table and the data fetching never reach the client bundle.",
+      "tempting": "Putting 'use client' on page.tsx is one line and makes the error go away. But an async component can't be a Client Component, so the data fetching has to move into the browser anyway. The table's code ships to every user, and you lose server-side data access for the sake of one dropdown."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "You're modelling compliance controls in a multi-tenant SaaS. In the editor, write: (1) branded TenantId and ControlId types, each with a parse function as the only way to create one, so the two can't be swapped; (2) a discriminated union ControlStatusEvent (assigned, evidenceUploaded, passed, failed) and a reducer with an exhaustive switch that breaks the build if someone adds a variant; (3) a mapped type DatesParsed<T> that turns every field whose name ends in 'At' from string (or string | null) into Date (or Date | null), leaving other fields alone. Avoid `any`, and keep `as` inside the brand constructors only.",
+    "starter": "// 1. Branded IDs\ntype TenantId = never; // TODO\ntype ControlId = never; // TODO\n\nexport function parseTenantId(raw: string): TenantId {\n  // TODO: validate, then brand\n  throw new Error('not implemented');\n}\n\n// 2. Events + reducer\ntype ControlStatusEvent = never; // TODO: assigned | evidenceUploaded | passed | failed\n\ntype ControlState = {\n  controlId: ControlId;\n  status: 'unassigned' | 'assigned' | 'awaitingReview' | 'passed' | 'failed';\n  ownerId: string | null;\n  evidenceCount: number;\n  failureReason: string | null;\n};\n\nexport function reduce(state: ControlState, event: ControlStatusEvent): ControlState {\n  // TODO: exhaustive switch\n  return state;\n}\n\n// 3. DTO dates: string -> Date\ntype ControlDto = {\n  id: string;\n  name: string;\n  createdAt: string;\n  lastTestedAt: string | null;\n  ownerId: string | null;\n};\n\ntype DatesParsed<T> = T; // TODO: fields ending in 'At' become Date (keep null)\n\ntype Control = DatesParsed<ControlDto>;\n// expected: { id: string; name: string; createdAt: Date; lastTestedAt: Date | null; ownerId: string | null }\n",
+    "rubric": [
+      "TenantId and ControlId are branded (e.g. string & { readonly __brand: 'TenantId' }) and can't be assigned to each other or from a plain string (4)",
+      "Each ID has a parse/constructor function that validates input before branding, and that's the only place `as` is used (3)",
+      "ControlStatusEvent is a discriminated union on a literal `type` field, and each variant carries only the data it needs (4)",
+      "The reducer switches on event.type, returns new state immutably, and ends with assertNever(event: never), so a new variant fails compilation (4)",
+      "DatesParsed<T> uses a mapped type with a template literal key check (K extends `${string}At`) and a conditional type that preserves null (4)",
+      "No `any` anywhere; Control resolves to the expected shape (1)"
+    ],
+    "max": 20
+  }
+}

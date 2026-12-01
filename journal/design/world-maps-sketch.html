@@ -1,0 +1,469 @@
+<style>
+  .wm-page { background:#0a0a12; padding: 22px; font-family: "Segoe UI", system-ui, sans-serif; color:#e9ebf3; display:flex; flex-direction:column; gap: 26px; }
+  .wm-head { display:flex; align-items:baseline; gap: 14px; margin-bottom: 8px; }
+  .wm-head b { font: 800 13px "Segoe UI"; letter-spacing: 3px; text-transform: uppercase; color:#9fb6d9; }
+  .wm-head span { font-size: 13px; color:#9aa3bd; } .wm-head .epic { color:#ffcf9e; letter-spacing: 2px; }
+  .wm-frame { position: relative; width: 1152px; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px rgba(255,255,255,.12), 0 14px 34px rgba(0,0,0,.5); }
+  .wm-frame canvas { width: 1152px; image-rendering: pixelated; display:block; }
+  .wm-plaque { position:absolute; transform: translateX(-50%); padding: 2px 7px 3px; background:#2a1a10; color:#f3e4c8; font: 700 11px "Segoe UI"; white-space: nowrap;
+               box-shadow: inset 0 0 0 2px #a9865a, inset 0 0 0 3px #2a1a10, 3px 3px 0 rgba(0,0,0,.55); border-radius: 2px; pointer-events:none; }
+  .wm-plaque i { font-style: normal; opacity: .65; margin-right: 5px; }
+  .wm-plaque.lock { opacity: .6 } .wm-plaque.cur { background:#ff9a5a; color:#2a0f08; box-shadow: inset 0 0 0 2px #ffe1c4, 3px 3px 0 rgba(0,0,0,.55); }
+  .wm-plaque.boss { background:#4a1420; color:#ffd9d0; box-shadow: inset 0 0 0 2px #d9513f, inset 0 0 0 3px #4a1420, 3px 3px 0 rgba(0,0,0,.55); font-size: 12px; }
+  .wm-hero { position:absolute; image-rendering: pixelated; animation: wmbob 1s steps(2) infinite; } @keyframes wmbob { 50% { transform: translateY(-3px) } }
+</style>
+<div class="wm-page" id="wm-page"></div>
+<script>
+(function () {
+  const W = 384, H = 176, SC = 3;
+  const hex = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+  const rnd = (ix, iy, s) => { let h = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(s, 982451653); h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; return (h >>> 0) / 4294967296; };
+  const sm = t => t * t * (3 - 2 * t);
+  const vn = (x, y, s) => { const ix = Math.floor(x), iy = Math.floor(y), fx = sm(x - ix), fy = sm(y - iy); const a = rnd(ix, iy, s), b = rnd(ix + 1, iy, s), c = rnd(ix, iy + 1, s), d = rnd(ix + 1, iy + 1, s); return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy; };
+  const fbm = (x, y, s) => vn(x / 30, y / 30, s) * .55 + vn(x / 13, y / 13, s + 1) * .3 + vn(x / 5, y / 5, s + 2) * .15;
+  const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+
+  function makeCanvas(img) {
+    const IW = img.width, IH = img.height;
+    const px = (x, y, c) => { x |= 0; y |= 0; if (x < 0 || y < 0 || x >= IW || y >= IH) return; if (typeof c === 'string') c = hex(c); const i = (y * IW + x) * 4; img.data[i] = c[0]; img.data[i + 1] = c[1]; img.data[i + 2] = c[2]; img.data[i + 3] = 255; };
+    const get = (x, y) => { const i = ((y | 0) * IW + (x | 0)) * 4; return [img.data[i], img.data[i + 1], img.data[i + 2]]; };
+    const blend = (x, y, c, t) => { if (x < 0 || y < 0 || x >= IW || y >= IH) return; px(x, y, mix(get(x, y), typeof c === 'string' ? hex(c) : c, t)); };
+    const draw = (rows, pal, ox, oy, dim = 0) => rows.forEach((r, y) => [...r].forEach((ch, x) => { if (!pal[ch]) return; let c = hex(pal[ch]); if (dim) c = mix(c, [26, 29, 44], dim); px(ox + x, oy + y, c); }));
+    return { px, get, blend, draw };
+  }
+  const curvePts = (a, b, bend = .18, ctrl) => { const c = ctrl || [(a[0] + b[0]) / 2 + (a[1] - b[1]) * bend, (a[1] + b[1]) / 2 + (b[0] - a[0]) * bend]; const n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) * 3); const out = []; for (let k = 0; k <= n; k++) { const t = k / n; out.push([(1 - t) ** 2 * a[0] + 2 * (1 - t) * t * c[0] + t * t * b[0], (1 - t) ** 2 * a[1] + 2 * (1 - t) * t * c[1] + t * t * b[1]]); } return out; };
+  // Winding road: between each pair of stages add meandering waypoints (alternating switchbacks plus noise),
+  // then run a Catmull-Rom spline through everything so it bends smoothly.
+  function windingPoints(stages, seed, wiggle = .5) {
+    const pts = [stages[0]];
+    for (let i = 1; i < stages.length; i++) {
+      const [ax, ay] = stages[i - 1], [bx, by] = stages[i];
+      const len = Math.hypot(bx - ax, by - ay), nx = -(by - ay) / len, ny = (bx - ax) / len;
+      const n = Math.max(2, Math.round(len / 22));
+      for (let k = 1; k <= n; k++) {
+        const t = k / (n + 1), side = k % 2 ? 1 : -1;
+        const off = (side * .55 + (vn(k * 1.3, i * 3.1, seed) - .5)) * Math.min(26, len * wiggle * .5);
+        pts.push([ax + (bx - ax) * t + nx * off, ay + (by - ay) * t + ny * off]);
+      }
+      pts.push(stages[i]);
+    }
+    const out = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+      const steps = Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) * 3);
+      for (let k = 0; k <= steps; k++) {
+        const t = k / steps, t2 = t * t, t3 = t2 * t;
+        out.push([0, 1].map(j => .5 * (2 * p1[j] + (-p0[j] + p2[j]) * t + (2 * p0[j] - 5 * p1[j] + 4 * p2[j] - p3[j]) * t2 + (-p0[j] + 3 * p1[j] - 3 * p2[j] + p3[j]) * t3)));
+      }
+    }
+    return out.map(([x, y]) => [Math.max(3, Math.min(W - 4, x)), Math.max(3, Math.min(H - 4, y))]);
+  }
+  function roadMask(stages, seed, wiggle) {
+    const m = new Uint8Array(W * H);
+    for (const [x, y] of windingPoints(stages, seed, wiggle)) for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) { const X = Math.round(x) + dx, Y = Math.round(y) + dy; if (X >= 0 && Y >= 0 && X < W && Y < H) m[Y * W + X] = 1; }
+    return m;
+  }
+  // a sinuous river band: returns distance from the river centre line (in px)
+  const riverDist = (x, y, y0, amp, period, s) => Math.abs(y - (y0 + Math.sin(x / period) * amp + (vn(x / 25, 0, s) - .5) * amp));
+  const near = (x, y, pts, r) => pts.some(([a, b]) => Math.hypot(x - a, y - b) < r);
+
+  // ---------- stage sprites ----------
+  const HUT = ['...ttt...', '..ttTtt..', '.ttTTTtt.', 'ttTTtTTtt', '.wwwwwww.', '.wDwwwSw.', '.wDwwwww.', '.ooooooo.'];
+  const HUTP = { t: '#7a5a32', T: '#b08d55', w: '#6b5a44', D: '#2a1a10', S: '#ffd86b', o: '#2a2418' };
+  const TOWER = ['.o.o.o.', '.sssss.', '.sSsss.', '..sss..', '..sWs..', '..sSs..', '..sss..', '..sWs..', '..sss..', '.sssss.', '.sDDDs.', '.ooooo.'];
+  const TOWERP = { s: '#a3a9bf', S: '#c9cee0', o: '#4b4f62', W: '#ffd86b', D: '#3a2516' };
+  const SHRINE = ['RRRRRRRRR', '.rrrrrrr.', '..p...p..', '..p.L.p..', '..p.l.p..', '..p...p..', '.sssssss.', 'sssssssss'];
+  const SHRINEP = { R: '#c2463f', r: '#74222c', p: '#74222c', L: '#ffd86b', l: '#a3a9bf', s: '#8a8fa6' };
+  const OBELISK = ['..c..', '.cCc.', '.cCc.', '.cCc.', 'cCCCc', 'cCcCc', '.cCc.', '.cCc.', '.cCc.', '.kCk.', 'kkkkk'];
+  const OBELISKP = { k: '#2a2238', c: '#4fb8b0', C: '#b9fff8' };
+  const FLAG = ['p..', 'pFF', 'pF.', 'p..'];
+  const NJ = ['..oooo..', '.onnnno.', '.orrrrR.', '.oneeno.', '..onno..', '.onnnno.', 'osnggnso', '.onnnno.', '.on..no.', '.oo..oo.'];
+  const NJP = { o: '#07060d', n: '#2a2f45', r: '#b23a45', R: '#74222c', e: '#8fe3df', g: '#c79f4a', s: '#d9a983' };
+
+  // ---------- architecture helpers for boss lairs (lit from the top-left) ----------
+  const STONE = ['#dfe3ee', '#bcc1d3', '#9096ad', '#62667e'], MORTAR = '#565a70', SLATE_OUT = '#26283a';
+  const ROOF_RED = ['#ee7468', '#cc4a42', '#962f2c', '#5e1c1c'];
+  // brick face: left part lit, right part in shade; mortar courses every 3px, staggered joints
+  function brickFace(c, x0, y0, w, h, ramp = STONE, litFrac = .55) {
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const course = Math.floor(y / 3), joint = (x + (course % 2) * 3) % 6 === 0;
+      const lit = x < w * litFrac, base = lit ? ramp[1] : ramp[2];
+      let col = (y % 3 === 0 || joint) ? (lit ? ramp[2] : MORTAR) : base;
+      if (x === 0 || x === w - 1) col = SLATE_OUT;
+      if (y === h - 1) col = ramp[3];
+      if (lit && y % 3 === 1 && !joint && (x + course) % 7 === 1) col = ramp[0];
+      c.px(x0 + x, y0 + y, col);
+    }
+  }
+  // round tower: cylindrical shading across the width, brick courses, outline
+  function tower(c, cx, yTop, r, h, ramp = STONE) {
+    for (let y = 0; y < h; y++) for (let dx = -r; dx <= r; dx++) {
+      const t = (dx + r) / (2 * r), band = t < .22 ? 0 : t < .45 ? 1 : t < .78 ? 2 : 3;
+      const course = Math.floor(y / 3), joint = (dx + r + (course % 2) * 2) % 4 === 0 && band < 3;
+      let col = ramp[band]; if (y % 3 === 0 || joint) col = band < 2 ? ramp[band + 1] : MORTAR;
+      if (Math.abs(dx) === r) col = SLATE_OUT;
+      c.px(cx + dx, yTop + y, col);
+    }
+    for (let dx = -r; dx <= r; dx++) c.px(cx + dx, yTop + h, SLATE_OUT);
+  }
+  // conical tiled roof
+  function cone(c, cx, yBase, r, h, ramp = ROOF_RED) {
+    for (let k = 0; k <= h; k++) {
+      const y = yBase - h + k, hw = Math.round(r * k / h);
+      for (let dx = -hw; dx <= hw; dx++) {
+        const t = hw ? (dx + hw) / (2 * hw) : .3, band = t < .3 ? 0 : t < .55 ? 1 : t < .82 ? 2 : 3;
+        let col = ramp[band]; if (k % 3 === 2 && band > 0) col = ramp[Math.min(3, band + 1)];
+        if (Math.abs(dx) === hw) col = SLATE_OUT;
+        c.px(cx + dx, y, col);
+      }
+    }
+    for (let dx = -r - 1; dx <= r + 1; dx++) c.px(cx + dx, yBase + 1, dx < 0 ? ramp[2] : ramp[3]);
+  }
+  function merlons(c, x0, y, w, ramp = STONE) { for (let x = 0; x < w; x++) { const up = Math.floor(x / 3) % 2 === 0; c.px(x0 + x, y, x < w * .55 ? ramp[1] : ramp[2]); if (up) { c.px(x0 + x, y - 1, x % 3 === 0 ? ramp[0] : x < w * .55 ? ramp[1] : ramp[2]); c.px(x0 + x, y - 2, SLATE_OUT); } else c.px(x0 + x, y - 1, SLATE_OUT); } }
+  function flag(c, x, y, col = '#d9513f') { for (let k = 0; k < 7; k++) c.px(x, y - k, '#2a1a10'); for (let k = 0; k < 4; k++) { c.px(x + 1 + k, y - 6, col); c.px(x + 1 + k, y - 5, k < 3 ? col : '#8e2f2a'); if (k < 2) c.px(x + 1 + k, y - 4, '#8e2f2a'); } }
+  function slit(c, x, y, lit) { c.px(x, y, '#1a1d2c'); c.px(x, y + 1, lit ? '#ffb347' : '#1a1d2c'); c.px(x, y + 2, lit ? '#ffd86b' : '#1a1d2c'); }
+  // rocky mass with directional shading, noise and moss on top
+  function rockMass(c, cx, cy, rx, ry, s, ramp = ['#8a9488', '#68745f', '#4a5444', '#2e362b'], moss = ['#7cab64', '#5a8a4a', '#3f6634']) {
+    for (let y = -ry; y <= ry; y++) for (let x = -rx; x <= rx; x++) {
+      const e = (x / rx) ** 2 + (y / ry) ** 2 + (vn((cx + x) / 5, (cy + y) / 5, s + 90) - .5) * .35;
+      if (e > 1) continue;
+      const light = -(x / rx * .55 + y / ry * .85) + (vn((cx + x) / 3, (cy + y) / 3, s + 91) - .5) * .6;
+      let col = light > .45 ? ramp[0] : light > 0 ? ramp[1] : light > -.5 ? ramp[2] : ramp[3];
+      if (y < -ry * .3 + Math.sin(x / 3) * 2 + (vn((cx + x) / 4, 0, s + 92) - .5) * 6) col = light > .3 ? moss[0] : light > -.2 ? moss[1] : moss[2];
+      if (e > .9) col = '#1f251c';
+      c.px(cx + x, cy + y, col);
+    }
+  }
+  // ---------- biomes ----------
+  const BIOMES = {
+    // ---------------- World 1: swamp (epic 1) ----------------
+    swamp: {
+      seed: 11, stages: [[30,150],[92,128],[150,150],[204,114],[262,136],[330,56]], bends: [.2,-.25,.2,-.2,.15],
+      sprite: [HUT, HUTP, 9, 8], road: { core: ['#8a6a3e', '#6e5230'], edge: '#3a2a18', overWater: true },
+      isWater(x, y, s) { return riverDist(x, y, 88, 14, 38, s) < 4 || fbm(x * .7, y * .7, s) > .6; },
+      wall: '#4a3a2a', bossBox: [36, 22, 18], off: 12,
+      height(x, y, s) { if (this.isWater(x, y, s)) return 0; let h = 3 + (fbm(x * .5 + 50, y * .5, s + 40) > .55 ? 4 : 0); return h; },
+      terrain(x, y, s) {
+        const chk = (x + y) & 1, rd = riverDist(x, y, 88, 14, 38, s);
+        if (rd < 4) return rd < 2.6 ? (rd < 1.2 && (x + Math.floor(y / 2)) % 9 === 0 ? '#3b5c50' : '#2b463d') : (chk ? '#4a4030' : '#2b463d');
+        const v = fbm(x * .7, y * .7, s);
+        if (v > .6) return v > .68 ? '#1f3530' : (rnd(x, y, s + 7) > .965 ? '#5d8a4e' : '#2b463d');
+        if (v > .575) return chk ? '#4a4030' : '#2b463d';
+        const m = fbm(x + 400, y + 400, s + 3);
+        if (m > .66) return chk || m > .7 ? '#4d3f2b' : '#3a5a36';
+        const g = fbm(x + 900, y + 900, s + 5);
+        return g < .44 ? '#344f31' : g < .56 ? (Math.abs(g - .5) < .015 && chk ? '#3a5a36' : '#3d5d38') : '#486b40';
+      },
+      decorate(c, s, roads, stages) {
+        const DEAD = ['.o..o.', '..oo..', 'o.oo.o', '.oooo.', '..oo..', '..oo..', '..oo..', '.oooo.'];
+        for (let k = 0; k < 26; k++) { const x = 8 + Math.floor(rnd(k, 1, s) * 360), y = 8 + Math.floor(rnd(k, 2, s) * 150); if (fbm(x, y, s) > .55 || near(x + 3, y + 4, stages, 14) || roads[(y + 7) * W + x + 3]) continue; c.draw(DEAD, { o: '#4b4236' }, x, y); }
+        for (let k = 0; k < 160; k++) { const x = Math.floor(rnd(k, 3, s) * W), y = Math.floor(rnd(k, 4, s) * H), v = fbm(x, y, s); if (v > .54 && v < .6 && !roads[y * W + x]) { c.px(x, y, '#7a9a5a'); c.px(x, y - 1, '#7a9a5a'); if (k % 3 === 0) c.px(x + 1, y - 2, '#93b06a'); } }
+        for (let k = 0; k < 30; k++) { const x = Math.floor(rnd(k, 5, s) * W), y = Math.floor(rnd(k, 6, s) * H); if (!this.isWater(x, y, s) && !roads[y * W + x]) { c.px(x, y, '#c25858'); c.px(x, y + 1, '#e6dccb'); } }
+        // giant lily pads with flowers on open water
+        const PAD = ['.ggg.', 'gGgg.', 'gggGg', '.gggg', '..gg.'];
+        for (let k = 0; k < 60; k++) { const x = Math.floor(rnd(k, 8, s) * W), y = Math.floor(rnd(k, 9, s) * H); if (!this.isWater(x, y, s) || !this.isWater(x + 4, y + 4, s) || roads[y * W + x]) continue; c.draw(PAD, { g: '#4f7a46', G: '#6f9a5a' }, x, y); if (k % 3 === 0) { c.px(x + 2, y + 1, '#f2a3c4'); c.px(x + 2, y + 2, '#ffe1ec'); } }
+        // sunken ruins: broken pillars and a half-drowned arch
+        const RUIN = ['ooooooooo', 'oSssssSso', 'oso...oso', 'oso...oso', 'oso...oso', 'oso...oso'];
+        c.draw(RUIN, { o: '#3a4438', s: '#7b8578', S: '#a3ab98' }, 226, 74);
+        [[200, 62, 7], [252, 96, 5], [120, 66, 6], [178, 34, 4]].forEach(([x, y, h]) => { for (let k = 0; k < h; k++) { c.px(x, y - k, k === h - 1 ? '#a3ab98' : '#7b8578'); c.px(x + 1, y - k, '#4e5a4a'); } c.px(x + 2, y, '#4e5a4a'); });
+        // a stilt hut on the river
+        c.draw(['.ttt.', 'tTTTt', '.www.', '.wDw.', '.p.p.', '.p.p.'], { t: '#7a5a32', T: '#b08d55', w: '#6b5a44', D: '#2a1a10', p: '#4b4236' }, 66, 82);
+      },
+      boss(c, x, y, t) {
+        // the hydra's den: a mossy rock outcrop with a fanged cave mouth, eyes glinting in the dark
+        rockMass(c, x, y - 2, 34, 20, this.seed);
+        rockMass(c, x - 24, y + 8, 12, 7, this.seed + 3); rockMass(c, x + 26, y + 9, 10, 6, this.seed + 4);
+        // cave mouth: an arch, wider at the base, graded dark inside
+        for (let yy = -9; yy <= 10; yy++) { const hw = Math.round(11 * Math.sqrt(Math.max(0, 1 - ((yy - 10) / 20) ** 2))); for (let xx = -hw; xx <= hw; xx++) c.px(x + xx, y + yy, yy < -4 ? '#121612' : yy < 3 ? '#0b0e0b' : '#060806'); c.px(x - hw - 1, y + yy, '#2e362b'); c.px(x + hw + 1, y + yy, '#1f251c'); }
+        // rock fangs hanging over the mouth
+        [[-8, 4], [-4, 6], [0, 3], [4, 5], [8, 4]].forEach(([dx, len]) => { for (let k = 0; k < len; k++) { const w = Math.max(0, 1 - Math.floor(k / 2)); for (let xx = -w; xx <= w; xx++) c.px(x + dx + xx, y - 9 + k, k === len - 1 ? '#9aa196' : '#68745f'); } });
+        // three pairs of eyes: the hydra's heads
+        [[-6, 1], [1, -2], [6, 2]].forEach(([dx, dy]) => { c.px(x + dx, y + dy, '#ffd86b'); c.px(x + dx + 2, y + dy, '#ffd86b'); c.px(x + dx, y + dy + 1, '#b56a18'); c.px(x + dx + 2, y + dy + 1, '#b56a18'); });
+        // vines over the lip
+        [-16, -11, 9, 14, 19].forEach((dx, i) => { const len = 4 + (i * 3) % 6; for (let k = 0; k < len; k++) c.px(x + dx + (k % 3 === 2 ? 1 : 0), y - 12 + k, k % 2 ? '#3f6634' : '#5a8a4a'); });
+        // bones and a skull at the threshold
+        const SKULL = ['.ooo.', 'oeoeo', 'ooooo', '.o.o.']; c.draw(SKULL, { o: '#e6dccb', e: '#1a1410' }, x - 18, y + 10);
+        [[12, 13], [16, 12], [-10, 14]].forEach(([dx, dy]) => { for (let k = 0; k < 4; k++) c.px(x + dx + k, y + dy + (k === 0 || k === 3 ? -1 : 0), '#d8cfb6'); });
+      },
+      animate(c, t, s) { // fireflies + bubbling pools
+        for (let k = 0; k < 40; k++) { if (((t + k * 3) % 9) > 4) continue; const x = Math.floor(rnd(k, 50, s) * W + Math.sin((t + k) / 3) * 2), y = Math.floor(rnd(k, 51, s) * H + Math.cos((t + k) / 4) * 2); c.px(x, y, '#ffe98a'); c.blend(x + 1, y, '#ffe98a', .35); c.blend(x - 1, y, '#ffe98a', .35); }
+        for (let k = 0; k < 25; k++) { const x = Math.floor(rnd(k, 60, s) * W), y = Math.floor(rnd(k, 61, s) * H); if (fbm(x, y, s) > .63 && (t + k) % 6 < 2) c.px(x, y, '#6f9a86'); }
+      },
+    },
+
+    // ---------------- World 6: fortress (epic 2-3) ----------------
+    fortress: {
+      seed: 66, stages: [[28,152],[86,140],[140,154],[176,118],[228,104],[300,64]], bends: [-.2,.2,-.25,.15,.1],
+      sprite: [TOWER, TOWERP, 7, 12], road: { core: ['#b0b0bc', '#8e8ea0'], edge: '#4b4f62', overWater: true, water: ['#8a6a3e', '#5e4428'] },
+      center: [300, 66],
+      terrain(x, y, s) {
+        const [cx, cy] = this.center, d = Math.hypot((x - cx) * 1.15, y - cy), chk = (x + y) & 1;
+        if (d < 40) return chk ? '#9a9aa8' : '#8e8ea0';                       // courtyard
+        if (d < 45) { const a = Math.atan2(y - cy, x - cx); return d > 43.5 ? (Math.floor(a * 30) & 1 ? '#c9cee0' : '#5b5f74') : d > 41 ? '#a3a9bf' : '#6f7488'; } // wall + crenellations
+        if (d < 52) return d < 46 ? '#2a2f3d' : (chk && d > 51 ? '#a9cfe3' : '#2c5878'); // moat
+        const rd = riverDist(x, y, 100, 16, 42, s);
+        if (rd < 4.5 && d > 56) return rd > 3.6 ? (chk ? '#a9cfe3' : '#2c5878') : (x + Math.floor(y / 2)) % 11 === 0 ? '#3f74a0' : '#2c5878';
+        if (x > 8 && x < 128 && y > 14 && y < 72) { // patchwork farm fields with hedges
+          const fx = Math.floor((x - 8) / 30), fy = Math.floor((y - 14) / 20), lx = (x - 8) % 30, ly = (y - 14) % 20;
+          if (lx < 1 || ly < 1) return '#2f5a35';
+          const crop = (fx + fy * 2) % 3;
+          return crop === 0 ? (ly % 3 === 0 ? '#8a7a3a' : '#b8a254') : crop === 1 ? (ly % 3 === 0 ? '#3f6a37' : '#6f9a4a') : (lx % 4 === 0 ? '#6b4a2a' : '#8a6a3e');
+        }
+        const g = fbm(x + 900, y + 900, s), hill = Math.max(0, 1 - d / 120) * .25;
+        const v = g + hill;
+        return v < .45 ? '#4f7a46' : v < .6 ? (Math.abs(v - .53) < .012 && chk ? '#5d8a4e' : '#57834b') : v < .7 ? '#679656' : '#74a35f';
+      },
+      decorate(c, s, roads, stages) {
+        const TREE = ['..ggg..', '.gLgLg.', 'gLgggLg', 'ggLgggg', 'dgggggd', '.ddgdd.', '...t...', '...t...'];
+        for (let y = 6; y < H - 6; y += 7) for (let x = 4; x < W - 8; x += 7) { const jx = x + Math.floor(rnd(x, y, s) * 4), jy = y + Math.floor(rnd(x, y, s + 1) * 3); if (Math.hypot((jx - this.center[0]) * 1.15, jy - this.center[1]) < 58 || vn(jx / 12, jy / 12, s + 9) < .55 || near(jx + 3, jy + 4, stages, 12)) continue; let blk = false; for (let dy = -1; dy < 10 && !blk; dy++) for (let dx = -1; dx < 8; dx++) if (roads[(jy + dy) * W + jx + dx]) { blk = true; break; } if (!blk) c.draw(TREE, { g: '#2f5a35', L: '#4f8a52', d: '#22432a', t: '#5a3d22' }, jx, jy); }
+        // village houses along the road
+        const HOUSE = ['..rrr..', '.rRRRr.', 'rRRRRRr', '.wwwww.', '.wDwSw.', '.wDwww.'];
+        [[48, 118], [62, 126], [118, 138], [196, 136], [208, 146], [160, 92]].forEach(([x, y], k) => { if (!roads[(y + 3) * W + x + 3]) c.draw(HOUSE, { r: k % 2 ? '#8e2f2a' : '#6b4a2a', R: k % 2 ? '#c2463f' : '#9a6a3a', w: '#d8cdb4', D: '#3a2516', S: '#ffd86b' }, x, y); });
+        // windmill tower (blades animate)
+        c.draw(['..oo..', '.osso.', '.osso.', '.osso.', 'osssso', 'osDsso', 'oooooo'], { o: '#4b3a2a', s: '#d8cdb4', D: '#3a2516' }, 145, 74);
+        // banners on the wall
+        for (let k = 0; k < 10; k++) { const a = k / 10 * Math.PI * 2, x = this.center[0] + Math.cos(a) * 42 / 1.15, y = this.center[1] + Math.sin(a) * 42; c.px(x, y - 3, '#2a1a10'); c.px(x, y - 2, '#2a1a10'); c.px(x + 1, y - 3, '#c2463f'); c.px(x + 2, y - 3, '#c2463f'); c.px(x + 1, y - 2, '#c2463f'); }
+      },
+      boss(c, x, y) {
+        // the citadel: central keep with a tiled roof, two round towers, curtain wall with an arched gate
+        brickFace(c, x - 10, y - 36, 20, 26);                       // keep behind
+        cone(c, x, y - 37, 13, 12);                                  // keep roof
+        for (let k = 0; k < 5; k++) c.px(x, y - 50 - k, k === 4 ? '#ffe08a' : '#c79f4a'); // finial
+        slit(c, x - 5, y - 30, true); slit(c, x + 4, y - 30, false); slit(c, x - 1, y - 24, true);
+        for (const s of [-1, 1]) { tower(c, x + s * 20, y - 32, 6, 32); cone(c, x + s * 20, y - 33, 8, 11); flag(c, x + s * 20, y - 45, '#d9513f'); slit(c, x + s * 20 - 1, y - 24, s < 0); slit(c, x + s * 20 - 1, y - 14, true); }
+        brickFace(c, x - 15, y - 14, 30, 15);                        // curtain wall
+        merlons(c, x - 15, y - 15, 30);
+        // arched gate with a portcullis
+        for (let yy = -9; yy <= 0; yy++) { const hw = yy < -6 ? Math.round(4 * Math.sqrt(Math.max(0, 1 - ((yy + 6) / 3.2) ** 2))) : 4; for (let xx = -hw; xx <= hw; xx++) c.px(x + xx, y + yy, (xx % 2 === 0 || yy % 3 === 0) && yy > -8 ? '#3e4256' : '#0d0f17'); c.px(x - hw - 1, y + yy, STONE[0]); c.px(x + hw + 1, y + yy, STONE[2]); }
+        for (let xx = -4; xx <= 4; xx++) c.px(x + xx, y - 10 - (Math.abs(xx) > 2 ? 0 : 1), STONE[0]);
+        // banners either side of the gate
+        for (const s of [-1, 1]) for (let k = 0; k < 9; k++) for (let w = 0; w < 3; w++) { if (k === 8 && w === 1) continue; c.px(x + s * 9 + w - 1, y - 12 + k, k === 3 && w === 1 ? '#e8b84a' : w === 2 ? '#8e2f2a' : '#c2463f'); }
+      },
+      isWater(x, y, s) { const d = Math.hypot((x - this.center[0]) * 1.15, y - this.center[1]); return (d >= 45 && d < 52) || (riverDist(x, y, 100, 16, 42, s) < 4.5 && d > 56); },
+      wall: '#4a3a2a', bossBox: [30, 52, 12], wallPattern: 'brick', off: 14,
+      isMasonry(x, y) { return Math.hypot((x - this.center[0]) * 1.15, y - this.center[1]) < 47; },
+      height(x, y, s) { const d = Math.hypot((x - this.center[0]) * 1.15, y - this.center[1]); if (d < 41) return 14; if (d < 45) return 22; if (this.isWater(x, y, s)) return 0; return 3 + Math.max(0, 1 - d / 140) * 10 + (fbm(x + 30, y, s + 50) > .62 ? 3 : 0); },
+      animate(c, t) {
+        // windmill blades turning
+        const cx = 148, cy = 75; for (let b = 0; b < 4; b++) { const a = t * .25 + b * Math.PI / 2; for (let r = 2; r < 12; r++) { c.px(cx + Math.cos(a) * r, cy + Math.sin(a) * r, r > 4 ? '#e6dccb' : '#6b4a2a'); if (r > 4) c.px(cx + Math.cos(a + .18) * r, cy + Math.sin(a + .18) * r, '#bfb49e'); } }
+        // torches flicker around the wall
+        for (let k = 0; k < 14; k++) { const a = (k + .5) / 14 * Math.PI * 2, x = Math.round(this.center[0] + Math.cos(a) * 44 / 1.15), y = Math.round(this.center[1] + Math.sin(a) * 44); const f = (t + k) % 3; c.px(x, y - 1, f ? '#ffb347' : '#ffd86b'); c.px(x, y - 2 - (f === 2), '#ff7a3a'); c.blend(x + 1, y - 1, '#ffb347', .4); c.blend(x - 1, y - 1, '#ffb347', .4); }
+      },
+    },
+
+    // ---------------- World 12: summit (epic 4) ----------------
+    summit: {
+      seed: 120, stages: [[34,164],[104,156],[176,148],[146,116],[214,98],[300,46]], bends: [.15,-.2,.3,-.3,.2], sky: 26,
+      sprite: [SHRINE, SHRINEP, 9, 8], road: { core: ['#e6ebf3', '#cfd7e6'], edge: '#7b8599', water: ['#8a6a3e', '#5e4428'] },
+      chasm(x, y, s) { return y > 62 ? Math.abs(x - (186 + Math.sin(y / 14) * 5 + (vn(y / 20, 3, s) - .5) * 8)) : 99; },
+      isWater(x, y, s) { return this.chasm(x, y, s) < 3.4; },
+      wall: '#3e4256', wallPattern: 'strata', background: [13, 16, 36], off: 40, bossBox: [18, 40, 8],
+      height(x, y, s) { const ridge = this.sky + Math.round(vn(x / 14, 0, s + 3) * 16 + vn(x / 5, 0, s + 4) * 5) - 6; if (y < ridge) return 0; if (this.chasm(x, y, s) < 3.4) return 0; if (((x - 76) / 38) ** 2 + ((y - 120) / 13) ** 2 < 1) return 8; const sm = vn(x / 30, y / 30, s) * .6 + vn(x / 13, y / 13, s + 1) * .4; const e = sm * .55 + (1 - y / H) * .65 + Math.max(0, 1 - Math.hypot(x - 300, y - 40) / 90) * .25; return Math.max(5, (e - .42) * 70); },
+      elev(x, y, s) { return fbm(x, y, s) * .55 + (1 - y / H) * .65 + Math.max(0, 1 - Math.hypot(x - 300, y - 40) / 90) * .25; },
+      terrain(x, y, s) {
+        const ridge = this.sky + Math.round(vn(x / 14, 0, s + 3) * 16 + vn(x / 5, 0, s + 4) * 5) - 6;
+        if (y < ridge) { // night sky
+          const t = Math.max(0, y / ridge); const base = mix(hex('#0d1024'), hex('#2a2350'), t);
+          return rnd(x, y, s + 8) > .985 ? '#dfe6f2' : base;
+        }
+        const chk0 = (x + y) & 1;
+        const lake = ((x - 76) / 38) ** 2 + ((y - 120) / 13) ** 2;
+        if (lake < 1) return lake > .8 ? '#dfe6f2' : ((x * 3 + y * 7) % 23 === 0 || (x - y * 2) % 31 === 0 ? '#eaf6ff' : (chk0 ? '#9cc3dd' : '#a9cfe3'));
+        const cd = this.chasm(x, y, s);
+        if (cd < 3.4) return cd < 2.2 ? '#07080e' : '#3e4256';
+        const e = this.elev(x, y, s), shade = this.elev(x - 1, y - 1, s) - e, chk = (x + y) & 1;
+        if (e > .82) return shade > .004 ? '#c9d2e2' : '#eef2f8';
+        if (e > .74) return chk && shade > 0 ? '#c9d2e2' : (shade > .004 ? '#9aa3b8' : '#dfe5ef');
+        if (e > .6) return shade > .004 ? '#4e5268' : (fbm(x + 200, y, s) > .66 ? '#9cc3dd' : '#6d7287');
+        if (e > .52) return chk ? '#5d6178' : '#3f5e3a';
+        return fbm(x + 700, y, s) > .55 ? '#2f4a33' : '#3a5a36';
+      },
+      decorate(c, s, roads, stages) {
+        const PINE = ['...g...', '..ggg..', '..gLg..', '.ggggg.', '.gLgLg.', 'ggggggg', '...t...'];
+        for (let y = 40; y < H - 6; y += 6) for (let x = 2; x < W - 8; x += 6) { const jx = x + Math.floor(rnd(x, y, s) * 4), jy = y + Math.floor(rnd(x, y, s + 1) * 3); const e = this.elev(jx, jy, s); if (e > .56 || vn(jx / 9, jy / 9, s + 11) < .45 || near(jx + 3, jy + 3, stages, 11)) continue; let blk = false; for (let dy = -1; dy < 8 && !blk; dy++) for (let dx = -1; dx < 8; dx++) if (roads[(jy + dy) * W + jx + dx]) { blk = true; break; } if (!blk) c.draw(PINE, { g: '#2a4a35', L: '#e6ebf3', t: '#4a3420' }, jx, jy); }
+      },
+      boss(c, x, y) {
+        // three-tier pagoda: stone plinth, plaster walls with red pillars and lattice, upturned tiled eaves, gold finial
+        for (let k = 0; k < 4; k++) for (let dx = -18 + k; dx <= 18 - k; dx++) c.px(x + dx, y + 3 - k, k === 0 ? '#4e5268' : dx < 0 ? '#a3a9bf' : '#7b8196');
+        const tiers = [[30, 0, 9], [22, -14, 8], [14, -26, 7]];
+        tiers.forEach(([w, oy, wallH], ti) => {
+          const hw = w / 2;
+          for (let yy = 0; yy < wallH; yy++) for (let xx = -hw + 2; xx <= hw - 2; xx++) {
+            const pillar = Math.abs(xx) === hw - 2 || xx === 0 || (ti === 0 && Math.abs(xx) === Math.round(hw / 2));
+            const lattice = !pillar && yy > 1 && yy < wallH - 1 && ((xx + yy) % 2 === 0) && Math.abs(xx) < hw - 3;
+            c.px(x + xx, y + oy - yy, pillar ? (xx < 0 ? '#c2463f' : '#8e2f2a') : lattice ? (yy % 3 ? '#ffd86b' : '#b07a2a') : (xx < 0 ? '#efe7d4' : '#cdbfa4'));
+          }
+          // eaves: tiled roof that sweeps up at the ends
+          const ry = y + oy - wallH;
+          for (let r = 0; r < 5; r++) { const span = hw + 4 - r; for (let xx = -span; xx <= span; xx++) { const tip = Math.abs(xx) >= span - 1 && r < 2 ? -1 : 0; const t = (xx + span) / (2 * span); c.px(x + xx, ry - r + tip, r === 0 ? '#2a1a14' : r % 2 ? (t < .45 ? '#4a5a7a' : '#34405a') : (t < .45 ? '#5d6f94' : '#3e4a66')); } }
+          for (let xx = -hw - 4; xx <= hw + 4; xx++) c.px(x + xx, ry - 5, '#c79f4a');
+          for (const s of [-1, 1]) { c.px(x + s * (hw + 4), ry + 1, '#2a1a10'); c.px(x + s * (hw + 4), ry + 2, '#ffb347'); c.px(x + s * (hw + 4), ry + 3, '#ff8a3a'); }
+        });
+        for (let k = 0; k < 9; k++) c.px(x, y - 47 - k, k % 3 === 1 ? '#ffe08a' : '#c79f4a');
+        c.px(x - 1, y - 52, '#c79f4a'); c.px(x + 1, y - 52, '#a87d22'); c.px(x, y - 57, '#fff3c4');
+      },
+      bossTop: 58, bossFx(c, x, top, t) { for (let y = 0; y < top; y++) c.blend(x, y, '#ffe98a', .25 + .15 * Math.sin((y + t) / 3)); },
+      animate(c, t, s) {
+        // aurora ribbons in the sky
+        for (let x = 0; x < W; x++) { const y0 = 6 + Math.sin(x / 26 + t / 5) * 4 + Math.sin(x / 9 - t / 3) * 1.5; for (let k = 0; k < 5; k++) { const y = Math.round(y0 + k); if (y < 0 || y > 22) continue; c.blend(x, y, k < 2 ? '#5fe0b0' : '#8a6ad8', (5 - k) / 9 * (.6 + .4 * Math.sin(x / 17 + t / 4))); } }
+        // waterfall off the cliff into a plunge pool
+        for (let y = 58; y < 86; y++) for (let x = 262; x < 267; x++) c.px(x, y, ((y - t * 2 + x * 3) % 6 < 2) ? '#ffffff' : (x === 262 || x === 266 ? '#6f9ac0' : '#a9cfe3'));
+        for (let k = 0; k < 14; k++) { const a = k / 14 * Math.PI * 2; c.blend(264 + Math.cos(a) * (6 + (t % 3)), 88 + Math.sin(a) * 2.5, '#ffffff', .7); }
+        // snowfall
+        for (let k = 0; k < 120; k++) { const x = Math.floor((rnd(k, 70, s) * W + t * (1 + k % 3) * .6 + Math.sin((t + k) / 5) * 3) % W), y = Math.floor((rnd(k, 71, s) * H + t * (1 + k % 2)) % H); c.blend(x, y, '#ffffff', .85); }
+      },
+    },
+
+    // ---------------- World 18: spire (epic 5) ----------------
+    spire: {
+      seed: 180, stages: [[36,138],[104,122],[166,150],[216,100],[276,130],[332,64]], bends: [.15,-.25,.25,-.25,.1],
+      sprite: [OBELISK, OBELISKP, 5, 10], road: { core: ['#ffcf9e', '#ff9a5a'], edge: null, glow: true },
+      background: [7, 6, 15], wall: '#2e2540', off: 18, bossBox: [12, 72, 4],
+      height(x, y) { return this.islands.some(([cx, cy, rx, ry]) => ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 < 1) ? 4 : 0; },
+      islands: [[36,142,24,9],[104,126,22,8],[166,154,22,8],[216,104,20,8],[276,134,22,8],[332,74,40,14]],
+      terrain(x, y, s) {
+        const n = fbm(x, y, s), chk = (x + y) & 1;
+        let base = mix(hex('#07060f'), hex('#1d1238'), Math.max(0, y) / H);
+        if (n > .55) base = mix(base, hex('#3a1f5c'), (n - .55) * 2.2);
+        if (n > .62 && chk) base = mix(base, hex('#4a2a6e'), .5);
+        if (fbm(x + 300, y, s + 5) > .64) base = mix(base, hex('#16304a'), .45);
+        if (rnd(x, y, s + 9) > .992) base = hex('#dfe6f2');
+        return base;
+      },
+      decorate(c, s, roads, stages) {
+        // floating islands: grassy top, rocky underside with glowing crystals
+        this.islands.forEach(([cx, cy, rx, ry], i) => {
+          for (let x = -rx; x <= rx; x++) {
+            const f = 1 - (x / rx) ** 2; if (f <= 0) continue;
+            const topH = Math.round(Math.sqrt(f) * ry), depth = Math.round(f * ry * 2.6 + vn((cx + x) / 4, i, s + 30) * 6);
+            for (let y = -topH; y <= topH; y++) { const chk = (x + y) & 1; c.px(cx + x, cy + y, Math.abs(y) === topH || Math.abs(x) === rx ? '#22381f' : (vn((cx + x) / 6, (cy + y) / 6, s + 31) > .55 ? (chk ? '#4f7a5a' : '#45704f') : '#3c6247')); }
+            for (let y = topH + 1; y <= topH + depth; y++) { const col = y === topH + depth ? '#120e1c' : x > 0 ? '#2e2540' : '#3d3156'; c.px(cx + x, cy + y, rnd(cx + x, cy + y, s + 32) > .975 ? '#8fe3df' : col); }
+          }
+          // chains hanging into the void
+          for (const side of [-1, 1]) { const x0 = cx + side * Math.round(rx * .6), y0 = cy + Math.round(ry * 1.4); const len = 10 + Math.round(rnd(i, side, s) * 16); for (let k = 0; k < len; k++) c.px(x0 + (k % 4 === 3 ? side : 0), y0 + k, k % 2 ? '#5b5f74' : '#8a8fa6'); }
+        });
+        // ruined arches on some islands
+        const ARCH = ['.ooooooo.', 'osSsssSso', 'os.....so', 'os.....so', 'os.....so', 'oo.....oo'];
+        [[1, -14], [3, -13], [4, 12]].forEach(([i, dx]) => { const [cx, cy] = this.islands[i]; c.draw(ARCH, { o: '#2a2238', s: '#6a5a8a', S: '#9a8aba' }, cx + dx - 4, cy - 9); });
+        // floating rock shards (static ones; more drift in animate)
+        [[70, 40], [140, 70], [250, 40], [196, 160], [370, 120]].forEach(([x, y]) => c.draw(['.oo.', 'oRro', '.or.', '..o.'], { o: '#120e1c', R: '#5a4a7a', r: '#3d3156' }, x, y));
+      },
+      boss(c, x, y) {
+        // obsidian spire: stepped plinth, tapering bevelled shaft with glowing rune bands, crystal crown
+        for (let k = 0; k < 5; k++) for (let dx = -14 + k * 2; dx <= 14 - k * 2; dx++) c.px(x + dx, y - k, k === 0 ? '#120e1c' : dx < 0 ? '#4a3d66' : '#2e2540');
+        for (let yy = 0; yy < 62; yy++) {
+          const w = Math.round(9 - yy / 9), yr = y - 5 - yy;
+          for (let xx = -w; xx <= w; xx++) {
+            let col = xx <= -w + 1 ? '#7a6aa0' : xx < 0 ? '#3d3156' : xx < w - 1 ? '#271f3a' : '#16121f';
+            if (Math.abs(xx) === w) col = '#0c0a14';
+            if (yy % 9 === 4 && Math.abs(xx) < w) col = Math.abs(xx) % 2 ? '#ff9a5a' : '#ffcf9e';
+            if (yy % 9 === 5 && Math.abs(xx) < w - 1) col = '#b4552a';
+            c.px(x + xx, yr, col);
+          }
+        }
+        // crystal crown
+        const top = y - 68;
+        for (let r = 0; r < 7; r++) for (let xx = -Math.min(r, 6 - r + 1); xx <= Math.min(r, 6 - r + 1); xx++) c.px(x + xx, top - 6 + r, xx < 0 ? '#b9fff8' : xx === 0 ? '#e8fffd' : '#4fb8b0');
+        for (const s of [-1, 1]) for (let r = 0; r < 4; r++) for (let xx = -Math.min(r, 3 - r); xx <= Math.min(r, 3 - r); xx++) c.px(x + s * 7 + xx, top + r - 1, xx <= 0 ? '#8fe3df' : '#2c8a7e');
+        // arched doorway at the base
+        for (let yy = 0; yy < 7; yy++) { const hw = yy > 4 ? 1 : 2; for (let xx = -hw; xx <= hw; xx++) c.px(x + xx, y - 5 - yy, yy < 3 ? '#ff9a5a' : '#ffcf9e'); }
+      },
+      bossTop: 76, bossFx(c, x, top, t) { for (let y = 0; y < top; y++) { c.blend(x, y, '#b9fff8', .45 + .2 * Math.sin((y - t * 2) / 3)); c.blend(x - 1, y, '#4fb8b0', .25); c.blend(x + 1, y, '#4fb8b0', .25); } },
+      animate(c, t, s) {
+        for (let k = 0; k < 60; k++) { const x = Math.floor(rnd(k, 80, s) * W + Math.sin((t + k) / 4) * 2), y = Math.floor((rnd(k, 81, s) * H - t * (1 + k % 3) * .7 + H * 10) % H); c.blend(x, y, k % 4 ? '#ff9a5a' : '#ffe1c4', .8); }
+        if (t % 37 === 0 || t % 37 === 1) { let x = 300 + (t % 5) * 6; for (let y = 0; y < 40; y++) { x += Math.round((rnd(y, t, 3) - .5) * 3); c.px(x, y, '#ffffff'); c.blend(x + 1, y, '#b9fff8', .5); } }
+        // drifting rocks
+        [[40, 90, 0], [130, 30, 2], [230, 150, 4], [300, 20, 6], [360, 150, 8]].forEach(([x, y, p]) => c.draw(['.oo.', 'oRro', 'orro', '.oo.'], { o: '#120e1c', R: '#6a5a8a', r: '#3d3156' }, x + Math.round(Math.sin((t + p * 5) / 9) * 3), y + Math.round(Math.cos((t + p * 3) / 11) * 2)));
+        // pulse along the light bridges
+        this._bridge && this._bridge.forEach(([x, y], i) => { if ((i - t * 3) % 24 < 3 && (i - t * 3) % 24 >= 0) c.px(x, y, '#ffffff'); });
+      },
+    },
+  };
+
+  const WORLDS = [
+    { biome: 'swamp', title: 'World 1 · Query Swamp', epic: 1, sub: 'SQL & SOLID', labels: ['Joins & NULL', 'SOLID I: SRP & OCP', 'GROUP BY & aggregates', 'SOLID II: LSP, ISP, DIP', 'Strategy pattern', 'The Switch Monster'] },
+    { biome: 'fortress', title: 'World 6 · Auth Fortress', epic: 3, sub: 'Auth & security', labels: ['OAuth 2.0 & OIDC', 'JWTs', 'Auth0 in practice', 'Authorisation & tenancy', 'OWASP Top 10', 'The Token Heist'] },
+    { biome: 'summit', title: 'World 12 · Design Summit', epic: 4, sub: 'Systems & operations', labels: ['API design', 'Observability', 'SLOs & incidents', 'ADRs & trade-offs', 'System design method', 'FINAL BOSS · Phase 1'] },
+    { biome: 'spire', title: 'World 18 · Staff Spire', epic: 5, sub: 'Leadership & LLMs in prod', labels: ['LLMs in production', 'Technical debt', 'Mentoring & feedback', 'Technical writing', 'Senior → Staff', 'The Staff Loop'] },
+  ];
+  const STATE = i => (i === 0 || i === 3) ? 'done' : i === 1 ? 'cur' : 'open'; // sample: any stage can be played, in any order
+
+  const page = document.getElementById('wm-page');
+  const renders = [];
+  WORLDS.forEach(w => {
+    const B = BIOMES[w.biome], s = B.seed;
+    page.insertAdjacentHTML('beforeend', `<div><div class="wm-head"><b>${w.title}</b><span>${w.sub}</span><span class="epic">${'★'.repeat(w.epic)}${'☆'.repeat(5 - w.epic)}</span></div><div class="wm-frame"><canvas width="${W}" height="${H}"></canvas></div></div>`);
+    const frame = page.lastElementChild.querySelector('.wm-frame'), cv = frame.querySelector('canvas'), ctx = cv.getContext('2d');
+    const img = new ImageData(W, H), c = makeCanvas(img);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) c.px(x, y, B.terrain(x, y, s));
+    const roads = roadMask(B.stages, s, B.wiggle ?? .55);
+    B.decorate && B.decorate(c, s, roads, B.stages);
+    // road
+    const bridge = [];
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (roads[i]) {
+        if (B.road.glow) { c.px(x, y, (x + y) % 2 ? B.road.core[0] : B.road.core[1]); bridge.push([x, y]); continue; }
+        const wet = B.isWater ? B.isWater(x, y, s) : false;
+        const cols = wet ? (B.road.water || ['#8a6a3e', '#5e4428']) : B.road.core;
+        c.px(x, y, (x + y) % 3 === 0 ? cols[1] : cols[0]);
+      } else if (B.road.edge && (roads[i - 1] || roads[i + 1] || roads[i - W] || roads[i + W])) c.px(x, y, B.road.edge);
+      else if (B.road.glow && (roads[i - 1] || roads[i + 1] || roads[i - W] || roads[i + W])) c.blend(x, y, '#ff9a5a', .35);
+    }
+    B._bridge = bridge;
+    // stage sprites
+    const [spr, pal, sw, sh] = B.sprite;
+    B.stages.slice(0, 5).forEach(([x, y], i) => {
+      const st = STATE(i);
+      c.draw(spr, pal, x - Math.floor(sw / 2), y - sh);
+      if (st === 'done') c.draw(FLAG, { p: '#2a1a10', F: '#ffd86b' }, x + Math.ceil(sw / 2), y - sh - 2);
+    });
+    B.boss(c, B.stages[5][0], B.stages[5][1], 0);
+    // 3/4 view: raise every pixel by its terrain height and fill each drop with a shaded cliff face
+    const OFF = B.off ?? 0, PH = H + OFF;
+    cv.height = PH; frame.style.height = PH * SC + 'px'; cv.style.height = PH * SC + 'px';
+    const hm = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) hm[y * W + x] = B.height ? Math.round(B.height(x, y, s) / 2) * 2 : 0;
+    const flatten = (x0, y0, w, up, down) => { const base = hm[Math.round(y0) * W + Math.round(x0)]; for (let y = Math.round(y0 - up); y <= y0 + down; y++) for (let x = Math.round(x0 - w); x <= x0 + w; x++) if (x >= 0 && y >= 0 && x < W && y < H) hm[y * W + x] = base; };
+    B.stages.slice(0, 5).forEach(([x, y]) => flatten(x, y, 7, 15, 2));
+    const [bw, bu, bd] = B.bossBox || [20, 30, 4]; flatten(B.stages[5][0], B.stages[5][1], bw, bu, bd);
+    const hAt = (x, y) => hm[Math.max(0, Math.min(H - 1, Math.round(y))) * W + Math.max(0, Math.min(W - 1, Math.round(x)))];
+    const out = new ImageData(W, PH), bg = B.background || [12, 12, 22], wallC = hex(B.wall || '#3a3040');
+    const project = () => {
+      const o = out.data, src = img.data;
+      for (let i = 0; i < W * PH; i++) { o[i * 4] = bg[0]; o[i * 4 + 1] = bg[1]; o[i * 4 + 2] = bg[2]; o[i * 4 + 3] = 255; }
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, h = hm[i], sy = y + OFF - h, hn = y + 1 < H ? hm[i + W] : 0, bottom = y + 1 + OFF - hn;
+        const r = src[i * 4], g = src[i * 4 + 1], b = src[i * 4 + 2];
+        const lit = y > 0 && hm[i - W] < h;
+        const put = (yy, col) => { if (yy < 0 || yy >= PH) return; const j = (yy * W + x) * 4; o[j] = col[0]; o[j + 1] = col[1]; o[j + 2] = col[2]; };
+        put(sy, lit ? [r * 1.16, g * 1.16, b * 1.16] : [r, g, b]);
+        const tall = bottom - sy >= 8;
+        for (let yy = sy + 1; yy < bottom; yy++) { const d = yy - sy; let m = mix([r, g, b], wallC, .55), k = d <= 1 ? .78 : Math.max(.42, .62 - d * .012);
+          if (tall && B.wallPattern === 'brick' && (!B.isMasonry || B.isMasonry(x, y))) { const course = Math.floor(d / 3), joint = (x + (course % 2) * 3) % 6 === 0; m = hex(d % 3 === 0 || joint ? '#4b4f62' : (x + course) % 5 === 0 ? '#8a8fa6' : '#767b92'); k = d <= 1 ? 1 : Math.max(.55, .9 - d * .012); }
+          else if (tall && B.wallPattern === 'strata' && (d + Math.round(vn(x / 6, 0, 7) * 3)) % 5 === 0) k *= .78;
+          put(yy, [m[0] * k, m[1] * k, m[2] * k]); }
+      }
+      ctx.putImageData(out, 0, 0);
+    };
+    const base = new Uint8ClampedArray(img.data);
+    renders.push(t => { img.data.set(base); B.animate && B.animate(c, t, s); project(); });
+    // plaques
+    B.stages.forEach(([x, y], i) => {
+      const boss = i === 5, st = boss ? 'boss' : STATE(i);
+      const p = document.createElement('div'); p.className = 'wm-plaque ' + st;
+      p.innerHTML = boss ? '☠ ' + w.labels[i] : `<i>${w.title.match(/\d+/)[0]}-${i + 1}</i>${w.labels[i]}`;
+      p.style.left = x * SC + 'px'; p.style.top = (y - hAt(x, y) + OFF + (boss ? (w.biome === 'swamp' ? 18 : 12) : 2)) * SC + 'px';
+      frame.appendChild(p);
+    });
+    // the ninja at the current stage
+    const curI = [0, 1, 2, 3, 4].find(i => STATE(i) === 'cur');
+    const hero = document.createElement('canvas'); hero.width = 8; hero.height = 10; hero.className = 'wm-hero';
+    const hc = hero.getContext('2d'); NJ.forEach((r, yy) => [...r].forEach((ch, xx) => { if (NJP[ch]) { hc.fillStyle = NJP[ch]; hc.fillRect(xx, yy, 1, 1); } }));
+    const [hx, hy] = B.stages[curI];
+    Object.assign(hero.style, { width: 8 * SC + 'px', height: 10 * SC + 'px', left: (hx + Math.ceil(sw / 2) + 1) * SC + 'px', top: (hy - hAt(hx, hy) + OFF - 11) * SC + 'px' });
+    frame.appendChild(hero);
+  });
+  let t = 0; const tick = () => { renders.forEach(r => r(t)); t++; }; tick(); setInterval(tick, 160);
+})();
+</script>

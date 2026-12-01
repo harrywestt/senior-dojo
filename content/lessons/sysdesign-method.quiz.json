@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Gold-Plated Yeti",
+    "taunt": "Why ask where we're going? I've already packed for Everest, twice, and drawn the base camp in Kubernetes."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A colleague pastes this estimate for a new notifications API. One ECS task comfortably handles about 150 req/s. What does it print, and what does that mean for the service?",
+      "code": {
+        "file": "capacity.csx",
+        "lang": "cs",
+        "source": "// back-of-envelope for the notifications API\nconst int Tenants = 800;\nconst int UsersPerTenant = 25;\nconst int CallsPerUserPerDay = 300;\nconst double PeakFactor = 4.0;\n\nlong callsPerDay = (long)Tenants * UsersPerTenant * CallsPerUserPerDay;\ndouble avgQps = callsPerDay / 86_400.0;\ndouble peakQps = avgQps * PeakFactor;\nConsole.WriteLine($\"peak ≈ {peakQps:N0} req/s\");"
+      },
+      "options": [
+        "≈ 69 req/s. One task is plenty, even at peak.",
+        "≈ 2,778 req/s. We need around 20 tasks behind the load balancer.",
+        "≈ 278 req/s. Run at least two tasks, plus a third for headroom and redundancy.",
+        "≈ 6,944 req/s. The API must be split into several services."
+      ],
+      "answer": 2,
+      "explanation": "800 × 25 × 300 = 6 million calls a day. A day has 86,400 seconds, so the average is about 69 req/s. At a 4× peak that is about 278 req/s, which is roughly two tasks' worth. You want a third task, because one task dying at peak shouldn't take you over capacity.",
+      "tempting": "69 req/s is the average. Sizing for the average is the classic slip. The service falls over every weekday morning, when the real load is four times higher."
+    },
+    {
+      "type": "spot",
+      "prompt": "The design doc for the orders service says: \"Survives 10× load and the loss of an availability zone.\" The API runs on ECS tasks spread across three zones. Reviewing the Terraform, which line breaks the zone-outage claim? Click the line that causes it.",
+      "code": {
+        "file": "rds.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_db_instance\" \"orders\" {\n  identifier                   = \"orders-prod\"\n  engine                       = \"postgres\"\n  engine_version               = \"17\"\n  instance_class               = \"db.r7g.2xlarge\"\n  allocated_storage            = 500\n  max_allocated_storage        = 2000\n  multi_az                     = false\n  backup_retention_period      = 14\n  deletion_protection          = true\n  performance_insights_enabled = true\n}"
+      },
+      "answerLine": 8,
+      "explanation": "Spreading the API across three zones doesn't help if every request needs one database that lives in a single zone. When that zone goes down, the whole service goes with it. That one database is a single point of failure: one component whose loss takes everything down. With multi_az = true, RDS keeps a standby copy in another zone and fails over to it in a minute or two. Backups and deletion protection protect your data. They don't keep the service up."
+    },
+    {
+      "type": "order",
+      "prompt": "You're running a 45-minute design session for a new booking-reminders feature. Put these steps in the order you should take them.",
+      "items": [
+        "Agree what the feature must do, how fast and reliable it must be, and what is out of scope for v1",
+        "Estimate reminders per day, peak sends per second and storage growth",
+        "Sketch the API: endpoints, request and response shapes",
+        "Define the data model: tables, keys and the main queries they must serve",
+        "Draw the high-level boxes: API, queue, workers, database, email/SMS provider",
+        "Deep-dive the riskiest part, such as retries and duplicate sends to the SMS provider",
+        "Walk each tier for bottlenecks and single points of failure, and name the trade-offs taken"
+      ],
+      "explanation": "Requirements come first because they decide everything else. A reminder that may be five minutes late is a cron job. One that must land within a second is a different system. The estimate tells you whether scale is even a problem. The API and data model pin down what the boxes have to do, so the high-level design isn't guesswork. Deep dives go to the riskiest part, not the most fun part. Finishing on bottlenecks and failure points is how you stress-test the design before anyone builds it."
+    },
+    {
+      "type": "multi",
+      "prompt": "It's minute three of the booking-reminders session, and someone is already at the whiteboard drawing Step Functions. You pull the room back. Which questions should you settle before any boxes go up? Select all that apply.",
+      "options": [
+        "How many reminders a day, and how spiky is the peak (e.g. everyone booking 9am slots)?",
+        "How late can a reminder arrive before it's a bug: seconds, or minutes?",
+        "Should we use Step Functions or SQS with a Lambda consumer?",
+        "Is a duplicate SMS acceptable, or does each one cost money and annoy the customer?",
+        "Are SMS and email both in scope for v1, or email only?",
+        "Should the workers be written in .NET or TypeScript?"
+      ],
+      "answers": [
+        0,
+        1,
+        3,
+        4
+      ],
+      "explanation": "Volume, acceptable lateness, tolerance for duplicates and v1 scope are requirements. Each one changes the shape of the design. Lateness decides between a scheduled batch job and a near-real-time pipeline. Duplicate tolerance decides how hard you work at sending each message exactly once. Step Functions versus SQS, and .NET versus TypeScript, are implementation choices. Settle them after the requirements tell you what you need, or you end up designing around a tool instead of a problem."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each production situation to the most proportionate scaling move for that tier.",
+      "pairs": [
+        {
+          "left": "Tenant dashboards are 95% reads and the primary database sits at 70% CPU during business hours",
+          "right": "Add a read replica and send the dashboard queries to it"
+        },
+        {
+          "left": "Payment-provider webhooks arrive in bursts of 3,000 in ten seconds after batch settlements",
+          "right": "Accept fast, put each event on an SQS queue, and let workers process at a steady rate"
+        },
+        {
+          "left": "The stateless orders API is CPU-bound at peak; the database is barely busy",
+          "right": "Scale out more ECS tasks behind the load balancer"
+        },
+        {
+          "left": "audit_log grows by about 350 GB a year, and vacuum and index maintenance keep getting slower",
+          "right": "Partition the table by month and move old partitions to S3"
+        }
+      ],
+      "explanation": "Fix the tier that is actually under strain. A read-heavy load wants a replica. Bursty input wants a queue to absorb the spike, so workers drain it at their own pace. A stateless app tier scales by adding copies. An append-only table that keeps growing wants time-based partitions, so old months can be detached and archived instead of slowing down every maintenance job. Each fix is the smallest one that removes the actual bottleneck."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "Current numbers: 40 writes/s at peak, 120 GB of data, one db.r7g.large at 15% CPU. The forecast is 3× growth over three years. A PR adds this router to spread tenants across 16 Postgres instances. What's your review?",
+      "code": {
+        "file": "TenantShardRouter.cs",
+        "lang": "cs",
+        "source": "// 16 Postgres instances, one per shard, so we're ready for scale\npublic sealed class TenantShardRouter(IReadOnlyList<string> connectionStrings)\n{\n    public string ForTenant(Guid tenantId)\n    {\n        var hash = (uint)tenantId.GetHashCode();\n        var shard = (int)(hash % (uint)connectionStrings.Count);\n        return connectionStrings[shard];\n    }\n}"
+      },
+      "options": [
+        "Approve. Sharding later is far harder than sharding now.",
+        "Approve, but switch to consistent hashing so shards can be added without moving every tenant.",
+        "Cut it to four shards to save on RDS cost, and keep the router.",
+        "Reject. One Postgres has years of headroom; record the metric that would make us revisit sharding."
+      ],
+      "answer": 3,
+      "explanation": "Even at 3× growth, the load is roughly 120 writes/s and 360 GB. One Postgres instance handles that easily. Sixteen databases mean sixteen sets of migrations, cross-tenant reports that no longer work as one query, and a bigger bill, all for scale you don't have. This is gold-plating. The senior move is to write down the trigger, such as 'revisit when primary CPU stays above 60% or writes pass 2,000/s', so the decision is made on evidence when the time comes.",
+      "tempting": "Consistent hashing is a real improvement on modulo routing, because adding a shard then moves only a few tenants instead of most of them. But it polishes a design that shouldn't exist yet. Better sharding is still sharding you don't need."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Estimate the load for a B2B SaaS app: 2,000 tenants, 50 users each, each user triggers 200 API calls a day, 10% of calls are writes, and peak is 5× the average. Every write adds one row to audit_log. Work out: (1) peak QPS (queries per second), (2) average and peak writes/sec, (3) audit_log growth per year, in rows and in GB, stating your bytes-per-row assumption and allowing for indexes. Then (4) say what breaks first on a single Postgres primary and why, and (5) propose the smallest fix that buys the next 2–3 years. Show your working in round numbers.",
+    "starter": "## Assumptions\n- Seconds per day ≈ \n- Bytes per audit_log row (incl. JSON payload) ≈ \n- Index overhead ≈ \n\n## Traffic\n- Users = \n- Calls/day = \n- Average QPS = \n- Peak QPS = \n\n## Writes\n- Average writes/sec = \n- Peak writes/sec = \n\n## audit_log growth\n- Rows/day = \n- Rows/year = \n- GB/year (data + indexes) = \n\n## What breaks first, and why\n\n\n## Smallest fix that buys 2–3 years\n\n",
+    "rubric": [
+      "Peak QPS correct with working: 100,000 users × 200 = 20M calls/day ÷ 86,400 ≈ 230 avg, × 5 ≈ 1,150–1,200 (4)",
+      "Writes correct: about 23/s average and about 115–120/s at peak (3)",
+      "audit_log growth: about 2M rows/day, about 730M rows/year, converted to GB with a stated row size (e.g. 500 B ≈ 365 GB) plus an index allowance (4)",
+      "Names what breaks first with a reason tied to the numbers, e.g. audit_log size slowing vacuum, index maintenance and backups, not raw QPS, which one Postgres handles (4)",
+      "Proportionate fix, e.g. monthly partitions, a retention policy with archive to S3, and a connection pooler, with no premature sharding or microservices (3)",
+      "Assumptions stated explicitly and numbers rounded sensibly, so a colleague could check the estimate in a minute (2)"
+    ],
+    "max": 20
+  }
+}

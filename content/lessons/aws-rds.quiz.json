@@ -1,0 +1,128 @@
+{
+  "monster": {
+    "name": "The Overdue Librarian",
+    "taunt": "Every one of your Lambdas borrowed a book and none of them gave it back. The reading room is full, and your restore drill was never rehearsed."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "A burst of 400 concurrent requests hits this Lambda. RDS starts refusing connections with 'too many clients already', even though each query takes 3 ms. Click the line that causes it.",
+      "code": {
+        "file": "Orders.Lambda/Function.cs",
+        "lang": "cs",
+        "source": "public class Function\n{\n    public async Task<OrderDto> Handler(GetOrderRequest req, ILambdaContext ctx)\n    {\n        var connString = Environment.GetEnvironmentVariable(\"DB_CONN\");\n        var dataSource = NpgsqlDataSource.Create(connString);\n        await using var conn = await dataSource.OpenConnectionAsync();\n        await using var cmd = conn.CreateCommand();\n        cmd.CommandText = \"SELECT id, status, total FROM orders WHERE id = @id\";\n        cmd.Parameters.AddWithValue(\"id\", req.OrderId);\n        await using var reader = await cmd.ExecuteReaderAsync();\n        return await reader.ReadAsync() ? Map(reader) : throw new NotFoundException(req.OrderId);\n    }\n}"
+      },
+      "answerLine": 6,
+      "explanation": "Each invocation builds a brand-new data source, and every data source has its own connection pool. Disposing the connection on line 7 doesn't close it. It goes back to that one-off pool, which nobody ever uses again and nobody disposes. So each warm execution environment collects one open, idle connection per call. Multiply that by 400 concurrent environments and you hit max_connections fast. The fix is to create the data source once, in a static field or the constructor, and give it a small Max Pool Size such as 1–2, because a single Lambda environment only handles one request at a time. Then add a hard cap on top: RDS Proxy, reserved concurrency, or both."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Users create an order. The React app invalidates the TanStack Query cache and refetches. About 1 in 20 times the order page shows 'Not found', and a refresh fixes it. What's the fix?",
+      "code": {
+        "file": "Api/OrderEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapPost(\"/orders\", async (CreateOrder cmd, WriteDb db) =>\n{\n    var order = Order.From(cmd);\n    db.Orders.Add(order);\n    await db.SaveChangesAsync();\n    return Results.Created($\"/orders/{order.Id}\", order.Id);\n});\n\napp.MapGet(\"/orders/{id:guid}\", async (Guid id, ReadReplicaDb db) =>\n    await db.Orders.AsNoTracking().FirstOrDefaultAsync(o => o.Id == id)\n        is { } o ? Results.Ok(o) : Results.NotFound());"
+      },
+      "options": [
+        "Add a Polly retry on 404 in the GET handler with a 200 ms back-off",
+        "Serve a user's reads of data they just wrote from the primary; keep the replica for lists and reports",
+        "Switch the read replica to synchronous replication so it can never fall behind",
+        "Wrap SaveChangesAsync in a serializable transaction so the commit is visible everywhere"
+      ],
+      "answer": 1,
+      "explanation": "RDS read replicas copy changes asynchronously. The write commits on the primary, and the replica applies it a few milliseconds or a few seconds later. If you read straight after writing, you can land in that gap. That's replica lag, and what users expect here is called read-your-writes. Route anything that reads back the user's own fresh data to the primary. That might be a detail page they've just created, or a short window after a write. Keep the replica for lag-tolerant reads such as dashboards and exports. Even better, return the created order in the POST response and seed the query cache with it, so there's no refetch at all.",
+      "tempting": "A retry looks cheap, but lag isn't bounded. Under heavy load or a long vacuum it can stretch to seconds or minutes. Then the retry either gives up anyway, or it turns every genuine 404 into a slow 404. It treats the symptom and puts the wait on the user."
+    },
+    {
+      "type": "multi",
+      "prompt": "A Lambda behind SQS and API Gateway scales to 800 concurrent environments during a promo, and the db.r6g.large RDS Postgres instance runs out of connections. Which changes genuinely fix it? Select all that apply.",
+      "options": [
+        "Put RDS Proxy between the Lambdas and the database",
+        "Create the NpgsqlDataSource once outside the handler, with Max Pool Size around 1–2",
+        "Set reserved concurrency on the function to cap how many environments can run at once",
+        "Raise max_connections in the parameter group to 5000",
+        "Have the API enqueue to SQS and let a consumer with capped concurrency do the database work",
+        "Add a read replica, which doubles the connection limit for writes"
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "explanation": "The real problem is many short-lived clients, each wanting its own connection. RDS Proxy keeps a small set of real connections to Postgres and shares them across thousands of Lambda clients. A single data source per environment stops each environment leaking pools. Reserved concurrency and an SQS buffer both put a hard ceiling on how many workers touch the database at once, which is often the simplest fix. Raising max_connections to 5000 just moves the cliff. Each Postgres connection is a separate server process with its own memory, so the instance starts swapping long before it reaches 5000. A read replica can't take writes at all, and its connection limit is separate from the primary's."
+    },
+    {
+      "type": "order",
+      "prompt": "A bad migration corrupted one tenant's invoice data yesterday afternoon on a shared multi-tenant RDS. Put the recovery steps in the order you should do them.",
+      "items": [
+        "Disable the job or deploy that's still writing bad data for that tenant",
+        "Pin the exact time of the bad change from deploy logs and audit rows, in UTC",
+        "Point-in-time restore to a new, separate instance just before that moment",
+        "Copy that tenant's rows from the restored instance into a staging schema on production",
+        "Diff staging against live rows and get sign-off on exactly what will change",
+        "Apply the tenant's rows in a single transaction and verify counts with the customer",
+        "Delete the temporary instance and write up how long each step actually took"
+      ],
+      "explanation": "Stop the damage first, or you'll be restoring a moving target. Next, decide the restore point from evidence, not memory. 'Yesterday 14:00' in which time zone? Point-in-time restore (PITR) always creates a new instance. You never restore over production, because that would roll back every other tenant too. Staging the rows next to live data turns a scary overwrite into a reviewable diff. That diff also shows rows the tenant legitimately created after 14:00, which you must not destroy. Last, clean up the temporary instance, because it costs money. Record the timings, because how long recovery takes (RTO) is only real once you've measured it."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each production situation to the RDS feature you'd reach for.",
+      "pairs": [
+        {
+          "left": "The primary's Availability Zone fails; the app must be back within two minutes with zero committed data lost",
+          "right": "Multi-AZ deployment"
+        },
+        {
+          "left": "Finance's month-end reports run 40-second scans and slow down checkout on the primary",
+          "right": "Read replica"
+        },
+        {
+          "left": "Upgrade Postgres 14 to 16 with under a minute of downtime and a way back if it misbehaves",
+          "right": "Blue/green deployment"
+        },
+        {
+          "left": "The bookings table triples on disk over a month while its row count stays flat",
+          "right": "Per-table autovacuum tuning in the parameter group"
+        }
+      ],
+      "explanation": "Multi-AZ keeps a synchronous standby in another zone. It's there for availability, not scale, and you can't query it. A read replica is the opposite: an asynchronous copy you can read from, but it lags. Blue/green builds an upgraded copy kept in sync by replication, then switches traffic over in about a minute, and the old environment stays available for rollback. When a table grows but its row count doesn't, that's bloat. Postgres updates and deletes leave dead row versions behind, and autovacuum can't keep up with a hot table on default settings. Lower its scale factor for that table, and use Performance Insights to check whether vacuum or locks are what's actually hurting. Aurora changes some of this. Its replicas share one storage layer, so failover is faster and lag is usually lower, but read-your-writes still applies."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "At 14:05 a migration drops the customers.vat_number column in production. Given this Terraform, what can you recover?",
+      "code": {
+        "file": "infra/rds.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_db_instance\" \"orders\" {\n  identifier              = \"orders-prod\"\n  engine                  = \"postgres\"\n  engine_version          = \"16.4\"\n  instance_class          = \"db.r6g.large\"\n  multi_az                = true\n  backup_retention_period = 0\n  deletion_protection     = true\n  parameter_group_name    = aws_db_parameter_group.orders.name\n}"
+      },
+      "options": [
+        "Fail over to the Multi-AZ standby, which still has the column",
+        "PITR to 14:04 from automated backups, then copy the column back",
+        "Only what's in your last manual snapshot, if one exists; set backup retention to 7+ days now",
+        "Restore from deletion protection, which keeps a copy of dropped objects"
+      ],
+      "answer": 2,
+      "explanation": "Setting backup_retention_period to 0 turns automated backups off. With no automated backups there are no transaction logs kept, so there's no point-in-time restore. The only way back is a manual snapshot, and you lose everything written since it was taken. Compare that with retention set to 7 or more days. PITR can then land within about five minutes of any moment, which is the most data you can afford to lose (RPO). How long you can afford to be down (RTO) is a separate number, and only a timed restore drill tells you what it really is. Deletion protection only stops someone deleting the whole instance. It has nothing to do with dropped columns.",
+      "tempting": "Multi-AZ feels like a safety net, but the standby is synchronous. It applied the DROP COLUMN at the same moment the primary did. Multi-AZ protects you from losing hardware, not from your own mistakes."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Write the runbook outline for restoring one tenant's data to yesterday 14:00 without affecting other tenants, on a shared multi-tenant RDS Postgres instance (tenant_id on every table, automated backups with 14-day retention). For each section give the concrete actions, who does them, and how you know it worked. Call out what happens to rows the tenant legitimately created after 14:00.",
+    "starter": "# Runbook: single-tenant point-in-time restore\n\n## 0. Trigger and roles\n\n## 1. Contain\n\n## 2. Pin the restore point\n\n## 3. Restore (isolated)\n\n## 4. Extract the tenant's data\n\n## 5. Reconcile and apply\n\n## 6. Verify\n\n## 7. Clean up and learn\n",
+    "rubric": [
+      "Contains the damage first: stops the writing job or deploy, decides whether to freeze the tenant, sets up a comms owner (2)",
+      "Pins the restore point from evidence (deploy log, audit rows) and states the time zone explicitly, e.g. 14:00 Europe/London vs UTC (3)",
+      "Restores PITR to a new, isolated instance with no app traffic; never restores over production (4)",
+      "Extracts only that tenant_id's rows across all tenant tables, respects foreign-key order, and includes child and join tables (4)",
+      "Reconciles before applying: stages into a separate schema, diffs against live, backs up current rows, decides keep/merge for post-14:00 rows, fixes sequences (3)",
+      "Applies safely for other tenants: one transaction or small batches, lock_timeout set, off-peak window, watches Performance Insights (2)",
+      "Verifies with counts and a customer check, deletes the temporary instance, and records the real RTO for future drills (2)"
+    ],
+    "max": 20
+  }
+}

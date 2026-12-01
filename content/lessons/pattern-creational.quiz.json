@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Half-Built Chassis",
+    "taunt": "Twenty lines of setup per test, and I still roll off your line with no wheels bolted on."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "A new required field on Control just broke 140 tests that all look like this. You want to stop it happening again. What do you do?",
+      "code": {
+        "file": "tests/Controls/OverdueAlertTests.cs",
+        "lang": "cs",
+        "source": "[Fact]\npublic async Task Overdue_control_raises_alert()\n{\n    var tenant = new Tenant { Id = Guid.NewGuid(), Name = \"Acme\", Plan = Plan.Pro, Region = \"eu-west-2\" };\n    var owner = new User { Id = Guid.NewGuid(), TenantId = tenant.Id, Email = \"a@acme.test\", Role = Role.Admin };\n    var control = new Control { Id = Guid.NewGuid(), TenantId = tenant.Id, OwnerId = owner.Id,\n        Title = \"Backups tested\", Frequency = Frequency.Quarterly, Status = ControlStatus.Active,\n        CreatedAt = DateTimeOffset.UtcNow.AddYears(-1) };\n    control.LastEvidenceAt = DateTimeOffset.UtcNow.AddDays(-120);\n\n    var alerts = await Sut.EvaluateAsync(control);\n    Assert.Single(alerts);\n}"
+      },
+      "options": [
+        "Use AutoFixture to fill every property of Control with random values",
+        "Put one static Fixtures.ValidControl in a shared class that every test reuses and tweaks",
+        "Add a ControlBuilder with valid defaults, so the test only says .WithLastEvidence(120 days ago)",
+        "Extract a private CreateControl() helper at the bottom of each test class"
+      ],
+      "answer": 2,
+      "explanation": "Most of this test is noise. The only fact that matters is 'evidence is 120 days old'. A test data builder holds sensible defaults in one place. Each test overrides just the field it cares about, so the test reads like its own spec. When a required field is added, you fix one default, not 140 tests.",
+      "tempting": "A shared static object feels like the same fix with less code. But it's one mutable instance. One test sets LastEvidenceAt, and the next test inherits it. That gives you flaky tests whose result depends on run order. A builder hands out a fresh object every time."
+    },
+    {
+      "type": "spot",
+      "prompt": "A test sent an order with zero lines into the pricing service and got a confusing £0.00 total. Build() should have rejected it, but it never ran. Click the line that causes it.",
+      "code": {
+        "file": "tests/Builders/OrderBuilder.cs",
+        "lang": "cs",
+        "source": "public sealed class OrderBuilder\n{\n    private readonly Order _order = new() { Status = OrderStatus.Draft };\n\n    public OrderBuilder ForCustomer(Guid id) { _order.CustomerId = id; return this; }\n    public OrderBuilder WithLine(string sku, int qty)\n    {\n        _order.Lines.Add(new OrderLine(sku, qty));\n        return this;\n    }\n    public Order Current => _order;\n    public Order Build() => _order.Lines.Count > 0 ? _order : throw new InvalidOperationException(\"No lines\");\n}"
+      },
+      "answerLine": 11,
+      "explanation": "Current hands out the half-assembled object before the check in Build() ever runs. Someone wrote new OrderBuilder().ForCustomer(id).Current, and an invalid Order escaped. A builder should only ever release a finished object through Build(). Better still, it should hold plain fields and call Order.Create(...) inside Build(). Then there's no mutable Order to leak at all, and every Build() returns a fresh instance."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the creation tool you'd reach for in .NET.",
+      "pairs": [
+        {
+          "left": "Each payment provider needs its own base URL, auth header and retry policy, without exhausting sockets",
+          "right": "IHttpClientFactory with named or typed clients"
+        },
+        {
+          "left": "A per-tenant report generator needs a tenant ID known only at runtime, plus four services from the container",
+          "right": "ActivatorUtilities.CreateInstance"
+        },
+        {
+          "left": "A singleton needs a brand-new transient parser each time it handles a message",
+          "right": "A Func<T> factory registered in DI"
+        },
+        {
+          "left": "A Booking must never exist with its end time before its start time",
+          "right": "Private constructor plus static Booking.Create(...)"
+        }
+      ],
+      "explanation": "IHttpClientFactory manages the pooled handlers underneath your clients and gives each integration its own configuration. ActivatorUtilities mixes values you pass in by hand with services it resolves from the container. Func<T> lets a long-lived object ask for a fresh instance whenever it wants one. You can't do that with a plain injected parser, because it would be captured once and kept forever. A static Create with a private constructor is a factory whose real job is guarding the rules. It's the only way in, so an invalid Booking can't be constructed."
+    },
+    {
+      "type": "multi",
+      "prompt": "Reviewing a PR that adds several factories. Which ones earn their keep? Select all that apply.",
+      "options": [
+        "UserFactory.Create() => new User(); called from three places",
+        "A factory that picks an ICheckRunner from a check type read from the database at runtime",
+        "Static Order.Create(customerId, lines) that rejects empty lines and starts the order in Draft",
+        "An IPaymentGatewayFactory wrapping the only gateway you have, 'in case we add another'",
+        "A factory interface injected only so a dependency-free constructor can be mocked",
+        "A factory returning a matched API client and webhook verifier for sandbox or live"
+      ],
+      "answers": [
+        1,
+        2,
+        5
+      ],
+      "explanation": "A factory pays off when the choice happens at runtime (the check type), when it guards rules (Order.Create), or when it must hand out a family of objects that have to match. In the sandbox/live case, a sandbox verifier paired with a live client would silently reject real webhooks. That last one is Abstract Factory. The rest are 'new' with extra steps. They add indirection, decide nothing and protect nothing. A one-implementation factory 'for later' is guesswork you'll maintain for years."
+    },
+    {
+      "type": "order",
+      "prompt": "You're replacing hand-rolled setup across a large test suite with a test data builder. Put these steps in the order you'd do them.",
+      "items": [
+        "Find the smallest Control the domain accepts and list the fields tests actually vary",
+        "Write ControlBuilder whose defaults alone build a valid Control via Control.Create(...)",
+        "Add fluent With... overrides for just those varying fields",
+        "Convert one test file and check each test still fails for the reason it should",
+        "Roll the builder out across the remaining tests and delete the old setup code"
+      ],
+      "explanation": "Start from what 'valid' means. If you don't, the defaults drift into something the domain would reject. Building through Create(...) means the domain's own checks guard your test data too. Add overrides only for fields tests really change, or the builder turns into a second copy of the entity. Convert one file first. It's how you catch a default that quietly makes a test pass for the wrong reason, before you've spread that mistake across 140 files."
+    },
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "A new BackupAgeRunner needs IAmazonS3, so this factory's constructor has to grow again. What's the cleanest fix?",
+      "code": {
+        "file": "src/Checks/CheckRunnerFactory.cs",
+        "lang": "cs",
+        "source": "public sealed class CheckRunnerFactory(IHttpClientFactory http, ILoggerFactory logs, TimeProvider clock)\n{\n    public ICheckRunner For(CheckType type) => type switch\n    {\n        CheckType.TlsExpiry => new TlsExpiryRunner(http.CreateClient(\"tls\"),\n            logs.CreateLogger<TlsExpiryRunner>(), clock),\n        CheckType.MfaEnforced => new MfaRunner(http.CreateClient(\"auth0\"),\n            logs.CreateLogger<MfaRunner>()),\n        CheckType.BackupAge => new BackupAgeRunner(logs.CreateLogger<BackupAgeRunner>(), clock),\n        _ => throw new ArgumentOutOfRangeException(nameof(type), type, null)\n    };\n}"
+      },
+      "options": [
+        "Add IAmazonS3 to the factory's constructor; it's only one more parameter",
+        "Register runners in DI, inject IEnumerable<ICheckRunner>, and pick the one whose Type matches",
+        "Introduce an Abstract Factory with one concrete factory per check type",
+        "Use Activator.CreateInstance with a type name built from the enum value"
+      ],
+      "answer": 1,
+      "explanation": "The factory is doing the container's job by hand: wiring every runner's dependencies itself. Let DI build each runner. Each runner declares which CheckType it handles, and the factory just picks one. Its constructor never changes again, and a new runner means one new class plus one registration. Keyed services (GetRequiredKeyedService<ICheckRunner>(type)) are an equally good route.",
+      "tempting": "One more parameter looks harmless. But every runner's dependencies end up concentrated in one class. Every new check edits it, and its tests need every dependency faked. That's the pain you're trying to remove."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Write a ControlBuilder test data builder with sensible defaults and fluent overrides. Build() must go through Control.Create(...) and return a fresh instance each time. Then write a CheckRunnerFactory that returns the right ICheckRunner for a CheckType, letting DI construct the runners. An unknown or duplicated check type should fail with a clear message.",
+    "starter": "public enum CheckType { TlsExpiry, MfaEnforced, BackupAge }\npublic enum Frequency { Monthly, Quarterly, Annually }\n\npublic sealed class Control\n{\n    public Guid Id { get; }\n    public Guid TenantId { get; }\n    public string Title { get; }\n    public Frequency Frequency { get; }\n    public CheckType CheckType { get; }\n    public DateTimeOffset? LastEvidenceAt { get; private set; }\n\n    private Control(Guid id, Guid tenantId, string title, Frequency frequency, CheckType checkType)\n    {\n        Id = id; TenantId = tenantId; Title = title; Frequency = frequency; CheckType = checkType;\n    }\n\n    public static Control Create(Guid tenantId, string title, Frequency frequency, CheckType checkType)\n    {\n        if (tenantId == Guid.Empty) throw new ArgumentException(\"Tenant required\", nameof(tenantId));\n        if (string.IsNullOrWhiteSpace(title)) throw new ArgumentException(\"Title required\", nameof(title));\n        return new Control(Guid.NewGuid(), tenantId, title.Trim(), frequency, checkType);\n    }\n\n    public void RecordEvidence(DateTimeOffset at) => LastEvidenceAt = at;\n}\n\npublic interface ICheckRunner\n{\n    CheckType Type { get; }\n    Task<CheckResult> RunAsync(Control control, CancellationToken ct);\n}\n\npublic sealed record CheckResult(bool Passed, string Detail);\n\n// TODO 1: ControlBuilder (defaults, With... overrides, Build())\n\n// TODO 2: CheckRunnerFactory (For(CheckType) -> ICheckRunner)\n",
+    "rubric": [
+      "new ControlBuilder().Build() produces a valid Control with no overrides needed (3)",
+      "Fluent With... methods return the builder and cover only fields tests realistically vary (3)",
+      "Build() calls Control.Create(...); no half-built or mutable Control is ever exposed (4)",
+      "Each Build() returns a new instance, so no state leaks between tests (2)",
+      "Optional evidence is applied through RecordEvidence, not by bypassing the entity (2)",
+      "Factory gets runners from DI (IEnumerable<ICheckRunner> or keyed services), with no hand-wired 'new' of dependencies (3)",
+      "Unknown or duplicated CheckType fails fast with a clear message naming the type (3)"
+    ],
+    "max": 20
+  }
+}

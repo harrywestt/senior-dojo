@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Dangling Wraith",
+    "taunt": "Your branch forgot that commit. Your nerve will forget the reflog."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "You meant to drop one local commit but typed HEAD~2. Two commits on the refunds branch, never pushed, have vanished from git log. What do you run?",
+      "code": {
+        "file": "terminal",
+        "lang": "bash",
+        "source": "$ git log --oneline -1\na1f9c02 (HEAD -> feature/refunds) Add idempotency key to refund call\n$ git reset --hard HEAD~2\nHEAD is now at 7c3e1d4 Wire refund endpoint\n$ git reflog -4\n7c3e1d4 HEAD@{0}: reset: moving to HEAD~2\na1f9c02 HEAD@{1}: commit: Add idempotency key to refund call\n5b20e88 HEAD@{2}: commit: Retry refund on timeout\n7c3e1d4 HEAD@{3}: commit: Wire refund endpoint"
+      },
+      "options": [
+        "git revert HEAD~2..HEAD to undo the reset",
+        "Nothing to do: reset --hard deleted those commits from .git",
+        "git reset --hard a1f9c02 to move the branch back to its old tip",
+        "git checkout 5b20e88 and re-type the last commit's changes by hand"
+      ],
+      "answer": 2,
+      "explanation": "A reset doesn't delete commits. It moves the branch's sticky note to a different commit. a1f9c02 and 5b20e88 are still in the object store, and the reflog (Git's diary of where HEAD and each branch have pointed) tells you their hashes. Moving the branch back to a1f9c02 brings the whole chain back, because a1f9c02's parent pointer still leads to 5b20e88. HEAD@{1} works too. It's the same commit.",
+      "tempting": "Revert sounds like 'undo', but it writes new commits that reverse the changes of existing commits. A reset isn't a commit, so there's nothing to revert. Here, HEAD~2..HEAD from 7c3e1d4 would reverse two older commits you never wanted to touch."
+    },
+    {
+      "type": "multi",
+      "prompt": "In a repo with 4,000 tracked files, you change one line in src/Orders/OrderService.cs, then run git add and git commit. Which new objects end up in .git/objects? Select all that apply.",
+      "options": [
+        "A blob holding the entire new contents of OrderService.cs",
+        "A diff object holding just the changed line",
+        "New tree objects for src/Orders, src and the repository root",
+        "New blobs for the other 3,999 unchanged files",
+        "A commit object pointing at the new root tree and at the previous commit",
+        "A tag object recording which branch the commit was made on"
+      ],
+      "answers": [
+        0,
+        2,
+        4
+      ],
+      "explanation": "Git stores snapshots, not diffs. A changed file gets a brand-new blob with its full contents, named by the hash of those contents. Every folder on the path to that file now lists a different hash, so each of those folders gets a new tree object, all the way up to the root. Unchanged files keep the same hash, so the new trees simply point at the existing blobs. Nothing gets copied. The commit object records the root tree, its parent commit, the author and the message. Diffs are worked out on demand when you ask for them. Packfiles do compress similar objects against each other, but that's a storage optimisation, not the model. Branches aren't objects at all, just refs."
+    },
+    {
+      "type": "order",
+      "prompt": "You've edited InvoiceMapper.cs and want it in a commit. Put these internal steps in the order Git performs them across git add and git commit.",
+      "items": [
+        "Hash the file's contents and write a blob into the object store",
+        "Record the path and the blob's hash in the index",
+        "Build tree objects from the paths and hashes listed in the index",
+        "Write a commit object with the root tree hash, the parent hash, the author and the message",
+        "Move the branch ref that HEAD names to the new commit's hash",
+        "Append an entry for that move to the reflogs of HEAD and the branch"
+      ],
+      "explanation": "git add does the first two steps. The file becomes a blob, and the index (the staging area) notes 'this path, this blob'. The index is really a draft of the next tree. git commit turns that draft into tree objects, wraps the root tree in a commit that points at its parent, and only then moves the branch's sticky note forward. The reflog entry comes last and records the move. That entry is why you can always find the previous position again."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the Git move that fits it.",
+      "pairs": [
+        {
+          "left": "You ran reset --hard an hour ago and need yesterday's commit back on a branch",
+          "right": "git reflog, then git branch rescue <hash>"
+        },
+        {
+          "left": "After a rebase, you want to see what actually changed compared with the pre-rebase branch",
+          "right": "git diff ORIG_HEAD HEAD"
+        },
+        {
+          "left": "Prod needs a hotfix, but your branch has a half-written migration you don't want to stash",
+          "right": "git worktree add ../hotfix main"
+        },
+        {
+          "left": "You checked out tag v3.2.0 to reproduce a bug and made two fix commits there",
+          "right": "git switch -c fix/vat-rounding"
+        }
+      ],
+      "explanation": "Reflog gives you hashes the branch has forgotten, and a new branch makes them reachable again. Rebase, like reset and merge, leaves the old tip in ORIG_HEAD. Comparing it with HEAD shows whether the replayed commits really match the originals, which they should apart from new hashes and conflict fixes. A worktree is a second working folder that shares the same object store and refs, so nothing has to be stashed or cloned. Commits made on a checked-out tag sit on a detached HEAD, meaning HEAD points straight at a commit rather than at a branch. Switching to a new branch puts a sticky note on them before you walk away."
+    },
+    {
+      "type": "spot",
+      "prompt": "A teammate added this 'tidy-up' script to the dev tools folder. Someone ran it the morning after a botched reset, and the commits they planned to recover were gone for good. Which line removed the safety net that normally keeps unreferenced commits recoverable for weeks? Click the line that causes it.",
+      "code": {
+        "file": "tools/tidy.sh",
+        "lang": "bash",
+        "source": "#!/usr/bin/env bash\n# tidy.sh: run before switching tasks\nset -euo pipefail\n\ngit fetch --prune origin\ngit switch main\ngit reset --hard origin/main\ngit branch --merged main --format='%(refname:short)' | grep -vx main | xargs -r git branch -d\ngit reflog expire --expire=now --all\ngit gc --prune=now\ngit worktree prune"
+      },
+      "answerLine": 9,
+      "explanation": "Commits that no branch points at are kept alive by the reflog. By default, those entries last around 30 days, or 90 for commits still reachable from a branch. Garbage collection (gc) won't delete anything the reflog still mentions. Line 9 wipes every reflog entry right away, which turns the reset-away commits into true orphans (Git calls them dangling). Line 10 then deletes them with no grace period. gc does the actual deleting, but it's only allowed to because line 9 threw away the record. Delete both lines. Routine housekeeping never needs them."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "This build step runs on main after a merge, and the short hash is 3f9a2c1. What image tag does it produce?",
+      "code": {
+        "file": "build/tag-image.sh",
+        "lang": "bash",
+        "source": "#!/usr/bin/env bash\nset -euo pipefail\n# CI checks out the exact commit being built\ngit checkout --quiet \"$GITHUB_SHA\"\nBRANCH=$(git rev-parse --abbrev-ref HEAD)\nTAG=\"orders-api:${BRANCH}-$(git rev-parse --short HEAD)\"\ndocker build -t \"$TAG\" .\necho \"Built $TAG\""
+      },
+      "options": [
+        "The script exits on line 5 because rev-parse fails when HEAD is detached",
+        "orders-api:HEAD-3f9a2c1",
+        "orders-api:main-3f9a2c1",
+        "orders-api:3f9a2c1-3f9a2c1"
+      ],
+      "answer": 1,
+      "explanation": "Checking out a hash, rather than a branch name, gives you a detached HEAD. HEAD now holds a commit hash directly instead of saying 'I'm on main'. Asked for HEAD's branch name, rev-parse can only reply 'HEAD'. Every build ends up tagged HEAD-something. CI systems take the branch name from the event that triggered the build (GITHUB_REF_NAME here), not from Git's state.",
+      "tempting": "main looks obvious because the commit is on main. But a commit doesn't know which branches point at it. Branches are labels stuck on the commit from outside, and after checking out a hash, HEAD isn't attached to any of them."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Write up a short lab report from a scratch repo. You can't run commands in this editor, so use realistic outputs you've produced locally or worked out carefully. Part 1: show git cat-file -p for HEAD, for the tree it names, and for one blob in that tree. Explain each output line by line: what each field is, and how the hashes link the three objects together. Say why a one-line edit produces a new blob and new trees rather than a diff. Part 2: make three commits, run git reset --hard HEAD~2, then recover. Show the reflog output, the command you used to recover, and why it works. Finish with what would have made recovery impossible.",
+    "starter": "## Part 1: reading the objects\n\n### git cat-file -p HEAD\n```\n(paste output)\n```\nWhat each line means:\n\n### git cat-file -p <tree hash>\n```\n(paste output)\n```\nWhat each line means:\n\n### git cat-file -p <blob hash>\n```\n(paste output)\n```\nWhat this is:\n\nHow the three link together, and why an edit isn't stored as a diff:\n\n## Part 2: losing and recovering a commit\n\nCommands and outputs:\n```\n(paste commits, reset, reflog, recovery)\n```\nWhy the recovery works:\n\nWhat would have made it unrecoverable:",
+    "rubric": [
+      "Commit output correctly explained: tree, parent, author, committer, message, and why the parent pointer forms a DAG (4)",
+      "Tree output correctly explained: modes, blob vs tree entries, hashes, filenames (3)",
+      "Blob explained as raw file contents with no filename, addressed by the hash of its contents (2)",
+      "Clear explanation that a change creates a new blob and new trees up to the root, with unchanged files reused, not a diff (3)",
+      "Reflog shown with the reset entry and the prior tip, and recovery done via reset --hard <hash> or a new branch at that hash (4)",
+      "Explains that reset only moved a ref and the commit object survived in the store (2)",
+      "Names what would destroy recovery: reflog expiry plus gc pruning, or a fresh clone without the reflog (2)"
+    ],
+    "max": 20
+  }
+}

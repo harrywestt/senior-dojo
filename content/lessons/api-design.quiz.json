@@ -1,0 +1,129 @@
+{
+  "monster": {
+    "name": "The Switched-Dish Waiter",
+    "taunt": "Same menu, new recipe, still 200 OK. Bon appétit."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "A partner's integration treats any 2xx as success. Their monitoring is green, but 3% of their orders never existed. The cause was 'quantity must be positive'. What do you change?",
+      "code": {
+        "file": "Orders/OrderEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapPost(\"/orders\", async (CreateOrder cmd, OrderService orders) =>\n{\n    var result = await orders.PlaceAsync(cmd);\n    if (!result.Succeeded)\n        return Results.Ok(new { success = false, error = result.Error });\n\n    return Results.Ok(new { success = true, orderId = result.OrderId });\n});"
+      },
+      "options": [
+        "Keep the 200 and document the success flag in the OpenAPI spec so clients know to check it",
+        "Return 500 for any failure so every client's monitoring picks it up",
+        "Return 422 with a ProblemDetails body for validation failures, and 201 with a Location header on success",
+        "Return 400 for every failure, including auth, stock conflicts and rate limits, to keep it simple"
+      ],
+      "answer": 2,
+      "explanation": "The status code is the contract that every HTTP client, proxy, retry policy and dashboard actually reads. A 200 tells all of them 'it worked'. A well-formed request that breaks a business rule is a 422. A created resource is a 201 with a Location header pointing at it. ProblemDetails gives clients a standard error body to parse.",
+      "tempting": "Documenting the flag feels cheap and safe. But it relies on every client, retry library and monitoring tool reading your body instead of the status code. They won't, and you've just seen what happens when they don't. Also wrong: 500 says 'our fault, try again', which invites pointless retries. A blanket 400 hides the real 401/403/409/429 cases, and clients need those to react correctly."
+    },
+    {
+      "type": "spot",
+      "prompt": "Support says audit entries go missing when users page through the log. Bulk actions write many rows in one transaction, so those rows share the same timestamp. Click the line that causes it.",
+      "code": {
+        "file": "Audit/AuditEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapGet(\"/tenants/{tenantId:guid}/audit\", async (Guid tenantId, DateTime? beforeAt, AppDb db) =>\n{\n    var query = db.AuditLog.Where(a => a.TenantId == tenantId);\n    if (beforeAt is { } at)\n        query = query.Where(a => a.At < at);\n    var page = await query\n        .OrderByDescending(a => a.At)\n        .ThenByDescending(a => a.Id)\n        .Take(50)\n        .ToListAsync();\n    var next = page.Count == 50 ? page[^1].At : (DateTime?)null;\n    return Results.Ok(new { items = page, nextBeforeAt = next });\n});"
+      },
+      "answerLine": 5,
+      "explanation": "Picture a page that ends halfway through ten rows stamped 10:00:00. The next request asks for At < 10:00:00, so the other rows from that second are skipped for good. The sort has a tiebreaker (Id), but the cursor doesn't. The cursor must carry both values and compare them as a pair: At < at OR (At == at AND Id < id). This is keyset pagination. Done properly, it never skips or repeats rows, even while new rows are being inserted, which offset pagination can't promise."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the response or protocol you'd choose.",
+      "pairs": [
+        {
+          "left": "Client creates a booking and needs to know where the new booking lives",
+          "right": "201 Created with a Location header"
+        },
+        {
+          "left": "Client uploads a 40k-row CSV that a queue worker will process over several minutes",
+          "right": "202 Accepted with a status URL to poll"
+        },
+        {
+          "left": "Partner dashboards each want different nested slices of the same data in one round trip",
+          "right": "GraphQL"
+        },
+        {
+          "left": "High-volume calls between internal services in different languages, sharing one strict contract",
+          "right": "gRPC"
+        }
+      ],
+      "explanation": "A 201 means 'it exists now, and here's where to find it'. A 202 means 'accepted, not done yet'. Don't return 201 for work that might still fail in the queue. GraphQL suits clients that each need a different shape of the same data and would otherwise make many REST calls. gRPC suits internal, chatty, low-latency traffic where you control both ends and want generated, strongly typed stubs. For a public B2B API, plain REST with an OpenAPI spec is usually still the default, because every client can call it with nothing special."
+    },
+    {
+      "type": "order",
+      "prompt": "External clients read `total` on GET /orders/{id}. You need to replace it with `totalAmount` plus `currency`. Put the steps in the order you should do them.",
+      "items": [
+        "Add totalAmount and currency to the OpenAPI spec as new, optional fields",
+        "Ship the server returning both the old total and the new fields",
+        "Regenerate and publish the client SDKs and add a changelog entry",
+        "Mark total as deprecated in the spec and send Deprecation and Sunset headers",
+        "Watch per-client usage and contact anyone still on old SDK versions",
+        "Remove total after the sunset date, or keep it until a v2 if clients still depend on it"
+      ],
+      "explanation": "Additive changes are safe. Clients ignore fields they don't know about, so adding a field breaks nobody. Removing or renaming a field breaks clients you don't control. Start with the spec (OpenAPI-first), so the server and the generated clients agree on the contract. Ship both fields side by side, then announce the deprecation in the spec, in headers and to people directly. Measure usage before you remove anything. A sunset date is a promise, not a guarantee that clients have moved."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review on the payments endpoint. Clients send an Idempotency-Key and retry on timeouts. Which of these are real problems with this code? Select all that apply.",
+      "code": {
+        "file": "Payments/PaymentEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapPost(\"/payments\", async (\n    [FromHeader(Name = \"Idempotency-Key\")] string? key,\n    CreatePayment req, AppDb db, IPaymentGateway gateway, TenantContext tenant) =>\n{\n    if (key is null) return Results.BadRequest();\n    var prior = await db.IdempotencyRecords.FindAsync(tenant.Id, key);\n    if (prior is not null) return Results.Json(prior.Body, statusCode: prior.Status);\n\n    var charge = await gateway.ChargeAsync(req.Amount, req.Currency);\n    db.IdempotencyRecords.Add(new(tenant.Id, key, 201, charge));\n    await db.SaveChangesAsync();\n    return Results.Created($\"/payments/{charge.Id}\", charge);\n});"
+      },
+      "options": [
+        "Scoping records by tenant lets two tenants' keys collide",
+        "Two concurrent retries with the same key can both pass the lookup and both charge the card",
+        "Replaying the stored status code instead of always 200 will confuse clients",
+        "A retry with the same key but a different amount silently gets the old response replayed",
+        "A crash after ChargeAsync but before SaveChangesAsync means the retry charges again",
+        "Rejecting requests with no key as 400 breaks idempotency for well-behaved clients"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "The code checks for the key, then acts on it. Two retries arriving together can both miss the record and both charge. The fix is to insert an 'in progress' record first, under a unique constraint on (tenant, key). The second request then fails that insert and gets a 409. Store a hash of the request too: the same key with a different body is a client bug and should get a 422, not a stale success. The crash window is closed by writing the record before you charge, and by passing the key on to the gateway, which almost certainly supports its own idempotency keys. Scoping by tenant is correct. Replaying the original status code is exactly what a retry should get. Requiring the key on a money-moving POST is a reasonable policy."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "Alice sets a control to 'Implemented'. Bob loaded the page five minutes earlier, sets it to 'Not applicable' and saves. Alice's change silently vanishes. GET already returns an ETag built from the row version. What's the fix?",
+      "code": {
+        "file": "Controls/ControlEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapPut(\"/controls/{id:guid}\", async (Guid id, UpdateControl body, AppDb db) =>\n{\n    await using var tx = await db.Database.BeginTransactionAsync();\n    var control = await db.Controls.FindAsync(id);\n    if (control is null) return Results.NotFound();\n\n    control.Status = body.Status;\n    control.OwnerId = body.OwnerId;\n    await db.SaveChangesAsync();\n    await tx.CommitAsync();\n    return Results.NoContent();\n});"
+      },
+      "options": [
+        "Raise the transaction to Serializable isolation",
+        "Lock the row with SELECT ... FOR UPDATE before applying the changes",
+        "Switch to PATCH so only the changed fields are sent",
+        "Require If-Match, compare it with the current row version, and return 412 on a mismatch"
+      ],
+      "answer": 3,
+      "explanation": "Bob's stale read happened in a different HTTP request, minutes ago. No database transaction can reach back that far. The client has to say which version it edited. If-Match sends back the ETag it was given. If that no longer matches the current version, return 412 Precondition Failed, and the client refetches and shows Bob the conflict. This is optimistic concurrency: no locks, and you only pay the cost when a conflict actually happens. In EF Core, mapping xmin (or a rowversion column) as a concurrency token gives you this check on SaveChanges.",
+      "tempting": "Serializable and FOR UPDATE both sound like the serious fix. But they only protect the few milliseconds inside this one PUT. Bob's request is perfectly consistent with the row as it is now. It's just based on a page he loaded before Alice saved. PATCH doesn't help either, because both of them changed the same field."
+    }
+  ],
+  "special": {
+    "kind": "sql",
+    "prompt": "Audit log viewer, newest first. Using audit_log, write keyset pagination for one tenant, ordered by (at, id) descending, 20 rows per page. Show the page 1 query. Then show the page 2 query, using the last row of page 1 as the cursor, with no OFFSET. It must not skip or repeat rows that share a timestamp. Finally, create the index that makes both queries fast, and check that it is used with EXPLAIN QUERY PLAN. Use the Tables button to confirm the column names first.",
+    "starter": "-- Check audit_log's columns with the Tables button first.\n\n-- 1) Pick a tenant that has plenty of audit rows\nSELECT tenant_id, COUNT(*) AS n\nFROM audit_log\nGROUP BY tenant_id\nORDER BY n DESC;\n\n-- 2) Page 1: newest 20 entries for that tenant\n\n\n-- 3) Page 2: the next 20, using the (at, id) of page 1's last row as the cursor\n\n\n-- 4) The index that serves both queries\n\n\n-- 5) Prove it: EXPLAIN QUERY PLAN on the page 2 query\n",
+    "rubric": [
+      "Page 1 filters by tenant, orders by at DESC, id DESC and uses LIMIT 20 (4)",
+      "Page 2 cursor compares the pair: at < :at OR (at = :at AND id < :id), or the row value (at, id) < (:at, :id) (6)",
+      "No OFFSET anywhere; the cursor values come from page 1's last row (2)",
+      "Composite index on (tenant_id, at, id) that matches the filter and the sort order (5)",
+      "EXPLAIN QUERY PLAN shows the index being used with no temp B-tree for ORDER BY, plus a one-line note on why keyset stays correct while new rows arrive (3)"
+    ],
+    "max": 20
+  }
+}

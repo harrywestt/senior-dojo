@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Rotten Pantry Wraith",
+    "taunt": "Yesterday's permissions are today's special, and every table gets the same plate."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "An hour after this shipped behind CloudFront, support reports users opening the dashboard and seeing someone else's name and orders. What went wrong?",
+      "code": {
+        "file": "DashboardEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapGet(\"/api/me/dashboard\", async (\n    ClaimsPrincipal user,\n    DashboardService svc,\n    HttpContext http,\n    CancellationToken ct) =>\n{\n    var dashboard = await svc.GetForUserAsync(user.GetUserId(), ct);\n    http.Response.Headers.CacheControl = \"public, max-age=60\";\n    return Results.Ok(dashboard);\n})\n.RequireAuthorization();"
+      },
+      "options": [
+        "DashboardService caches in Redis under a key that collides between users",
+        "max-age=60 is too long. Dropping it to 5 seconds would make the problem go away",
+        "\"public\" lets CloudFront store one user's response for /api/me/dashboard and serve it to everyone",
+        "TanStack Query shares its cache across browser tabs, so tabs show each other's data"
+      ],
+      "answer": 2,
+      "explanation": "The URL is the same for every user. The response is different for each one. \"public\" tells every shared cache on the path, including the CDN, that it may store the response and reuse it. CloudFront caches the first user's dashboard under that path and serves it to the next person for 60 seconds. The fix is \"private, max-age=60\" so only the user's own browser keeps it, or \"no-store\". Then let the client cache (TanStack Query) handle freshness. Adding Vary: Authorization looks like a fix, but it is fragile and effectively turns CDN caching off anyway.",
+      "tempting": "A shorter max-age only shrinks the window. For 5 seconds at a time, the CDN would still hand one user's data to another. The data leaks either way."
+    },
+    {
+      "type": "spot",
+      "prompt": "Tenant B's admins open the product catalogue and see Tenant A's products. It only happens straight after Tenant A has loaded the page. Click the line that causes it.",
+      "code": {
+        "file": "CatalogueService.cs",
+        "lang": "cs",
+        "source": "public async Task<IReadOnlyList<ProductDto>> GetCatalogueAsync(\n    Guid tenantId, CancellationToken ct)\n{\n    var key = $\"catalogue:v{_catalogueVersion}\";\n    return await _cache.GetOrCreateAsync(key, async token =>\n        await _db.Products\n            .Where(p => p.TenantId == tenantId && p.IsActive)\n            .OrderBy(p => p.Name)\n            .Select(p => new ProductDto(p.Id, p.Name, p.Price))\n            .ToListAsync(token),\n        cancellationToken: ct);\n}"
+      },
+      "answerLine": 4,
+      "explanation": "The query filters by tenant correctly. The cache key does not. Whichever tenant misses first fills \"catalogue:v3\". Every other tenant then gets a hit on that key, and the factory never runs for them, so the correct WHERE clause never runs either. The key must contain everything the result depends on: $\"catalogue:{tenantId}:v{version}\". A good habit is to build keys in one helper that requires a tenant id, so nobody can forget it."
+    },
+    {
+      "type": "order",
+      "prompt": "A burst of 100 requests arrives for the same uncached key. Your cache-aside code has single-flight protection. Put these steps in the order they should happen.",
+      "items": [
+        "Look up the key in the cache and find nothing",
+        "Check the in-flight map for an existing load for this key, find none, and register this request's load",
+        "The other 99 requests find the registered load and wait on the same task",
+        "Run the single database query",
+        "Write the result to the cache with a TTL",
+        "Remove the key from the in-flight map",
+        "Hand the same result to all 100 callers"
+      ],
+      "explanation": "Single-flight means only one load runs per key at a time. Everyone else waits for it. (This is also called request coalescing.) The order matters in two places. First, the value goes into the cache before the in-flight entry is removed, so a request arriving in that gap gets a cache hit instead of starting a second load. Second, the in-flight entry must be removed even if the load throws. Otherwise every later caller waits on a failed task forever. In .NET, HybridCache does this coalescing for you, within a single process."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the caching approach you'd reach for.",
+      "pairs": [
+        {
+          "left": "Leaderboard score updated thousands of times a second; losing a few seconds of updates is acceptable",
+          "right": "Write-behind: update the cache now, flush to the database in batches"
+        },
+        {
+          "left": "Admin removes a user's Approver role; it must stop working on their very next request",
+          "right": "Evict the user's permissions key (or bump their version) in the same flow as the change"
+        },
+        {
+          "left": "Next.js JS bundles with a content hash in the filename",
+          "right": "CDN with Cache-Control: public, max-age=31536000, immutable"
+        },
+        {
+          "left": "Per-user order history the React app refetches when the user switches tabs",
+          "right": "Cache-Control: private on the API, plus TanStack Query with a sensible staleTime"
+        }
+      ],
+      "explanation": "Write-behind trades durability for write throughput. That is only acceptable when losing a little data does no harm. Permissions are the opposite case: a TTL leaves a window where the removed role still works, so you remove the entry explicitly when the role changes. Hashed bundles never change at a given URL, so they can be cached for as long as you like. A new build gets a new filename, and that handles invalidation. Per-user data must stay out of shared caches. The browser plus TanStack Query is the right layer for it."
+    },
+    {
+      "type": "multi",
+      "prompt": "This runs on six ECS tasks. Review it. Which of these are real problems? Select all that apply.",
+      "code": {
+        "file": "QuoteService.cs",
+        "lang": "cs",
+        "source": "// Program.cs: builder.Services.AddMemoryCache();\n\npublic async Task<Quote> GetQuoteAsync(\n    string tenantId, string postcode, string sku)\n{\n    var key = $\"quote:{tenantId}:{postcode}:{sku}\";\n    if (_cache.TryGetValue(key, out Quote? quote))\n        return quote!;\n\n    quote = await _pricing.CalculateAsync(tenantId, postcode, sku);\n    _cache.Set(key, quote);\n    return quote;\n}"
+      },
+      "options": [
+        "The key includes tenantId as a plain string, so one tenant's quotes can leak to another",
+        "Nothing expires, so a price change never shows up until the task restarts",
+        "Concurrent misses for the same key each call the pricing service",
+        "IMemoryCache isn't thread-safe, so concurrent Set calls can corrupt it",
+        "Postcode × SKU is a huge key space with no SizeLimit, so memory grows until the task is killed",
+        "In-memory caching is always wrong on ECS; this must move to Redis"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "Set with no options never expires. Stale prices last until a deploy, and each of the six tasks holds its own stale copy. Check-then-load gives no stampede protection: every request that misses at the same moment calls the pricing service. Postcode × SKU per tenant is effectively unbounded, and AddMemoryCache has no size limit by default, so this is a slow memory leak. The fix is to set an expiry, set SizeLimit with a Size on each entry, and use HybridCache (or a single-flight wrapper) so concurrent misses share one load. The tenant is in the key, so isolation is fine here. IMemoryCache is thread-safe. And an in-process cache on ECS is fine for data that can be briefly stale. You just accept that each task has its own copy."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "Permissions are cached in Redis per user with a 10-minute TTL to take load off a hot authorisation check. An admin removes a user's Approver role, and that user approves three invoices in the next eight minutes. What do you change?",
+      "options": [
+        "Drop the TTL to 30 seconds so role changes take effect quickly",
+        "Stop caching permissions and hit Postgres on every request",
+        "Switch to write-behind so role changes reach the cache before the database",
+        "On role change, evict the user's key (or bump their version) after commit; keep the TTL as a safety net"
+      ],
+      "answer": 3,
+      "explanation": "You know exactly when permissions change, because your code makes the change. So remove the cached entry at that moment. Do it after the database commit, otherwise a concurrent read could put the old value straight back. Another option is a per-user version number baked into the key, so old entries are simply never read again. The TTL stays as a backstop in case an eviction is ever missed. Removing the cache entirely would put the original database load straight back. Write-behind is wrong here: the database is the source of truth for authorisation, and a cache in front of it must never be allowed to get ahead of it.",
+      "tempting": "A 30-second TTL feels like a small, safe change. It still leaves a window where a removed approver can approve. It also multiplies the load on the database by 20, which was the reason you added the cache in the first place."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Implement cache-aside with single-flight stampede protection in TypeScript (or C# if you prefer). Keys must be scoped by tenant. Add an update path that writes the source of truth and then invalidates the key. Finish with a test where 100 concurrent misses for the same key cause exactly one load, and all 100 callers get the same value. Make sure a failed load doesn't poison later calls.",
+    "starter": "type Loader<T> = () => Promise<T>;\n\nexport interface Cache {\n  get<T>(key: string): Promise<T | undefined>;\n  set<T>(key: string, value: T, ttlMs: number): Promise<void>;\n  delete(key: string): Promise<void>;\n}\n\nexport class CacheAside {\n  // TODO: track in-flight loads per key\n\n  constructor(private readonly cache: Cache, private readonly ttlMs = 60_000) {}\n\n  key(tenantId: string, resource: string, id: string): string {\n    // TODO: tenant-scoped, unambiguous key\n    throw new Error(\"not implemented\");\n  }\n\n  async getOrLoad<T>(key: string, load: Loader<T>): Promise<T> {\n    // TODO: cache-aside + single-flight\n    throw new Error(\"not implemented\");\n  }\n\n  async update<T>(key: string, write: () => Promise<T>): Promise<T> {\n    // TODO: write the source of truth, then invalidate\n    throw new Error(\"not implemented\");\n  }\n}\n\n// Test: 100 concurrent misses for the same key -> loader called once.\n// Use a slow fake loader (e.g. resolves after 50 ms) and count its calls.\n",
+    "rubric": [
+      "Cache-aside flow: check the cache, load on miss, store with a TTL, return the value (4)",
+      "Single-flight: concurrent misses for the same key share one in-flight promise or task (5)",
+      "The in-flight entry is cleared on both success and failure, so an error isn't shared with every later caller (3)",
+      "Keys always include the tenant id and are unambiguous, e.g. delimited or encoded segments (3)",
+      "The update path commits the write first, then deletes the cache key (2)",
+      "The test fires 100 concurrent calls and asserts the loader ran exactly once and every caller got the same value (3)"
+    ],
+    "max": 20
+  }
+}

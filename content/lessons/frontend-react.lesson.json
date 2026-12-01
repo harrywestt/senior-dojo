@@ -1,0 +1,91 @@
+{
+  "oneLiner": "React re-runs a component whenever its state, its parent or its context changes, so keep state close to where it's used, compute what you can during render, and only reach for memoisation when the profiler shows it hurts.",
+  "onTheJob": [
+    {
+      "title": "Typing lags in the booking form",
+      "story": "Every keystroke in the guest-name box re-renders the whole booking page, including a 200-row room list and the price panel. On a mid-range laptop the cursor stutters, and support logs a ticket saying the form feels broken. Someone has already sprinkled `useCallback` around the page and nothing changed."
+    },
+    {
+      "title": "The total flickers on checkout",
+      "story": "The checkout summary is built from a chain of effects. One sets `subtotal` from the items, the next sets `vat` from `subtotal`, the next sets `total` from both. Each link runs after the screen has painted, so customers see a wrong total for a frame, and last week one dependency mistake made the chain loop until the tab froze."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Think of a play. The script describes scene 2. The stage crew doesn't rebuild the set from nothing. They compare scene 2 with scene 1 and move only the props that changed. React works the same way. Here are the pieces.\n\n**A component is a function that describes the screen.** `function Badge({ count }) { return <span>{count} items</span>; }`. Call it with `count = 2` and you get a description: 'a span saying 2 items'. That is not the real page. It is a plain object describing it. Calling the function is called **rendering**. Rendering only calculates. It touches nothing on screen.\n\n**Committing is when the page really changes.** After a render, React compares the new description with the previous one. It edits the real page (the DOM) only where they differ. That edit step is the **commit**.\n\n| Last description | New description | What the commit does |\n|---|---|---|\n| `<span>2 items</span>` | `<span>3 items</span>` | Updates the text, nothing else |\n| `<span>3 items</span>` | `<span>3 items</span>` | Nothing at all |\n\nSo a render can happen and the page doesn't change. One render is cheap. The pain comes when hundreds run on every keystroke.\n\n**State is memory that survives renders.** `const [count, setCount] = useState(0)`. The function runs again from the top on every render, so ordinary variables reset. State is kept by React between runs. Calling `setCount` doesn't change the variable. It asks React to render again with the new value.\n\n**Three things trigger a re-render.** That is all there is.\n\n- The component's own state changed.\n- Its parent re-rendered. Children re-render by default, even if their props are identical.\n- A context it reads changed. (Context is a way to share a value with a whole subtree without passing it through every level.)\n\nChanged props are not a fourth trigger. Props only change because a parent re-rendered.\n\n| What happened | Parent | Child with the same props |\n|---|---|---|\n| Click bumps the parent's state | re-renders | re-renders |\n| Same click, child wrapped in `memo` | re-renders | skipped |\n\n**Keys tell React who is who.** When you render a list, React matches old items to new ones using each item's `key`. Say you typed 'x' into Alice's notes box, then delete Alice.\n\n| | Key = index | Key = id |\n|---|---|---|\n| Before | 0 Alice ('x'), 1 Bob, 2 Cara | a1 Alice ('x'), b2 Bob, c3 Cara |\n| After deleting Alice | 0 Bob, 1 Cara | b2 Bob, c3 Cara |\n| What React does | Reuses slot 0, which still holds 'x', for Bob. Drops slot 2. | Drops a1. Leaves Bob and Cara alone. |\n| Result | Bob's box shows 'x' | Correct |\n\nThe matching process is called **reconciliation**: React works out what changed between two descriptions.\n\n**Hooks are found by call order.** React looks up each `useState` by its position in the function. That is why you never call hooks inside an `if` or a loop. The order must be identical every render.\n\n**An effect talks to the outside world.** `useEffect` runs after the commit. Use it for things React doesn't own: a WebSocket, a timer, a browser API, a non-React chart widget. Don't use it to calculate a value from other state.\n\n| Approach | What happens when `first` changes |\n|---|---|\n| `useEffect(() => setFullName(first + ' ' + last), [first, last])` | Render with a stale `fullName`, commit, effect runs, set state, render again. Two renders, one stale frame. |\n| `const fullName = first + ' ' + last` | One render, always correct. |\n\nA value you can compute from existing state is **derived state**. Compute it during render. Don't store it."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Render must be pure.** Same props and state in, same description out. No mutating outside variables, no fetching, no `Math.random()` in the output. In development, Strict Mode deliberately renders twice to expose impure code. React may also start a render and throw it away, so a render can't have side effects.\n\n**Updates flow down, never up or sideways.** When a component's state changes, React re-renders that component and everything beneath it. Siblings and parents are untouched. This is why *where state lives* matters more than any hook. State in the page component means every keystroke re-renders the whole page. Pushing state into the small component that needs it shrinks the blast radius. This is **state colocation**.\n\nThe opposite move is **lifting state**: when two siblings both need a value, you move it to their nearest common parent. Lift only as far as you must. Every level you lift makes more components re-render.\n\nA useful trick: a component passed in as `children` was created by the parent above, not by the one holding the state. So when the wrapper's state changes, that child isn't re-created and React skips it.\n\n**`memo` skips a child if its props are equal.** 'Equal' means shallow: each prop compared with `Object.is`. Numbers and strings compare by value. Objects, arrays and functions compare by identity, so `{}` is never equal to a fresh `{}`. Pass `style={{ top: 0 }}` or `onPick={() => ...}` inline and the prop is new on every render, so `memo` never skips. That is **referential equality**, and it is the real reason `useMemo` and `useCallback` exist. They keep the same object or function between renders so `memo` can see 'unchanged'.\n\n**The React Compiler does that bookkeeping for you.** It is a build-time tool that analyses components and adds memoisation automatically. It works best on code that follows the rules of React: pure renders, no mutation. In a codebase that has it switched on, hand-written `useMemo` and `useCallback` are mostly noise. It does not fix state in the wrong place, a fat context or effect chains. Those are design problems.\n\n**Context re-renders every consumer when its value changes.** `memo` does not block it. If your provider does `value={{ user, theme, cart }}`, that object is new on every provider render, so every component reading any of the three re-renders. Fixes: split into separate contexts, keep the value stable, or move fast-changing state out of context.\n\n**Suspense, transitions and optimistic updates.** They manage waiting.\n\n- **Suspense** shows a fallback (a spinner or skeleton) for a part of the tree that isn't ready yet, such as lazy-loaded code or data read with `use` or `useSuspenseQuery`.\n- **`useTransition`** marks a state update as non-urgent. React keeps the screen responsive and can abandon the slow render if a new keystroke arrives. You also get `isPending`.\n- **`useOptimistic`** shows the expected result immediately while the server call runs, then settles on the real value. If the call fails, the optimistic value is rolled back."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Fix in this order.** Each step is cheaper and safer than the next.\n\n1. **Move state down.** If one input owns the lag, give it its own component and its own state.\n2. **Compute during render.** Delete effects that only copy state or props into more state.\n3. **Fix keys.** Stable ids for anything that can be reordered, inserted or removed.\n4. **Split or slim contexts.** One context per concern, with stable values.\n5. **Memoise.** `memo`, or just turn on the compiler, for components that are genuinely expensive and re-render with unchanged props.\n6. **Reduce the work.** Virtualise a 5,000-row table so only visible rows render. Memoisation can't beat not rendering.\n\n**Signals that say 'optimise'.** The Profiler shows a render over a few milliseconds, repeated on every keystroke or scroll. Or a user can feel the delay. If you can't feel it and can't measure it, leave it.\n\n**Signals for a transition.** One input drives something expensive, like filtering thousands of rows. Keep the input value urgent and put the heavy update in `startTransition`.\n\n**Signals for `useOptimistic`.** A tap that nearly always succeeds: 'mark as read', 'add to basket', 'confirm booking'. Don't use it for payments or anything where showing success and then reversing it would hurt the user.\n\n**Where seniors argue.**\n\n- **Manual memoisation vs the compiler.** Many teams now enable the compiler and delete most hand-written `useMemo`. Others keep manual memoisation for hot paths where they want it explicit.\n- **Context vs a store.** Context is fine for slow-changing values such as theme or the current user. For fast-changing shared state, a store with selectors (so components subscribe to only the slice they read) is usually better.\n- **Server state in components.** Fetching in effects is a recurring source of bugs. A library such as TanStack Query handles caching, deduplication and cancellation, so you don't hand-write that effect."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A hotel-booking page has a guest-name field, a room picker with 200 rows, and a price summary. Users report lag while typing.\n\nOpen React DevTools, start the Profiler and tick 'Record why each component rendered'. Type three letters, then stop. The flame graph shows the whole page lit up on every keystroke. `RoomPicker` takes 18 ms each time and its reason reads 'parent rendered'. Props didn't change. Nothing was wrong with the picker. The parent was re-rendering it for no reason.\n\nThe cause is that `guestName` state sits in `BookingPage`, the top component. Fix one: move the name input into its own small component with its own state. Typing now re-renders one input. Fix two: `total` was held in state and set by an effect, so selecting a room painted a stale price first. Compute `total` during render and the flicker disappears with the effect.\n\nThe room-search box in the same page filters 5,000 rooms. Rows were keyed by array index, so when a filter removed one, React reused the wrong row instances and typed notes jumped between rooms. Key by room id. The filter's cost still shows up as keystroke lag, so keep the input's own state urgent and put the filter value in `startTransition`. The text appears instantly, the list catches up a moment later, and `isPending` can dim it meanwhile.\n\nFinally, 'Confirm room' used to wait 400 ms for the server before the badge changed. Wrapping the badge state in `useOptimistic` flips it at once and reverts it if the request fails. A Suspense boundary around the price panel shows a skeleton while live availability loads, so the rest of the page stays usable.\n\nNotice the order. We read the Profiler, found the reason, then fixed the structure. Not one `useMemo` was needed."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Index as key in reorderable lists.** Sorting, filtering or deleting makes React attach state to the wrong item. Use a stable id from the data. Never `Math.random()` either, which remounts every row each render.\n- **Effects that set state from props.** `useEffect(() => setX(props.x), [props.x])` costs an extra render, shows one stale frame and invites loops. Compute the value in render. To reset state when an id changes, give the component `key={userId}` so React starts it fresh.\n- **Effect chains.** One effect sets state that triggers the next. Put the logic in the event handler that caused the change, or derive the values in render.\n- **`memo` with inline props.** An object or arrow function created in the parent is new every render, so `memo` never skips. Stabilise it or let the compiler do it.\n- **One giant context value.** `value={{ user, cart, theme }}` re-renders every consumer on any change. Split it up.\n- **Lifting state too high.** Putting everything in the page or a global provider makes every update wide.\n- **Optimising without measuring.** Profile a production build. Development builds are slower and Strict Mode doubles renders, so they mislead you.\n- **Optimistic UI where failure is costly.** Rolling back a 'payment taken' message is worse than waiting 400 ms."
+    }
+  ],
+  "code": [
+    {
+      "file": "BookingPage.tsx",
+      "lang": "ts",
+      "caption": "before: the whole page owns every keystroke, and total is derived in an effect",
+      "source": "export function BookingPage({ rooms }: { rooms: Room[] }) {\n  const [guestName, setGuestName] = useState('');\n  const [selected, setSelected] = useState(rooms[0]);\n  const [total, setTotal] = useState(0);\n\n  useEffect(() => {\n    setTotal(selected.nightlyRate * 3);\n  }, [selected]);\n\n  return (\n    <>\n      <input value={guestName} onChange={(e) => setGuestName(e.target.value)} />\n      <RoomPicker rooms={rooms} onPick={setSelected} />\n      <PriceSummary total={total} />\n    </>\n  );\n}",
+      "bad": [
+        2,
+        4,
+        6,
+        7,
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "BookingPage.tsx",
+      "lang": "ts",
+      "caption": "after: name state lives in its own component; total is computed during render",
+      "source": "export function BookingPage({ rooms }: { rooms: Room[] }) {\n  const [selected, setSelected] = useState(rooms[0]);\n  const total = selected.nightlyRate * 3;\n\n  return (\n    <>\n      <GuestNameField />\n      <RoomPicker rooms={rooms} onPick={setSelected} />\n      <PriceSummary total={total} />\n    </>\n  );\n}\n\nfunction GuestNameField() {\n  const [guestName, setGuestName] = useState('');\n  return <input value={guestName} onChange={(e) => setGuestName(e.target.value)} />;\n}",
+      "bad": [],
+      "good": [
+        3,
+        7,
+        14,
+        15,
+        16
+      ]
+    },
+    {
+      "file": "OrderTable.tsx",
+      "lang": "ts",
+      "caption": "before: index keys, and the expensive filter runs on the urgent keystroke path",
+      "source": "export function OrderTable({ orders }: { orders: Order[] }) {\n  const [query, setQuery] = useState('');\n  const visible = orders.filter((o) => o.reference.includes(query));\n\n  return (\n    <>\n      <input value={query} onChange={(e) => setQuery(e.target.value)} />\n      {visible.map((o, i) => (\n        <OrderRow key={i} order={o} />\n      ))}\n    </>\n  );\n}",
+      "bad": [
+        3,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "OrderTable.tsx",
+      "lang": "ts",
+      "caption": "after: stable keys; the filter update is a transition, so typing stays instant",
+      "source": "export function OrderTable({ orders }: { orders: Order[] }) {\n  const [query, setQuery] = useState('');\n  const [filter, setFilter] = useState('');\n  const [isPending, startTransition] = useTransition();\n  const visible = orders.filter((o) => o.reference.includes(filter));\n  const onChange = (v: string) => {\n    setQuery(v);\n    startTransition(() => setFilter(v));\n  };\n  return (\n    <>\n      <input value={query} onChange={(e) => onChange(e.target.value)} />\n      {isPending && <Spinner />}\n      {visible.map((o) => <OrderRow key={o.id} order={o} />)}\n    </>\n  );\n}",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        8,
+        12,
+        13
+      ]
+    }
+  ],
+  "soundbite": "I'd record the laggy interaction in the React DevTools Profiler and read why each slow component rendered: its own state, its parent, or a context. Then I'd fix that cause, usually by moving state down, computing values in render instead of in effects, fixing keys or splitting a context, and only memoise what the profiler proves is expensive."
+}

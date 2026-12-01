@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Double-Posting Courier",
+    "taunt": "I delivered your letter twice, or perhaps not at all. Your database swears it was sent."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Support ticket: the warehouse keeps picking stock for orders that don't exist in the orders table. It happens a few times a day, usually when inventory reservation fails. Click the line that causes it.",
+      "code": {
+        "file": "Orders/PlaceOrderHandler.cs",
+        "lang": "cs",
+        "source": "public async Task HandleAsync(PlaceOrder cmd, CancellationToken ct)\n{\n    await using var tx = await _db.Database.BeginTransactionAsync(ct);\n\n    var order = Order.Create(cmd.CustomerId, cmd.Lines);\n    _db.Orders.Add(order);\n    await _db.SaveChangesAsync(ct);\n\n    await _sns.PublishAsync(new OrderPlaced(order.Id, cmd.Lines), ct);\n\n    await _inventory.ReserveAsync(order.Id, cmd.Lines, ct);\n    await tx.CommitAsync(ct);\n}"
+      },
+      "answerLine": 9,
+      "explanation": "The event goes out while the transaction is still open. If ReserveAsync throws, or the commit fails, the order row rolls back, but SNS can't un-send a message. The warehouse now acts on an order that never existed. Moving the publish after CommitAsync only flips the failure: a crash between commit and publish loses the event instead. A database commit and a broker publish can't be made atomic (the dual-write problem). The fix is to write an outbox row inside the same transaction and let a relay publish it after commit."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Finance reports customers charged twice. Logs show the PSP call took 31s, the gateway timed out at 30s, and the React client's mutation retried. What is the fix you ship?",
+      "code": {
+        "file": "Payments/PaymentEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapPost(\"/payments\", async (CreatePayment req, PaymentsDb db, IPsp psp, CancellationToken ct) =>\n{\n    var charge = await psp.ChargeAsync(req.CustomerId, req.AmountPence, ct);\n\n    db.Payments.Add(new Payment(req.CustomerId, req.AmountPence, charge.Id));\n    await db.SaveChangesAsync(ct);\n\n    return Results.Created($\"/payments/{charge.Id}\", new { charge.Id });\n});"
+      },
+      "options": [
+        "Turn off retries on the payment mutation in TanStack Query so the client never resends",
+        "Reject a payment if one exists for the same customer and amount created in the last 10 seconds",
+        "Require an Idempotency-Key per checkout, store it with a unique constraint, replay the stored result, pass it to the PSP",
+        "Raise the gateway timeout to 60s so the PSP call always finishes before the client gives up"
+      ],
+      "answer": 2,
+      "explanation": "The client can't tell 'failed' from 'succeeded slowly', so retries are correct behaviour. The server has to make a retry harmless. The client generates one key per logical checkout and sends it on every attempt. The server claims the key with a unique constraint and returns the stored response on a repeat. It also forwards the key to the PSP, which most providers accept, so a retry during the in-flight call doesn't charge twice either. This is the Stripe-style idempotency key.",
+      "tempting": "The time-window check feels pragmatic but it's a timestamp-based dedup. It blocks a genuine second purchase of the same amount, and it misses a retry that lands at 11 seconds. It's also racy: two concurrent requests both see no row and both charge."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're adding a processed-messages (inbox) table to the billing consumer, keyed on one value per message. Messages come from an outbox relay via SNS→SQS, and the relay may republish a row if it crashes before marking it sent. Which keys would dedupe correctly? Select all that apply.",
+      "options": [
+        "A message_id GUID generated when the outbox row is written, carried in the payload",
+        "The SQS MessageId of the received message",
+        "The event's OccurredAt timestamp to millisecond precision",
+        "A business key like (invoice_id, 'InvoiceIssued') for an event that happens exactly once per invoice",
+        "The SQS ReceiptHandle",
+        "The client's Idempotency-Key, propagated into the event for a command-triggered event"
+      ],
+      "answers": [
+        0,
+        3,
+        5
+      ],
+      "explanation": "A good dedup key is fixed at the moment the logical event is created and survives every republish and redelivery. The outbox row's own GUID does that. A natural business key does that when the event can only happen once. A propagated idempotency key does that for request-driven work. The SQS MessageId is assigned per publish, so a relay republish gets a new one. The ReceiptHandle changes on every receive. Timestamps collide for distinct events and can differ for the same logical event, so they fail both ways."
+    },
+    {
+      "type": "order",
+      "prompt": "A booking is created and a BookingConfirmed event must reach the notifications service exactly-once in effect. Put these in the order they happen.",
+      "items": [
+        "Open a database transaction",
+        "Insert the booking row and a BookingConfirmed outbox row with a fresh message_id",
+        "Commit the transaction",
+        "Relay claims a batch of unsent outbox rows, oldest first",
+        "Relay publishes each claimed row to SNS",
+        "Relay marks the published rows as sent",
+        "Consumer inserts the message_id into its inbox and sends the notification, skipping if it's already there"
+      ],
+      "explanation": "The business write and the outbox write share one commit, so either both exist or neither does. Nothing is published until the commit has happened. The relay publishes first and marks rows sent afterwards. A crash between those two steps means a republish, never a loss, so delivery is at-least-once. The consumer's inbox absorbs that duplicate. At-least-once delivery plus an idempotent consumer gives you effectively-once behaviour."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the technique you'd reach for.",
+      "pairs": [
+        {
+          "left": "PUT /bookings/42/status {\"status\":\"Cancelled\"} may be replayed by a retrying client",
+          "right": "Natural idempotency: setting a state, so a replay changes nothing"
+        },
+        {
+          "left": "POST /refunds from a mobile app that retries on flaky networks",
+          "right": "Client-generated Idempotency-Key with the stored response replayed"
+        },
+        {
+          "left": "A loyalty worker adds points on OrderPaid and SQS can deliver twice",
+          "right": "Inbox row for the message_id inserted in the same transaction as the points"
+        },
+        {
+          "left": "Polling the outbox every 200ms is putting real load on the RDS primary",
+          "right": "CDC: stream outbox inserts from the WAL with Debezium"
+        }
+      ],
+      "explanation": "Reach for the cheapest tool that works. A state-setting operation is already safe to repeat, so it needs no key table. Creating something new over HTTP needs a key the client controls. An increment is not naturally idempotent, so the dedup record must commit atomically with the side effect. Polling is simple and fine at modest volume. When it costs too much, change data capture reads committed outbox rows from the Postgres write-ahead log (the change log Postgres already keeps) without querying the table. You pay for that in infrastructure: Kafka Connect, replication slots, and the monitoring they need."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The ECS task running this SQS handler is killed between SendConfirmationAsync and SaveChangesAsync. The visibility timeout expires and SQS redelivers. What happens?",
+      "code": {
+        "file": "Notifications/OrderPlacedHandler.cs",
+        "lang": "cs",
+        "source": "public async Task HandleAsync(OrderPlaced msg, CancellationToken ct)\n{\n    var seen = await _db.ProcessedMessages\n        .AnyAsync(p => p.MessageId == msg.MessageId, ct);\n    if (seen) return;\n\n    await _email.SendConfirmationAsync(msg.OrderId, msg.CustomerEmail, ct);\n\n    _db.ProcessedMessages.Add(new ProcessedMessage(msg.MessageId));\n    await _db.SaveChangesAsync(ct);\n}"
+      },
+      "options": [
+        "Nothing visible: the inbox check finds the message and returns early",
+        "EF throws a unique-constraint violation and the message lands in the DLQ",
+        "SQS's built-in deduplication drops the redelivery before the handler runs",
+        "The customer gets a second email, because the processed row was never committed"
+      ],
+      "answer": 3,
+      "explanation": "The inbox row only exists once SaveChangesAsync commits. The crash happened before that, so the redelivered message looks new and the email goes again. An inbox gives exactly-once only for side effects inside the same database transaction. An external call like email or a payment can't join that transaction. For those, pass message_id to the provider as its idempotency key if it supports one, or decide a rare duplicate email is acceptable. The check-then-insert is also racy under concurrent delivery. Inserting the inbox row first with a unique constraint closes that gap.",
+      "tempting": "It looks protected because the check is right there. But the check reads a row that the crashed attempt never committed, so it has nothing to find."
+    }
+  ],
+  "special": {
+    "kind": "sql",
+    "prompt": "A control's status change must emit a ControlStatusChanged event. In the sandbox: (1) create an outbox table; (2) in one transaction, update a control's status and insert the matching outbox row (check the Tables button for real column names); (3) as relay 'relay-1', claim up to 10 unsent rows in insertion order using a lease, then read back what you claimed; (4) mark exactly those rows sent. SQLite has no row locks, so finish with a SQL comment giving the Postgres claim query using FOR UPDATE SKIP LOCKED. Explain why it lets three relay tasks run safely at once, and what it does to strict ordering.",
+    "starter": "-- 1. Outbox table\nCREATE TABLE outbox (\n  id            INTEGER PRIMARY KEY AUTOINCREMENT,\n  message_id    TEXT NOT NULL,      -- add the constraint that makes this a dedup key\n  event_type    TEXT NOT NULL,\n  payload       TEXT NOT NULL,      -- JSON\n  created_at    TEXT NOT NULL DEFAULT (datetime('now'))\n  -- columns for: who claimed it, until when, when it was sent\n);\n\n-- 2. Business change + outbox row, atomically\nBEGIN;\n\nCOMMIT;\n\n-- 3. Claim a batch as 'relay-1' (unsent, unclaimed or lease expired, oldest first)\n\n-- 4. Mark the claimed rows sent\n\n/* Postgres version of step 3 with FOR UPDATE SKIP LOCKED, and why it is safe:\n\n*/",
+    "rubric": [
+      "Outbox table has a UNIQUE message_id, payload, created_at, nullable sent_at, and claim columns (claimed_by, claimed_until) (4)",
+      "Status update and outbox insert run inside one BEGIN…COMMIT, with the control id in the payload (4)",
+      "Claim updates only unsent rows that are unclaimed or past their lease, ORDER BY id, LIMIT 10, setting claimed_by and claimed_until, then selects them back (4)",
+      "Mark-sent sets sent_at only for rows claimed by 'relay-1' and still unsent, not the whole table (3)",
+      "Postgres query uses SELECT … ORDER BY id LIMIT n FOR UPDATE SKIP LOCKED inside a transaction, with a correct explanation: each relay locks different rows and skips locked ones instead of waiting, so no row is published twice concurrently (4)",
+      "Notes the trade-off: parallel relays break global ordering, so ordering holds per aggregate at best and consumers must still be idempotent (1)"
+    ],
+    "max": 20
+  }
+}

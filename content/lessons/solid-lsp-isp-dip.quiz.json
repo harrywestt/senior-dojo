@@ -1,0 +1,131 @@
+{
+  "monster": {
+    "name": "The Faulty Adapter",
+    "taunt": "My plug fits every socket in your house. Whether anything works when you switch it on is your problem."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "To take load off the primary database, someone registered the replica repository below as IBookingRepository. Since then, the nightly ExpireHoldsJob crashes with NotSupportedException. What is the right fix?",
+      "code": {
+        "file": "Bookings.Infrastructure/ReplicaBookingRepository.cs",
+        "lang": "cs",
+        "source": "public interface IBookingRepository\n{\n    Task<Booking?> GetAsync(Guid id, CancellationToken ct);\n    Task SaveAsync(Booking booking, CancellationToken ct);\n}\n\npublic sealed class ReplicaBookingRepository(ReplicaDbContext db) : IBookingRepository\n{\n    public Task<Booking?> GetAsync(Guid id, CancellationToken ct) =>\n        db.Bookings.AsNoTracking().FirstOrDefaultAsync(b => b.Id == id, ct);\n\n    public Task SaveAsync(Booking booking, CancellationToken ct) =>\n        throw new NotSupportedException(\"Replica is read-only\");\n}"
+      },
+      "options": [
+        "Catch NotSupportedException in the job, log a warning and skip the save",
+        "Register the primary repository as a keyed service and inject that into the job only",
+        "Split into IBookingReader and IBookingWriter; the replica implements only the reader, the job takes the writer",
+        "Add a bool CanWrite property to the interface and check it before calling SaveAsync"
+      ],
+      "answer": 2,
+      "explanation": "The replica claims to be a full IBookingRepository, but it can't honour half the contract. Any code holding that interface reasonably expects SaveAsync to work, so the replica is a plug that fits the socket and then blows the fuse. That is a Liskov Substitution violation: a substitute must work everywhere the original works. The interface is also too fat, because read-only callers are forced to depend on SaveAsync. Splitting it into role interfaces fixes both problems. The replica then honestly implements only IBookingReader. The job asks for IBookingWriter, so the compiler prevents the bad wiring from ever happening again.",
+      "tempting": "The keyed service makes tonight's job pass, but the trap stays armed. The next consumer that resolves IBookingRepository gets the replica and crashes at runtime. A CanWrite flag has the same flaw: it admits the substitute isn't substitutable and pushes the check onto every caller."
+    },
+    {
+      "type": "spot",
+      "prompt": "Support reports that partial refunds on voucher-paid orders fail with a 500. The documented contract on PaymentProvider says RefundAsync accepts any amount up to the captured total. Click the line that breaks substitutability.",
+      "code": {
+        "file": "Payments/VoucherProvider.cs",
+        "lang": "cs",
+        "source": "public abstract class PaymentProvider\n{\n    public abstract Task RefundAsync(Guid paymentId, decimal amount, CancellationToken ct);\n}\npublic sealed class VoucherProvider(IVoucherLedger ledger) : PaymentProvider\n{\n    public override async Task RefundAsync(Guid paymentId, decimal amount, CancellationToken ct)\n    {\n        var voucher = await ledger.GetAsync(paymentId, ct);\n        if (amount != voucher.Value)\n            throw new InvalidOperationException(\"Vouchers can only be refunded in full.\");\n        await ledger.ReinstateAsync(voucher.Id, ct);\n    }\n}"
+      },
+      "answerLine": 10,
+      "explanation": "The base contract accepts any amount up to the total. The subclass quietly narrows that to 'exactly the total'. Callers written against PaymentProvider, such as the refunds screen, have no idea about the narrower rule, so they break. Demanding more from the caller than the base type does is called strengthening a precondition, and it is a classic Liskov violation. Line 11 is only the symptom; the decision is on line 10. There are two honest fixes. You can model the capability explicitly, for example with a separate IPartialRefunds role that only some providers implement. Or you can weaken the base contract itself, so every caller knows that partial refunds may be refused."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review: the Billing.Application project has a project reference to Billing.Infrastructure, purely so it can see IEmailSender. Which changes restore Dependency Inversion? Select all that apply.",
+      "code": {
+        "file": "Billing (two files)",
+        "lang": "cs",
+        "source": "// src/Billing.Infrastructure/Email/IEmailSender.cs\nnamespace Billing.Infrastructure.Email;\npublic interface IEmailSender { Task SendAsync(EmailMessage message, CancellationToken ct); }\n\n// src/Billing.Application/Invoices/SendInvoiceHandler.cs\nusing Billing.Infrastructure.Email;\nnamespace Billing.Application.Invoices;\npublic sealed class SendInvoiceHandler(IEmailSender email, IInvoiceRepository invoices)\n{\n    public async Task Handle(SendInvoice cmd, CancellationToken ct)\n    {\n        var invoice = await invoices.GetAsync(cmd.InvoiceId, ct);\n        await email.SendAsync(InvoiceEmail.From(invoice), ct);\n    }\n}"
+      },
+      "options": [
+        "Move IEmailSender into Billing.Application, shaped by what the invoice use case needs",
+        "Delete Application's reference to Infrastructure; make Infrastructure reference Application instead",
+        "Wire SmtpEmailSender to IEmailSender in the API project's Program.cs (the composition root)",
+        "Add Autofac to Billing.Application so the handler can resolve the sender itself",
+        "Leave the interface in Infrastructure; constructor injection already makes this DIP",
+        "Add an ISendInvoiceHandler interface so the handler can be mocked in API tests"
+      ],
+      "answers": [
+        0,
+        1,
+        2
+      ],
+      "explanation": "DIP is about who owns the abstraction. The high-level policy (sending invoices) should define the socket, and the low-level detail (SMTP) should be the plug that fits it. While the interface lives in Infrastructure, the arrow still points from policy to detail, and the detail can't be changed without touching the policy's dependencies. Moving the interface flips the project reference. The composition root then becomes the only place that knows both sides. Apply this rule to every module and you get Clean or Hexagonal architecture: the ports (interfaces) sit in the core, and the adapters sit outside it. Constructor injection is DI, a technique. It can coexist happily with a backwards dependency. An IoC container inside Application is a service locator and drags infrastructure back in. An interface over the handler is a header interface: it adds nothing."
+    },
+    {
+      "type": "match",
+      "prompt": "In an architecture review, people keep using 'DI', 'IoC' and 'DIP' interchangeably. Match each situation to the idea it actually demonstrates.",
+      "pairs": [
+        {
+          "left": "Ordering defines IPaymentGateway in its core; a Stripe adapter in Infrastructure implements it",
+          "right": "Dependency Inversion (principle: policy owns the abstraction)"
+        },
+        {
+          "left": "OrderService takes an IClock in its constructor instead of calling DateTime.UtcNow",
+          "right": "Dependency injection (technique: hand dependencies in from outside)"
+        },
+        {
+          "left": "builder.Services.AddScoped<IOrderRepository, EfOrderRepository>() builds the object graph at startup",
+          "right": "IoC container (tool that automates the wiring)"
+        },
+        {
+          "left": "ASP.NET Core receives the request and calls your endpoint; you never write the dispatch loop",
+          "right": "Inversion of Control (the framework calls your code)"
+        }
+      ],
+      "explanation": "These are four separate ideas that happen to look alike. DIP is about the direction of dependencies between modules, and it holds even if you wire everything by hand. DI just means a class receives its collaborators instead of creating them, and it works fine without any container. A container is a convenience tool for doing DI at scale. Inversion of Control is the wider idea that the framework drives and your code plugs in. You can do DI and still violate DIP, because injecting an interface that lives in the infrastructure layer keeps the arrow pointing the wrong way."
+    },
+    {
+      "type": "order",
+      "prompt": "INotificationService has nine methods, and the SMS and push implementations throw NotSupportedException for half of them. Put the refactor steps in the order you should do them.",
+      "items": [
+        "List which methods each consumer of INotificationService actually calls",
+        "Group methods into role interfaces by caller need, such as IEmailSender, ISmsSender, IPushSender",
+        "Make the existing full implementation implement all the new role interfaces alongside the old one",
+        "Change each consumer's constructor to take only the role interface it uses",
+        "Have the SMS and push classes implement just their own role and delete the NotSupportedException stubs",
+        "Remove the old fat interface once nothing references it"
+      ],
+      "explanation": "Start from the callers, not the implementations. Interface Segregation means designing interfaces around what clients need, so the usage data comes first. Adding the role interfaces next to the old one keeps every step shippable, because nothing breaks while consumers migrate one at a time. The partial implementations can only drop their stubs once no consumer needs them through the fat interface. Deleting that interface last turns the cleanup into a compile-time guarantee: if anything still depended on it, the build would fail."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A PR adds an interface for the price formatter 'for testability' and mocks it in invoice tests. What feedback do you leave?",
+      "code": {
+        "file": "Pricing/PriceFormatter.cs",
+        "lang": "cs",
+        "source": "public interface IPriceFormatter { string Format(Money price, CultureInfo culture); }\n\npublic sealed class PriceFormatter : IPriceFormatter\n{\n    public string Format(Money price, CultureInfo culture) =>\n        string.Create(culture, $\"{price.Amount:N2} {price.Currency}\");\n}\n\n// Program.cs\nbuilder.Services.AddSingleton<IPriceFormatter, PriceFormatter>();\n\n// InvoiceLineTests.cs\nvar formatter = new Mock<IPriceFormatter>();\nformatter.Setup(f => f.Format(It.IsAny<Money>(), It.IsAny<CultureInfo>())).Returns(\"£10.00\");"
+      },
+      "options": [
+        "Approve: every service should have an interface so the container can swap implementations",
+        "Drop the interface and use PriceFormatter directly in tests; it's pure, has no I/O and one implementation",
+        "Keep it, but move IPriceFormatter into a shared Abstractions project so other teams can reuse it",
+        "Make PriceFormatter static and wrap it in a thin interface so it stays mockable"
+      ],
+      "answer": 1,
+      "explanation": "This is a header interface: a one-to-one copy of a single class's public methods. It doesn't decouple anything, because nobody needs a second implementation and no I/O sits behind it. Interfaces earn their keep at boundaries that are slow, nondeterministic or genuinely swappable: the database, email, clocks, payment gateways. A pure function can be tested directly, and the real formatter in the test is more trustworthy than a mock returning a hard-coded '£10.00' that may not match real output. Fewer moving parts means less to read and less to keep in sync.",
+      "tempting": "'Every service gets an interface' feels like good discipline, and many codebases enforce it. But it doubles the files and adds indirection to every navigation. It also means tests assert against mocks instead of real behaviour. You can introduce an interface later in seconds if a real second implementation ever appears."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Six snippets from a code review queue. For each one, write which SOLID principle it violates (LSP, ISP, DIP or none), then a one-line fix. Fill in the ANSWERS block at the bottom. Be careful: not every snippet needs fixing.",
+    "starter": "// ---- 1 (C#) ----\npublic class Rectangle { public virtual int Width { get; set; } public virtual int Height { get; set; } }\npublic class Square : Rectangle\n{\n    public override int Width { get => base.Width; set { base.Width = value; base.Height = value; } }\n    public override int Height { get => base.Height; set { base.Width = value; base.Height = value; } }\n}\n// A layout test sets Width = 4, Height = 5 and expects Area == 20.\n\n// ---- 2 (C#) ----\npublic interface IOrderStore\n{\n    Task<Order?> GetAsync(Guid id, CancellationToken ct);\n    Task SaveAsync(Order order, CancellationToken ct);\n    Task DeleteAsync(Guid id, CancellationToken ct);\n    Task<Stream> ExportCsvAsync(DateOnly from, CancellationToken ct);\n    Task ReindexAsync(CancellationToken ct);\n}\npublic sealed class DailyRevenueReport(IOrderStore store) { /* only ever calls GetAsync */ }\n\n// ---- 3 (C#, in Ordering.Application) ----\nusing Ordering.Infrastructure.Messaging;\npublic sealed class CheckoutHandler\n{\n    private readonly SqsOrderPublisher _publisher = new(new AmazonSQSClient());\n    public Task Handle(Checkout cmd, CancellationToken ct) =>\n        _publisher.PublishAsync(new OrderPlaced(cmd.OrderId), ct);\n}\n\n// ---- 4 (TS) ----\n// UserRepo.findById contract: returns the user if they exist in the database.\nclass CachedUserRepo extends UserRepo {\n  constructor(private cache: Map<string, User>) { super(); }\n  override async findById(id: string): Promise<User | null> {\n    return this.cache.get(id) ?? null;\n  }\n}\n\n// ---- 5 (C#) ----\npublic static class OrderTotals\n{\n    public static decimal Subtotal(IEnumerable<OrderLine> lines) =>\n        lines.Sum(l => l.UnitPrice * l.Quantity);\n}\n// Used directly by CheckoutHandler and tested directly in OrderTotalsTests.\n\n// ---- 6 (TS / React) ----\n// User has ~40 fields (billing, roles, auditing, preferences...)\nfunction AvatarBadge({ user }: { user: User }) {\n  return <img src={user.avatarUrl} alt={user.name} className=\"badge\" />;\n}\n// Storybook stories and tests must build a full User to render a badge.\n\n/* ---- ANSWERS ----\n1. Principle:        Fix:\n2. Principle:        Fix:\n3. Principle:        Fix:\n4. Principle:        Fix:\n5. Principle:        Fix:\n6. Principle:        Fix:\n*/",
+    "rubric": [
+      "Snippet 1: LSP, and the fix removes the Square-is-a-Rectangle inheritance (e.g. separate immutable shapes behind IShape.Area) (3)",
+      "Snippet 2: ISP, and the fix introduces a narrow reader role (e.g. IOrderReader) that the report depends on (3)",
+      "Snippet 3: DIP, and the fix has Application own an IOrderEventPublisher, injected via the constructor, with SQS implementing it in Infrastructure (3)",
+      "Snippet 4: LSP (weakened postcondition: a cache miss returns null for an existing user), and the fix falls back to super.findById on a miss (3)",
+      "Snippet 5: none, and the answer resists adding an interface to a pure function (3)",
+      "Snippet 6: ISP, and the fix narrows the prop type (e.g. Pick<User, 'name' | 'avatarUrl'> or a small props type) (3)",
+      "Each fix is one concrete line that names the change, not just the principle restated (2)"
+    ],
+    "max": 20
+  }
+}

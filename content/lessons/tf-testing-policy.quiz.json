@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Wet-Concrete Golem",
+    "taunt": "Your diff was one line. Your plan said destroy. You read the diff."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A PR titled 'rename DB for consistency' changes one line. The reviewer reads the HCL diff, sees nothing scary and approves. What does the apply actually do to the database?",
+      "code": {
+        "file": "modules/orders-db/main.tf",
+        "lang": "diff",
+        "source": " resource \"aws_db_instance\" \"orders\" {\n-  identifier        = \"orders-db\"\n+  identifier        = \"orders-prod-db\"\n   engine            = \"postgres\"\n   engine_version    = \"16.4\"\n   instance_class    = \"db.t4g.medium\"\n   allocated_storage = 100\n   username          = var.admin_user\n }"
+      },
+      "options": [
+        "RDS renames the instance in place; the endpoint changes but the data stays",
+        "Terraform refuses to plan, because identifiers are immutable once set",
+        "The plan marks it -/+ replace: the old DB is destroyed and a new empty one is created",
+        "Only the state file is updated; the real AWS instance keeps its old name"
+      ],
+      "answer": 2,
+      "explanation": "In the AWS provider, changing identifier on aws_db_instance forces a replacement. The plan would have shown '-/+ must be replaced' and '# forces replacement' next to identifier. That is a destroy followed by a create, so you get an empty database unless deletion_protection blocks the destroy or a final snapshot exists. A tiny HCL diff can produce a destructive plan, so the plan is what gets reviewed, not the HCL.",
+      "tempting": "The RDS console and API can rename an instance in place, so it feels safe. But Terraform follows the provider's schema, not the console, and the provider marks this field as force-new. Only the plan tells you which one you're getting."
+    },
+    {
+      "type": "spot",
+      "prompt": "This plan-mode test fails with an error about an unknown value, before it can even check the redrive. Click the line that causes it.",
+      "code": {
+        "file": "tests/queue.tftest.hcl",
+        "lang": "hcl",
+        "source": "run \"dlq_and_redrive\" {\n  command = plan\n  variables {\n    name = \"orders\"\n  }\n  assert {\n    condition     = aws_sqs_queue.dlq.name == \"orders-dlq\"\n    error_message = \"DLQ name is wrong\"\n  }\n  assert {\n    condition     = jsondecode(aws_sqs_queue.main.redrive_policy).deadLetterTargetArn == aws_sqs_queue.dlq.arn\n    error_message = \"Redrive must point at the DLQ\"\n  }\n}"
+      },
+      "answerLine": 11,
+      "explanation": "During a plan, AWS hasn't created anything yet, so the queue's ARN doesn't exist. Terraform marks it 'known after apply'. The redrive_policy is built from that ARN, so it is unknown too, and the condition can't be evaluated. The name on line 7 comes straight from your variable, so it is known at plan time and works. To test the redrive, either use mock_provider \"aws\" and run the test in apply mode (the mock invents an ARN, and no real resources are created), or override the ARN with a fixed value that applies during plan."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the check that should catch it first.",
+      "pairs": [
+        {
+          "left": "Someone typed instance_type = \"t3.mediun\" and validate passed",
+          "right": "tflint with the AWS ruleset"
+        },
+        {
+          "left": "A new aws_s3_bucket has no public access block and no encryption",
+          "right": "Security scanner on the HCL (checkov / trivy)"
+        },
+        {
+          "left": "Every resource in every repo must carry a cost-centre tag, judged on what will actually be created",
+          "right": "OPA/Conftest policy run against the plan JSON"
+        },
+        {
+          "left": "An engineer opened a security group port in the console during an incident last month",
+          "right": "Scheduled plan with -detailed-exitcode that alerts on changes"
+        }
+      ],
+      "explanation": "validate only checks the syntax and types: any string is a valid instance_type. tflint knows the real AWS values and flags the typo. Scanners like checkov and trivy ship ready-made rules for common misconfigurations such as public buckets. An organisation-wide rule about the final result (for example, tags after variables and modules are resolved) is easiest to enforce against the plan JSON with your own policies. Console changes never appear in a PR, so only a scheduled plan that compares the real infrastructure with the code can spot them. (That gap is called drift.)"
+    },
+    {
+      "type": "order",
+      "prompt": "Put these PR pipeline steps for a Terraform change in the order they should run.",
+      "items": [
+        "terraform fmt -check",
+        "terraform validate",
+        "tflint and checkov over the HCL",
+        "terraform plan -out=tfplan, exported with terraform show -json",
+        "Conftest policies and Infracost run against the plan JSON",
+        "A reviewer reads the plan comment for replacements, IAM changes and deletes",
+        "After merge, apply exactly the saved tfplan"
+      ],
+      "explanation": "Run the cheap, fast checks first so a formatting mistake fails in seconds instead of after a plan. Next come static checks on the code itself. The plan has to exist before policies or cost estimates can judge it, because they need the resolved values. A human reviews last, with the machine findings already in the PR. Applying the saved plan file means what ships is exactly what was reviewed, not a fresh plan that might differ."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're reviewing this plan on a PR described as 'tidy-up, no functional change'. Which lines should stop you and get a closer look? Select all that apply.",
+      "code": {
+        "file": "plan.txt",
+        "lang": "text",
+        "source": "-/+ aws_db_instance.orders (forces replacement: storage_encrypted)\n  ~ aws_iam_policy.exporter: Action \"s3:GetObject\" -> \"s3:*\", Resource \"*\"\n  ~ aws_s3_bucket.invoices: tags.owner (null) -> \"payments\"\n  - aws_s3_bucket.exports will be destroyed\n  ~ aws_lambda_function.notify: source_code_hash changed\n  ~ aws_security_group_rule.api: cidr 10.0.0.0/16 -> 0.0.0.0/0\n\nPlan: 1 to add, 4 to change, 2 to destroy."
+      },
+      "options": [
+        "The RDS instance being replaced because storage_encrypted changed",
+        "The IAM policy going from s3:GetObject to s3:* on every resource",
+        "A new owner tag on the invoices bucket",
+        "The exports bucket being destroyed",
+        "The Lambda's source_code_hash changing",
+        "The security group rule widening from the VPC range to 0.0.0.0/0"
+      ],
+      "answers": [
+        0,
+        1,
+        3,
+        5
+      ],
+      "explanation": "The four dangers in a plan are replacements of anything holding data, IAM permissions getting wider, deletions, and network exposure. Replacing the DB and destroying the bucket can both lose data. s3:* on * gives far more access than reading objects. 0.0.0.0/0 opens the API to the internet. Also check the summary line: '2 to destroy' on a 'no functional change' PR should already make you suspicious. Adding a tag, or a new hash after a code change, is routine."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "You switched on checkov in hard-fail mode across all repos. It reports 140 findings. Within a week, half the modules have #checkov:skip comments with no reason given. What's the best next move?",
+      "options": [
+        "Keep every rule hard-failing and ban skip comments so people have to fix things",
+        "Remove checkov and rely on careful plan review instead",
+        "Make every rule advisory so the pipeline stays green and people read the report",
+        "Hard-fail a short list (public access, encryption, IAM wildcards); rest advisory; skips need a reason and expiry"
+      ],
+      "answer": 3,
+      "explanation": "When a policy check is noisy, people treat it like a smoke alarm that always goes off: they silence it. A short list of rules that block merges, each tied to a real incident you want to avoid, keeps the signal strong. The other rules still appear as warnings. Requiring a written reason and an expiry date on every exception makes skips visible and temporary. You can promote rules to blocking as the backlog shrinks.",
+      "tempting": "Banning skips feels rigorous. But with 140 findings, teams either stall or find another way around the check, such as disabling the step or changing the config. Strict enforcement only works once the rule set is small enough that a failure means something."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Write tests/queue.tftest.hcl for this queue module. Include (1) a plan-mode run that asserts the DLQ exists with the expected name and 14-day retention, and that the main queue is named from var.name; and (2) a test that proves the redrive policy points at the DLQ with the expected maxReceiveCount. The DLQ's ARN is unknown during a plan, so for (2) use mock_provider \"aws\". Either run that test in apply mode against the mock, or override the ARN so it is known at plan time. Add a third run showing that a bad max_receive_count is rejected by the variable's validation.",
+    "starter": "# --- modules/queue/main.tf (for reference) ---\n# variable \"name\" { type = string }\n# variable \"max_receive_count\" {\n#   type    = number\n#   default = 5\n#   validation {\n#     condition     = var.max_receive_count >= 1 && var.max_receive_count <= 10\n#     error_message = \"max_receive_count must be 1-10.\"\n#   }\n# }\n# resource \"aws_sqs_queue\" \"dlq\" {\n#   name                      = \"${var.name}-dlq\"\n#   message_retention_seconds = 1209600\n# }\n# resource \"aws_sqs_queue\" \"main\" {\n#   name = var.name\n#   redrive_policy = jsonencode({\n#     deadLetterTargetArn = aws_sqs_queue.dlq.arn\n#     maxReceiveCount     = var.max_receive_count\n#   })\n# }\n\n# --- tests/queue.tftest.hcl ---\nvariables {\n  name = \"orders\"\n}\n\nrun \"dlq_exists\" {\n  command = plan\n\n  # assert ...\n}\n\n# mock_provider \"aws\" { ... }\n\n# run \"redrive_points_at_dlq\" { ... }\n\n# run \"rejects_bad_receive_count\" { ... }\n",
+    "rubric": [
+      "Plan-mode run asserts DLQ name is \"orders-dlq\" and retention is 1209600, each with a useful error_message (4)",
+      "Asserts the main queue name comes from var.name (2)",
+      "Uses mock_provider \"aws\" so no real AWS calls or credentials are needed (3)",
+      "Redrive test makes the ARN available (mock in apply mode, or an override that applies during plan) and asserts jsondecode(...).deadLetterTargetArn equals the DLQ ARN (5)",
+      "Asserts maxReceiveCount equals the variable value (2)",
+      "Negative run sets max_receive_count out of range and uses expect_failures = [var.max_receive_count] (4)"
+    ],
+    "max": 20
+  }
+}

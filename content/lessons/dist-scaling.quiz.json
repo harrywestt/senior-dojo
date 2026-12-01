@@ -1,0 +1,129 @@
+{
+  "monster": {
+    "name": "The Hoarding Librarian",
+    "taunt": "Every book on one shelf, one desk, one queue. Add another branch? Then I'll reshelve the whole library."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Support says users sometimes rename themselves and the response still shows the old name. A refresh a second later shows the new one. What's the right fix?",
+      "code": {
+        "file": "Profiles/ProfileService.cs",
+        "lang": "cs",
+        "source": "public async Task<ProfileDto> UpdateAndReturn(Guid userId, UpdateProfile cmd, CancellationToken ct)\n{\n    var user = await _primary.Users.SingleAsync(u => u.Id == userId, ct);\n    user.DisplayName = cmd.DisplayName;\n    await _primary.SaveChangesAsync(ct);\n\n    // Reads go to the replica to keep load off the primary\n    return await _replica.Users\n        .Where(u => u.Id == userId)\n        .Select(u => new ProfileDto(u.Id, u.DisplayName))\n        .SingleAsync(ct);\n}"
+      },
+      "options": [
+        "Wait 200 ms and retry the replica read if the name hasn't changed yet",
+        "Wrap the save and the read in one TransactionScope so the replica sees the commit",
+        "Build the DTO from the entity you just saved; send a user's reads of their own writes to the primary",
+        "Switch the replica to synchronous replication so it is never behind"
+      ],
+      "answer": 2,
+      "explanation": "A replica copies the primary a little behind, usually by milliseconds, sometimes by seconds under load. Here you write to the primary and then read straight back from a copy that may not have caught up. You already hold the saved entity, so return it. More generally, route a user's reads to the primary for a short window after they write. (That guarantee is called read-your-writes.) Everyone else's reads can stay on the replica.",
+      "tempting": "The delay-and-retry feels pragmatic, but replica lag has no upper bound. Under load it can grow past any number you pick. You also add latency to every request to hide a bug you could remove outright."
+    },
+    {
+      "type": "spot",
+      "prompt": "You sharded orders across four databases. A week after launch, shard 3 sits at 95% CPU and shards 0–2 are almost idle. Every new order lands on shard 3. Click the line that causes it.",
+      "code": {
+        "file": "Data/ShardRouter.cs",
+        "lang": "cs",
+        "source": "public sealed class ShardRouter(IReadOnlyList<string> shardConnStrings)\n{\n    private const long RangeSize = 10_000_000;\n\n    public string For(Order order)\n    {\n        // Each shard owns a contiguous block of order ids\n        var index = (int)(order.Id / RangeSize);\n        return shardConnStrings[Math.Min(index, shardConnStrings.Count - 1)];\n    }\n}"
+      },
+      "answerLine": 8,
+      "explanation": "Order ids only ever go up. If you split shards into blocks of ids, every new order falls in the newest block, so one shard takes all the writes while the others hold cold history. (That's a hot spot caused by a monotonic key: one that only increases.) Route on something that spreads current traffic across shards instead: a hash of the id, or a tenant id. The Math.Min clamp on line 9 makes things worse by dumping overflow on the last shard. But the skew comes from splitting on the raw id."
+    },
+    {
+      "type": "multi",
+      "prompt": "audit_log is range-partitioned by month as below. Which queries let Postgres skip the partitions they don't need? Select all that apply.",
+      "code": {
+        "file": "db/audit_log.sql",
+        "lang": "sql",
+        "source": "CREATE TABLE audit_log (\n  id          bigint GENERATED ALWAYS AS IDENTITY,\n  tenant_id   uuid        NOT NULL,\n  occurred_at timestamptz NOT NULL,\n  action      text        NOT NULL,\n  payload     jsonb,\n  PRIMARY KEY (id, occurred_at)\n) PARTITION BY RANGE (occurred_at);\n-- one partition per month: audit_log_2026_10, audit_log_2026_11, ..."
+      },
+      "options": [
+        "WHERE occurred_at >= '2026-10-01' AND occurred_at < '2026-11-01'",
+        "WHERE date_trunc('month', occurred_at) = '2026-10-01'",
+        "WHERE tenant_id = $1 ORDER BY occurred_at DESC LIMIT 50",
+        "WHERE tenant_id = $1 AND occurred_at >= now() - interval '7 days'",
+        "WHERE occurred_at::date = '2026-10-05'",
+        "WHERE id = 98765"
+      ],
+      "answers": [
+        0,
+        3
+      ],
+      "explanation": "Postgres can only skip partitions when the filter compares the partition column itself against values it can check against each partition's bounds. (That's partition pruning.) A plain range on occurred_at works. So does now() minus an interval: Postgres works that value out when the query starts and prunes then. Wrapping the column in date_trunc or a ::date cast hides it behind a function, so every partition gets scanned. Filters on tenant_id or id alone say nothing about time, so they also hit every month. That's the real cost of partitioning: queries without a time range get slower."
+    },
+    {
+      "type": "order",
+      "prompt": "audit_log is a live, unpartitioned 600M-row table. You're moving it to monthly partitions with no downtime. Put the steps in the order you should do them.",
+      "items": [
+        "Create audit_log_new partitioned by month, with partitions for history, the next few months and a default",
+        "Make new inserts go to both tables, via the app or a trigger on the old table",
+        "Copy historic rows across in month-sized batches, oldest first",
+        "Compare row counts per month between old and new tables",
+        "In one short transaction, rename the old table out of the way and audit_log_new into its place",
+        "Keep the old table for a soak period, then drop it"
+      ],
+      "explanation": "The partitions have to exist before anything can be written into them. Start writing new rows to both tables before the backfill, so nothing gets missed during the long copy. Batch the backfill so you never hold one enormous transaction or flood the write-ahead log. Check before you cut over: a rename is cheap, but finding a missing month afterwards is not. Keep the old table until you trust the new one, because dropping it is the one step you can't undo."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the move you'd reach for first.",
+      "pairs": [
+        {
+          "left": "Reporting dashboards push the primary to 90% CPU while write traffic stays light",
+          "right": "Read replica for the reporting traffic"
+        },
+        {
+          "left": "At peak, Lambdas open 3,000 connections and Postgres starts refusing new ones",
+          "right": "Connection pooler such as RDS Proxy or PgBouncer"
+        },
+        {
+          "left": "Adding a sixth cache node would send almost every key to a different node",
+          "right": "Consistent hashing"
+        },
+        {
+          "left": "Writes exceed what one box can take, and nearly every query filters by customer org",
+          "right": "Shard by tenant_id across databases"
+        }
+      ],
+      "explanation": "Match the fix to the resource that is actually running out. Read pressure is the cheapest to solve: give it a copy of the data. Too many connections is not a data problem at all. Every Postgres connection is a whole process, so put a pooler in front that shares a few real connections among many callers. Remapping nearly every key when you add a node is a hashing problem: put nodes and keys on a ring, so a new node only takes keys from its neighbours. (That's consistent hashing.) Only a write ceiling forces real sharding. If nearly every query already includes the tenant, sharding by tenant keeps each query on one database and avoids queries that span shards."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The session cache runs on 4 nodes with the router below. You add a fifth node. Roughly what share of existing keys now point to a different node?",
+      "code": {
+        "file": "Caching/NodePicker.cs",
+        "lang": "cs",
+        "source": "public sealed class NodePicker(IReadOnlyList<CacheNode> nodes)\n{\n    public CacheNode For(string key)\n    {\n        var hash = XxHash64.HashToUInt64(Encoding.UTF8.GetBytes(key));\n        return nodes[(int)(hash % (ulong)nodes.Count)];\n    }\n}"
+      },
+      "options": [
+        "About 20%: just the share the new node takes on",
+        "About 80%: nearly every key changes node",
+        "None: keys already in the cache stay where they are",
+        "About half"
+      ],
+      "answer": 1,
+      "explanation": "A key stays put only if hash % 4 equals hash % 5. That's true for about 1 key in 5, so about 80% of keys move. The whole cache goes cold at once and the database behind it takes the full load. With consistent hashing, nodes and keys sit at positions on a ring, and each key goes to the next node round the ring. The new node only takes keys from the arc it lands on, so about 1/5 of keys move. Nodes are usually placed at many points on the ring to keep the spread even. (Those extra points are called virtual nodes.)",
+      "tempting": "20% is the answer you'd want, because it's the new node's fair share. But you only get that with consistent hashing. Plain modulo reshuffles almost everything."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "audit_log grows by 50M rows a month. Every row has tenant_id, actor_id, action, occurred_at and a jsonb payload. Rows are kept for 13 months, then removed. The app's main queries are 'a tenant's recent activity, newest first' and 'everything a given actor did in a date range'. Write a Postgres partitioning scheme as a DDL sketch: the parent table, example partitions and indexes. Show how retention works by dropping partitions, and how future partitions get created. Then explain in a short paragraph or bullet points how each main query performs, which queries get slower, and whether you'd shard yet. You can Run the DDL in the editor.",
+    "starter": "-- Parent table\nCREATE TABLE audit_log (\n  id          bigint GENERATED ALWAYS AS IDENTITY,\n  tenant_id   uuid        NOT NULL,\n  actor_id    uuid        NOT NULL,\n  action      text        NOT NULL,\n  occurred_at timestamptz NOT NULL,\n  payload     jsonb\n  -- primary key?\n) -- PARTITION BY ... ;\n\n-- Example partitions\n\n-- Indexes\n\n-- Retention (13 months)\n\n-- Creating future partitions\n\n/* Query impact:\n   - tenant recent activity:\n   - actor + date range:\n   - what gets slower:\n   - shard now? why / why not:\n*/",
+    "rubric": [
+      "Range-partitions by occurred_at in monthly (or similar) chunks, with valid partition DDL (4)",
+      "Primary key and any unique constraint include occurred_at, with an explanation of why Postgres requires it (3)",
+      "Retention removes old data with DETACH PARTITION (ideally CONCURRENTLY) and then DROP or archive to S3, never a bulk DELETE (4)",
+      "Future partitions are created ahead of time by a scheduled job or pg_partman; mentions the default partition as a catch-all and its downside (3)",
+      "Indexes are defined on the parent and fit the queries, e.g. (tenant_id, occurred_at DESC) and (actor_id, occurred_at); BRIN considered for time-only scans (3)",
+      "Query impact: time-bounded queries skip old partitions; lookups by id or tenant without a time range scan every partition; sharding is unnecessary at this volume (3)"
+    ],
+    "max": 20
+  }
+}

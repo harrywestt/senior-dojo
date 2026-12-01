@@ -1,0 +1,84 @@
+{
+  "oneLiner": "Write down what we knew, what else we considered and what it costs us, so the next person can tell when the reasons have stopped being true.",
+  "onTheJob": [
+    {
+      "title": "The 'why Redis?' question, six months on",
+      "story": "A new joiner asks why the quote service runs a Redis cluster when 'an in-memory dictionary would do'. The person who chose it has moved teams, the Slack thread has scrolled away, and the PR just says 'add cache'. The team either rips it out blind or keeps it out of fear, and either way nobody knows if the original reasons still hold."
+    },
+    {
+      "title": "The design review that turns into a standoff",
+      "story": "You propose publishing order events to SQS instead of calling the notification service directly. Two engineers dislike it, a third likes it, and the thread hits 40 comments with no decision. Meanwhile the same group has spent three days arguing about a cache TTL that is one config change to undo."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Six months from now someone will ask why the quote service uses Redis. You'll have forgotten. The code shows what you built. It never shows why. This lesson closes that gap.\n\n**A decision record.** An ADR (architecture decision record) is one short file, kept in the repo, about one decision. It has four parts:\n\n| Part | Answers | Example |\n|---|---|---|\n| Context | What forced a decision? | 20 tasks, 300 ms quotes |\n| Decision | What did we pick? | Redis, 5 min TTL |\n| Alternatives | What else did we weigh, and why not? | In-memory per task |\n| Consequences | What do we now live with, good and bad? | +£90/month, new outage path |\n\n**Two-way and one-way doors.** Some decisions you can walk back through. Others lock behind you.\n\n| Decision | Door | Why |\n|---|---|---|\n| Cache TTL: 60 s or 300 s | Two-way | One config change |\n| Field names in a public API | One-way | Customers' code now depends on them |\n| Primary key type on a huge table | One-way | Changing it means rewriting every foreign key |\n\nThe rule: decide two-way doors fast. Slow down only for one-way doors.\n\n**Quality attributes and trade-offs.** A quality attribute is a property the system should have besides its features: speed, freshness of data, cost, how easy it is to run. You can't maximise them all. Choosing means giving something up, on purpose. A trade-off matrix sets the options against the attributes you care about:\n\n| Option | Speed | Freshness | Cost | Ops effort |\n|---|---|---|---|---|\n| In-memory per task | Best | Worst | Free | None |\n| Shared Redis | Good | Good | ~£90/month | Some |\n\nThen you say which attributes win here. 'Freshness beats cost' picks Redis. 'Cost beats everything' picks in-memory. The matrix doesn't decide for you. It makes the argument visible.\n\n**Fitness function.** Before: the ADR says only the infrastructure layer may talk to Redis. Three months later a controller imports it directly and nobody notices. After: a test fails the build when that happens. That test is a fitness function: an automated check that a design rule or quality attribute still holds. Another example is a load test that fails the pipeline when p95 latency passes 150 ms.\n\n**Technical debt.** Debt is a shortcut that makes today faster and later slower. The 'interest' is the extra effort every time you touch it.\n\n- **Deliberate:** 'We hard-code three regions for launch; ticket to fix by Q2.' Chosen with eyes open and written down.\n- **Accidental:** nobody knew a better way, or the world changed underneath you. You find it later.\n\nPaying it down means fixing the debt that taxes you every week. Leave alone the debt in code nobody touches.\n\n**RFC.** An RFC (request for comments) is a draft proposal you circulate before deciding, with a deadline for replies. The RFC is the conversation. The ADR is the outcome. Small decision: ADR only. Big or cross-team decision: RFC first, then ADR."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "A ship's captain doesn't log 'we went north'. The log says 'wind shifted, the southern route had ice, we turned north, expect two extra days'. The next captain can then tell when the ice has melted. An ADR works the same way.\n\n**Writing the ADR.** Keep it in the repo next to the code, for example `docs/adr/0014-shared-redis-cache.md`. One page. Number them. Write it while you decide, not after. Give it a status: proposed, accepted, or superseded.\n\n**Never edit an accepted ADR to change the decision.** Write a new one that says 'supersedes ADR-14' and mark the old one superseded. The history of why you changed your mind is the valuable part.\n\n**Alternatives must be real.** Include at least two, and one of them should be 'do nothing' or 'the simplest thing'. Write each as its best advocate would. If the rejected option sounds silly, you haven't understood why someone proposed it.\n\n**Consequences must include the bad.** Every choice costs something: money, a new failure mode, a skill the team lacks. An ADR that lists only benefits is a sales pitch, and nobody trusts it a year later.\n\n**Build the matrix from numbers.** Start from the requirements: p95 target, number of tasks, how fast a price change must show. Pick the two or three attributes that matter most for this decision. Score the options. Then say in one sentence why the winning attribute wins.\n\n**Add a review trigger.** 'Review in May, or if task count drops below 4.' That is the cheapest fitness function there is, and it turns the ADR into something that expires honestly.\n\n**Getting buy-in without authority.** You can't order anyone, so make disagreement cheap and visible.\n\n- Talk to the likely sceptic before you publish. Their objection goes into the doc as an alternative or a consequence.\n- Say who decides and by when. 'Comments close Friday; Priya decides.' Without that, a thread never ends.\n- Ask for specific input: 'What would make this fail in production?' beats 'thoughts?'.\n- Once decided, everyone commits, including those who disagreed. Their objection is already in the record.\n\n**Debt in the log.** Deliberate debt gets a line in the ADR and a ticket with an owner. Accidental debt goes on a register once you find it. Rank both by how often they slow someone down, not by how ugly they are."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say write an ADR:**\n\n- The decision is a one-way door: public API shape, database engine, event schemas other teams consume, tenancy model.\n- It crosses teams, or someone else will have to live with it.\n- You hear 'why did we do it this way?' in Slack more than once.\n- Two options are both reasonable and smart people disagree.\n- You are knowingly taking on debt.\n\n**Signals that say write an RFC first:** more than one team is affected, or the cost of being wrong is weeks of rework. Set a deadline and a decider before you send it.\n\n**The simpler thing that is often enough.** For a two-way door, a paragraph in the PR description is plenty. So is a comment above the code that says 'TTL is 5 min because price changes must show within 10 s; see ADR-14'. If it is behind an interface and takes a day to swap, spend ten minutes, not three days.\n\n**What seniors argue about:**\n\n- **How much ceremony.** Some teams write an ADR for every library. That produces a graveyard nobody reads. Others write none and lose every reason. A workable middle: ADRs for one-way doors, PR notes for the rest.\n- **Whether an RFC is a vote or a consultation.** Treat it as consultation. A decision made by vote averages everyone's opinion and satisfies nobody. Someone named decides.\n- **Whether to pay down debt now.** Debt on a hot path that every sprint touches is worth paying. Ugly debt in a module that hasn't changed for two years is not, however much it offends you.\n- **Fitness functions versus trust.** Automating a rule costs effort and can be flaky. Automate rules that have already been broken once, or whose breakage is expensive."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A team of eight runs a quoting API for a booking platform on ECS. Quotes take around 300 ms to compute and there are about two million distinct keys. The service autoscales from 6 to 20 tasks. Latency is creeping past the 150 ms p95 target, so someone proposes a cache.\n\nTwo camps appear. One wants `IMemoryCache`: no new infrastructure, no network hop. The other wants ElastiCache Redis. The thread runs for three days, and half of it is about TTL values.\n\nThe tech lead does three things. First, she sorts out the doors. The TTL is a two-way door, so it is dropped from the debate and set to five minutes. The cache technology is hidden behind an `ICache` interface, so that is mostly two-way too, though a bad outage on a new dependency is not free. That makes it worth a short RFC with three working days for comments, not a week.\n\nSecond, she gets numbers. With 20 tasks and requests spread randomly, each key must be computed once per task, up to 20 times, and every scale-out or deploy starts cold. A price change must show everywhere within 10 s, which means telling 20 tasks instead of deleting one key. Freshness and hit ratio beat cost here.\n\nThird, she talks to the sceptic before publishing. A platform engineer objects: £90 a month and a new outage path. Both go into the Consequences section, along with a requirement to load-test the Postgres fallback. The in-memory option with SNS invalidation goes in as a real alternative, with its real cost: the team would own the plumbing.\n\nThe ADR is accepted with a review date of May, and a fitness function that fails the build if anything outside the infrastructure namespace touches Redis.\n\nSix months later a new joiner asks the question. The ADR answers it in two minutes. Traffic has also dropped and the service now runs on 3 tasks. The review trigger fires. The team reads the context, sees it no longer holds, and writes ADR-31, superseding ADR-14. That is the log doing its job: it didn't prove they were right, it let the next crew see the wind had changed."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **The ADR written after the fact.** It describes what was built, lists no alternatives and reads like a defence. If nobody could have chosen differently, it isn't a decision record.\n- **Straw-man alternatives.** 'Option B: do it badly.' A reader a year on can't tell whether you considered the real competitor.\n- **Only positive consequences.** Every option has a cost. If you can't name one, you haven't understood it yet.\n- **Bike-shedding reversible choices.** Days spent on a TTL, a variable name or a library behind an interface. Name the door, then decide fast on two-way doors.\n- **Editing history.** Rewriting an accepted ADR when you change your mind erases why you changed it. Supersede it instead.\n- **A graveyard nobody can find.** ADRs in a wiki that no one opens. Keep them in the repo and link them from PRs and code comments.\n- **RFC as theatre.** If the decision is already made, say so. Asking for comments you won't use costs trust.\n- **No decider.** Without a named person and a date, a contentious thread simply never ends.\n- **Treating all debt as bad.** Deliberate debt can be the right call. What hurts is debt that was never written down and has no owner.\n- **Flaky fitness functions.** A check that fails randomly gets ignored, and then it protects nothing."
+    }
+  ],
+  "code": [
+    {
+      "file": "docs/adr/0014-redis.md",
+      "lang": "md",
+      "caption": "before: a weak ADR, written after rollout, no alternatives, no costs",
+      "source": "# ADR 14: Use Redis\n\nWe decided to use Redis for caching because it is fast\nand everyone uses it.\n\nRedis is the industry standard and scales well.\n\nStatus: accepted\nDate: 2026-11-02 (written after rollout)",
+      "bad": [
+        3,
+        4,
+        6,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "docs/adr/0014-shared-redis-cache.md",
+      "lang": "md",
+      "caption": "after: context, decision, real alternatives, honest consequences, a review trigger",
+      "source": "# ADR-014: Shared Redis cache for quote lookups\nStatus: accepted 2026-11-02. Review: 2027-05, or if tasks < 4.\n## Context\nQuotes take ~300 ms; p95 target is 150 ms. 2M distinct keys.\nAPI runs 6-20 ECS tasks. Price changes must show within 10 s.\n## Decision\nElastiCache Redis, 5 min TTL, delete-on-price-change, behind ICache.\n## Alternatives considered\n- In-memory per task: no network hop. Rejected: each key is computed\n  once per task (up to 20 times), and a price change must reach every task.\n- In-memory + SNS invalidation: fixes staleness, but we own the plumbing.\n## Consequences\n+ One copy, one delete on price change, warm after deploys.\n- New dependency: ~£90/month, ~1 ms per hit, a new outage path.\n- If Redis is down, Postgres takes the load. Load-test that fallback.\nTwo-way door: ICache lets us swap in about a day.",
+      "bad": [],
+      "good": [
+        2,
+        4,
+        5,
+        8,
+        9,
+        10,
+        14,
+        15,
+        16,
+        17
+      ]
+    },
+    {
+      "file": "ArchitectureTests.cs",
+      "lang": "cs",
+      "caption": "after: a fitness function that keeps ADR-014 true after the author has left",
+      "source": "using NetArchTest.Rules;\nusing Xunit;\n\npublic class CacheDecisionTests\n{\n    // ADR-014: only Infrastructure may know Redis exists.\n    [Fact]\n    public void Only_infrastructure_references_redis()\n    {\n        var result = Types.InAssembly(typeof(QuoteService).Assembly)\n            .That().DoNotResideInNamespace(\"Quotes.Infrastructure\")\n            .ShouldNot().HaveDependencyOn(\"StackExchange.Redis\")\n            .GetResult();\n\n        Assert.True(result.IsSuccessful,\n            string.Join(\", \", result.FailingTypeNames ?? []));\n    }\n}",
+      "bad": [],
+      "good": [
+        6,
+        10,
+        11,
+        12,
+        15
+      ]
+    }
+  ],
+  "soundbite": "I write a short ADR in the repo while I'm deciding: the context, the decision, the real alternatives and what each costs, including the downsides of the one we picked. I name whether it's a one-way or two-way door so we spend time only where it matters, and I add a review trigger so someone can supersede it honestly when the reasons stop being true."
+}

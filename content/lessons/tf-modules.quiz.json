@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Eighty-Screw Wardrobe",
+    "taunt": "Forty bags of screws, no instructions, and every one of them is required. Good luck assembling me."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Two teams use this shared queue module. One tries `for_each` over regions on the module block and Terraform refuses. Another deletes a module call and plan errors with 'provider configuration not present'. Click the line that causes it.",
+      "code": {
+        "file": "modules/sqs-queue/main.tf",
+        "lang": "hcl",
+        "source": "terraform {\n  required_providers {\n    aws = {\n      source  = \"hashicorp/aws\"\n      version = \">= 5.40, < 7.0\"\n    }\n  }\n}\n\nprovider \"aws\" {\n  region = var.region\n}\n\nresource \"aws_sqs_queue\" \"this\" {\n  name = var.name\n}"
+      },
+      "answerLine": 10,
+      "explanation": "A provider block inside a child module ties that configuration to the module's lifetime. Terraform won't allow count or for_each on a module that configures its own provider. When you delete the module call, its provider configuration disappears too, so Terraform has nothing left to destroy the resources with. Provider configuration belongs in the root module. The child module should only declare required_providers with a version range. If the caller needs a different region, the root passes an aliased provider through the `providers` argument."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "A shared 'service' module has 40 variables, and every release breaks some consumer. You have one sprint. What do you do?",
+      "options": [
+        "Add validation blocks to all 40 variables and keep the interface as it is",
+        "Fork a copy per team so a change for one team stops affecting the others",
+        "Split it by responsibility into small typed modules, compose them in roots, and ship as a new major version",
+        "Collapse the 40 variables into one `config = map(any)` so new options never change the interface"
+      ],
+      "answer": 2,
+      "explanation": "Forty knobs usually means several jobs crammed into one kit. Split it along responsibilities, such as queue, alarms and IAM. Give each piece a few required inputs, typed objects and sane defaults. Let each root wire the pieces together, rather than nesting one module inside another. Releasing as a new major version lets teams opt in one at a time, so the redesign doesn't break everyone at once.",
+      "tempting": "Validation catches bad values earlier. But the interface is still 40 variables wide, and every change still ripples out to every consumer. You've added guard rails to the wrong design."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're reviewing this module's variables.tf before it's shared with other services. Which changes would you ask for? Select all that apply.",
+      "code": {
+        "file": "modules/sqs-queue/variables.tf",
+        "lang": "hcl",
+        "source": "variable \"name\" {}\nvariable \"settings\" {\n  type = map(any)\n}\nvariable \"visibility_timeout\" {\n  type    = number\n  default = 30\n}\nvariable \"enable_dlq\" {\n  default = \"true\"\n}\nvariable \"tags\" {\n  type    = map(string)\n  default = {}\n}"
+      },
+      "options": [
+        "Give `name` an explicit string type, a description and a validation rule",
+        "Replace `settings` map(any) with an object type using optional() attributes and defaults",
+        "Make `enable_dlq` a bool with default true rather than the string \"true\"",
+        "Remove the default from `visibility_timeout` so every caller is forced to choose",
+        "Add a `region` variable so callers can choose where the queue is created",
+        "Make `tags` required so nobody forgets to tag the queue"
+      ],
+      "answers": [
+        0,
+        1,
+        2
+      ],
+      "explanation": "`map(any)` is a junk drawer. Callers can't tell what goes in it, and typos pass silently. A typed object with optional() attributes documents itself and fails fast on mistakes. The string \"true\" becomes a trap the first time someone writes `false` without quotes, or a conditional compares it to a bool. Leave the sane default on the timeout: fewer required inputs is the goal. Region is a provider concern, so it's set in the root, not as a module variable. Tagging policy is better enforced with default_tags or policy checks than by making a variable required."
+    },
+    {
+      "type": "order",
+      "prompt": "You need to rename resources inside a shared module that eight services consume. Put these steps in the order you should do them.",
+      "items": [
+        "Make the change in the module and add moved blocks for every renamed resource address",
+        "Tag a new major version with upgrade notes in the changelog",
+        "Bump the version pin in one low-risk service and run plan",
+        "Check the plan shows moves only, with no unexpected destroy or replace",
+        "Apply that service in staging and production",
+        "Roll the same pin bump out to the remaining services, one at a time"
+      ],
+      "explanation": "Moved blocks must ship inside the module version itself. Otherwise every consumer's plan shows destroy-and-recreate. A major version tag signals the breaking change, and pinning means nobody gets it by accident. Prove the upgrade on one low-risk service first, and read the plan before you apply. Then roll out gradually, so a surprise hits one service, not eight."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the right module decision.",
+      "pairs": [
+        {
+          "left": "A module wraps one aws_s3_bucket and passes all 30 of its arguments straight through",
+          "right": "Delete it and use the resource directly"
+        },
+        {
+          "left": "Five services hand-write the same queue, DLQ, alarm and IAM policy",
+          "right": "Extract a small module with a narrow, typed interface"
+        },
+        {
+          "left": "A child module calls three child modules, which each call more",
+          "right": "Flatten it and compose sibling modules in the root"
+        },
+        {
+          "left": "Consumers use data sources to look up the ARN of a queue the module just created",
+          "right": "Expose the ARN as a module output"
+        }
+      ],
+      "explanation": "A thin wrapper adds a version to manage, but no opinion. Its interface is just the resource's interface again, only worse documented. Repeated multi-resource patterns are where modules earn their keep. Deep nesting forces you to pass values down through every layer. Composing modules in the root keeps the wiring visible in one place. And if consumers are working around your module to get a value, that value should be an output."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "Service B uses the module as shown. A colleague merges a breaking variable rename to main in the modules repo. What happens next?",
+      "code": {
+        "file": "services/orders/infra/queues.tf",
+        "lang": "hcl",
+        "source": "module \"orders_queue\" {\n  source = \"git::https://github.com/example-platform/tf-modules.git//sqs-queue?ref=main\"\n\n  name               = \"orders\"\n  visibility_timeout = 60\n  enable_dlq         = true\n\n  tags = local.tags\n}"
+      },
+      "options": [
+        "Nothing changes until someone edits this block, because Terraform caches module code permanently",
+        "The next CI run does a fresh init, pulls the new main, and the orders plan fails or changes unexpectedly",
+        "Init fails because .terraform.lock.hcl pins the module to the commit it first downloaded",
+        "Only a manual `terraform init -upgrade` can pick it up, so CI pipelines are unaffected"
+      ],
+      "answer": 1,
+      "explanation": "`ref=main` is a moving target. CI starts from a clean checkout, so init downloads whatever main points to today. Service B picks up a breaking change nobody chose to take. Pin to a tag (`ref=v2.3.1`) or an exact registry version, and upgrade on purpose.",
+      "tempting": "The lock file sounds like it should protect you, but it only records provider versions and hashes. Module sources aren't locked at all, so pinning has to happen in the `source` or `version` argument itself."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "This SQS module has grown a bloated interface. It has 30 variables, a provider block inside, untyped maps, string booleans, and one output that dumps the whole resource. Review it and rewrite it. Produce a `terraform` block with required_providers, an improved variables.tf and an improved outputs.tf. Keep the inputs required to a bare minimum. Default everything sensible. Group related settings into typed objects using optional(). Drop knobs nobody should be turning. Output only what consumers actually need. Add a short comment wherever you removed something, saying why.",
+    "starter": "# main.tf (excerpt)\nprovider \"aws\" {\n  region  = var.region\n  profile = var.aws_profile\n}\n\n# variables.tf\nvariable \"region\" {}\nvariable \"aws_profile\" {}\nvariable \"name\" {}\nvariable \"environment\" {}\nvariable \"fifo\" { default = \"false\" }\nvariable \"content_based_dedup\" { default = \"false\" }\nvariable \"visibility_timeout\" {}\nvariable \"message_retention_seconds\" {}\nvariable \"max_message_size\" {}\nvariable \"delay_seconds\" {}\nvariable \"receive_wait_time_seconds\" {}\nvariable \"kms_key_id\" {}\nvariable \"kms_data_key_reuse_period\" {}\nvariable \"create_dlq\" {}\nvariable \"dlq_name\" {}\nvariable \"dlq_max_receive_count\" {}\nvariable \"dlq_retention_seconds\" {}\nvariable \"create_alarm\" {}\nvariable \"alarm_name\" {}\nvariable \"alarm_threshold\" {}\nvariable \"alarm_period\" {}\nvariable \"alarm_evaluation_periods\" {}\nvariable \"alarm_sns_topic_arn\" {}\nvariable \"producer_role_arns\" { type = list(any) }\nvariable \"consumer_role_arns\" { type = list(any) }\nvariable \"policy_overrides\" { type = map(any) }\nvariable \"extra_settings\" { type = map(any) }\nvariable \"tags\" { type = map(any) }\nvariable \"owner_tag\" {}\nvariable \"cost_centre_tag\" {}\n\n# outputs.tf\noutput \"everything\" {\n  value = aws_sqs_queue.this\n}\n",
+    "rubric": [
+      "Removes the provider block and the region/aws_profile variables, and declares required_providers with a bounded version range (3)",
+      "Cuts required inputs to a small set (e.g. just name) and gives everything else sane defaults (4)",
+      "Types every variable explicitly: bools are bool, numbers are number, and untyped maps become objects with optional() attributes (4)",
+      "Groups DLQ and alarm settings into typed objects, and removes the extra_settings, policy_overrides and duplicate tag escape hatches (3)",
+      "Adds at least one meaningful validation block, e.g. a visibility timeout range or a name pattern (2)",
+      "Replaces the whole-resource output with specific outputs consumers need, e.g. queue_arn, queue_url, queue_name and dlq_arn (3)",
+      "Gives variables and outputs descriptions that terraform-docs can render (1)"
+    ],
+    "max": 20
+  }
+}

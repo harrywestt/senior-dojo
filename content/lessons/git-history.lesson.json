@@ -1,0 +1,86 @@
+{
+  "oneLiner": "Rewrite history freely until you've shared it, then only add to it, and keep every commit small and working so `git bisect` can find a regression in a handful of steps.",
+  "onTheJob": [
+    {
+      "title": "Hunting a regression across a release",
+      "story": "Support says EU invoices have been charging VAT twice since 'sometime this fortnight'. There are 212 commits across 40 merged PRs since the last release tag, and two people are already reading diffs by eye. Nobody can say which change did it, and the longer you read, the longer customers get wrong invoices."
+    },
+    {
+      "title": "A branch nobody can review",
+      "story": "Your booking-reminders PR has 14 commits: 'wip', 'fix', 'fix again', and a 'Merge main into feature' in the middle. The reviewer can't tell what the feature is and what is noise, and they ask for a tidy-up. You rebase, run a plain `git push --force`, and wipe out the commit a colleague pushed to the same branch ten minutes earlier."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A commit is a snapshot that points at its parent.** Each commit records what the project looked like at one moment, plus a pointer to the commit before it. It also gets a hash: a short ID like `c3f9a1`, worked out from its contents, its message and its parent. Change any of those and the hash changes.\n\n```text\nA ← B ← C\n```\n\nRead it right to left. C's parent is B, B's parent is A. That chain is what we call history.\n\n**A branch is a label on one commit.** `main` is a sticky note stuck on the newest commit. Make a new commit and the note moves forward. A branch costs nothing; it's just a name. `HEAD` is the 'you are here' marker for whatever you have checked out.\n\n```text\nA ← B ← C        main\n    ↑\n    D ← E        feature\n```\n\nHere `feature` split off at B. Meanwhile `main` moved on to C. The two lines have diverged.\n\n**A remote is the shared copy.** `origin` is the copy on the server (GitHub, say). `git push` uploads your commits to it. `git fetch` downloads other people's commits without touching your work. Once you've pushed, other people can build on your commits.\n\n**Merge ties two lines together.** Git makes a new commit with two parents, one from each line. Nothing old is changed.\n\n```text\nA ← B ← C ← M    main\n    ↑       ↑\n    D ← E ──┘\n```\n\nIf `main` hasn't moved since you branched, there's nothing to tie together. Git just slides the `main` label forward to your last commit. That's called a **fast-forward**.\n\n**Rebase replays your commits somewhere new.** Git lifts D and E off, then re-applies them on top of C, as if you'd started from C all along.\n\n```text\nA ← B ← C ← D′ ← E′\n        ↑         ↑\n      main      feature\n```\n\nThe history is now a straight line, with no merge commit. But look at what happened to the commits:\n\n| commit | parent before | hash before | parent after | hash after |\n|---|---|---|---|---|\n| \"Add retry\" | B | `d41` | C | `d77` |\n| \"Add tests\" | D | `e52` | D′ | `e90` |\n\nSame changes, new parents, so new hashes. D and E are not moved. They are replaced by copies. That is **rewriting history**.\n\n**Squash folds many commits into one.** The code change is the sum of all of them; the steps disappear.\n\n| before | after |\n|---|---|\n| \"wip\", \"fix typo\", \"fix test\", \"add retry\" | \"feat(orders): retry failed webhooks\" |\n\n**Why rewriting is safe, or isn't.** Think of film editing. Before release you can recut the footage as often as you like. Once the film is in cinemas, you can't recall every print. When you rewrite pushed commits, everyone who already has the old ones now disagrees with you about what happened. So the rule is simple: rewrite commits only while nobody else has built on them."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Three ways to land a branch on main**\n\n- **Merge commit.** Keeps every commit and the true shape of events. The cost is noise: lots of 'Merge branch main into…' commits. `git log --first-parent main` hides that by following only the main line, so you read one entry per PR.\n- **Rebase, then fast-forward.** A straight line with every commit kept. The cost: each commit is a rewritten copy, so it may never have been tested in exactly that form. If one doesn't build, it will bite you later (see bisect below).\n- **Squash merge.** One commit per PR. Main stays tidy and you can undo a whole PR in one go. The cost: the story of how you got there is gone, and a 3,000-line PR becomes one 3,000-line commit.\n\nMost SaaS teams squash small PRs. The word that matters is _small_.\n\n**The golden rule, and the safe way to break it.** Don't rewrite commits other people have. On a local-only branch, rebase all you like. On your own PR branch that only you push to, rewriting is fine. But the server's copy is no longer an ancestor of yours, so a plain `git push` is refused. You have to force it.\n\n`--force` means 'overwrite whatever is there', including the commit a colleague pushed five minutes ago. `--force-with-lease` means 'overwrite only if the remote branch is still what I last saw'. If someone pushed in between, git refuses. One catch: if your editor fetches in the background, git thinks you've 'seen' their commit and lets you through. Add `--force-if-includes` for a stricter check. And switch off force-pushes on `main` in branch protection.\n\n**Cleaning a branch: fixup and autosquash**\n\n`git rebase -i` (interactive rebase) opens a list of your commits. You can reorder them, `reword` a message, `squash` or `fixup` two into one, or `drop` one.\n\nBetter still, fix as you go. `git commit --fixup <hash>` creates a commit titled `fixup! <original message>`, aimed at the commit it belongs to. Later, `git rebase -i --autosquash` (**autosquash** is just 'move each fixup under its target and mark it for folding') tidies everything for you. Set `rebase.autoSquash true` and you can drop the flag.\n\n**Moving and undoing commits**\n\n- **cherry-pick** copies one commit onto your current branch as a new commit with a new hash. Use it to backport a hotfix to a release branch. Add `-x` so the message records where it came from.\n- **revert** adds a new commit that applies the opposite change. It rewrites nothing, so it's the right tool on shared history like `main`.\n- **reset** moves the branch label backwards. `--soft` keeps your changes staged, `--mixed` (the default) keeps them unstaged, `--hard` throws them away. It rewrites history, so use it only on unpushed work.\n\nIf you reset too far, the **reflog** (git's private diary of where `HEAD` has been) usually lets you find the lost commit for weeks. It can't save changes you never committed.\n\n**git bisect: binary search through history**\n\nA bug appeared somewhere in 200 commits. Tell git one bad commit (now) and one good commit (last release). Git checks out the middle one. You test it and say good or bad. Each answer throws away half the range:\n\n`200 → 100 → 50 → 25 → 13 → 7 → 4 → 2 → 1`\n\nThat's about 8 steps. The formula is the ceiling of log₂(n). A thousand commits take 10 steps, and doubling the history adds only one more. That's **binary search**: halve the range on every step.\n\n`git bisect run <script>` does the testing for you. The script's exit code is the answer: `0` is good, `1`–`124` is bad, `125` means 'can't test this commit, skip it' (say, it doesn't build), and `128` and up abort the whole run. Bisect assumes the bug appeared once and stayed. A flaky test breaks that assumption and gives you nonsense.\n\n**Conflicts and rerere**\n\nA conflict happens when both sides changed the same lines and git can't pick. It writes `<<<<<<<`, `=======` and `>>>>>>>` markers into the file. Set `merge.conflictStyle zdiff3` so it also shows the original version. That makes it much easier to see what each side meant.\n\nResolve by understanding both changes, not by reaching for `--ours` or `--theirs`. And note the trap: during a rebase they flip. `--ours` is the branch you're replaying onto, and `--theirs` is your own commit. Also, a rebase can raise the same conflict once per commit it replays. Squashing first often means resolving once instead of five times.\n\n`rerere` stands for 'reuse recorded resolution'. Git remembers how you resolved a conflict and applies the same fix automatically if the same conflict comes back. It helps when you rebase a long branch repeatedly, or when you try a merge, throw it away and redo it. Turn it on with `git config --global rerere.enabled true`."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Trunk-based development** means everyone merges into `main` (the trunk) at least daily. Branches live a day or two. Unfinished work stays hidden behind a **feature flag**, a config switch that keeps the code switched off in production. It fits web SaaS that deploys many times a week from one version of the code.\n\n**GitFlow** uses long-lived `develop`, `release/*` and `hotfix/*` branches. It fits software you ship in versions and must support side by side: mobile apps, on-premise installs. For continuously deployed SaaS it mostly adds merge pain and delay. Its own author now says as much.\n\n**Short-lived branches** are the real lever. A two-day branch rebases in seconds. A three-week branch is a conflict factory. If a change is too big for two days, split it, or hide it behind a flag and merge in slices.\n\n**Conventional commits** are a message format: `type(scope): summary`, such as `fix(billing): round VAT per line`. `feat` bumps the minor version, `fix` bumps the patch, and a `!` or a `BREAKING CHANGE:` footer bumps the major. Tools turn these into changelogs and release numbers. It earns its keep on libraries and public APIs. On an internal app that deploys continuously, it can be ceremony. If you squash-merge, only the PR title becomes the commit message, so lint the title and let people write what they like inside.\n\n**The simpler alternative is often enough.** A branch with three honest commits needs no surgery. Squash-merge it in the UI and move on. Don't spend 20 minutes making history pretty that nobody will read.\n\n**What seniors argue about:**\n\n- Merge commits or rebase? Truthful history versus readable history. Both camps are right about their own cost.\n- Squash or keep commits? Squash gives a tidy main, but keeping commits gives finer bisect and blame. Small PRs settle most of this.\n- Rewriting a branch after review has started. Reviewers lose 'show me what changed since I last looked'. During review, push fixup commits. Autosquash at the end, or let the squash merge do it.\n\n**When not to:** don't rebase a branch someone else has checked out. Don't bisect when the stack trace already names the culprit. Don't reset anything on `main`; revert."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "Support reports that EU invoices show VAT twice. Nobody can say when it started. The last release tag is `v3.8.0`, and since then 40 PRs have been squash-merged: 212 commits on the way in, 40 on `main`.\n\nThe obvious move is to read diffs. Instead, you write one failing xUnit test, `Totals_Include_Vat_Once`, that reproduces the bug. Then you wrap it in a small script. The script builds first, and if the build fails it exits `125`, which tells bisect to skip that commit. Otherwise it exits with the test's own exit code.\n\nYou run `git bisect start`, mark `HEAD` bad and `v3.8.0` good, then `git bisect run ./bisect-check.sh`. Git checks out about six commits on its own over a few minutes. It reports the first bad commit: a PR that moved VAT rounding into each line item. Only 40 commits sit on `main`, so the search was even shorter than 8 steps. Had the team merged one 4,000-line squash for a quarter's work, bisect would still have found the culprit. It would just have pointed at 4,000 lines.\n\nNow the fix. `main` is shared and already deployed, so you don't reset it. You `git revert` that commit. It's a new commit saying 'undo this', safe for everyone who has already pulled. You ship the revert within the hour. Then you open a proper fix PR with the regression test included, and you build it with `--fixup` commits as review comments come in. When the reviewer approves, `--autosquash` folds the fixups away, and the push goes out with `--force-with-lease`. Later the original feature comes back with the bug fixed. The history reads as it happened: change, revert, corrected change, with no rewriting of anything already in the cinemas."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **`git push --force` on a shared branch.** It silently deletes colleagues' commits. Use `--force-with-lease` (plus `--force-if-includes`), and disable force pushes on `main`.\n- **Huge squash merges that hide what changed.** One commit with 3,000 lines makes `blame` and bisect point at 'the whole feature', and a revert undoes everything. Keep PRs small, or merge big work with a merge commit.\n- **Rebasing a branch others have built on.** Their copies diverge from yours, and duplicate commits appear in the next merge. Rebase only what's yours alone.\n- **`git reset --hard` on uncommitted work.** It's never been committed, so the reflog can't bring it back. Commit or stash first.\n- **Bisecting with a flaky test or a non-building commit.** Flaky tests give wrong answers. Make the script exit `125` on build failure, and rerun a flaky test a few times before declaring a commit bad.\n- **Marking a 'good' commit you haven't checked.** If your good commit is secretly bad, bisect lands on nonsense. Run the script on both ends first.\n- **Mixing up `--ours` and `--theirs` in a rebase.** They flip. Read the conflict instead of choosing a side by reflex.\n- **Fixing a bug on `main` by rewriting `main`.** Revert it instead.\n- **Leaning on `git fetch` to feel safe before a lease push.** Fetching marks their commit as 'seen', so the lease no longer protects you. Look at what you fetched before you force-push.\n- **Repeated 'update branch' merges from main.** They bury your real commits in noise. Rebase once before review, or let the squash absorb it."
+    }
+  ],
+  "code": [
+    {
+      "file": "push-branch.sh",
+      "lang": "bash",
+      "caption": "before: noisy fix commits and a blind force push over a shared branch",
+      "source": "git switch feature/booking-reminders\ngit commit -m \"fix typo\"\ngit commit -m \"fix typo again\"\ngit commit -m \"actually fix the test\"\n\ngit fetch origin\ngit rebase origin/main\ngit push --force",
+      "bad": [
+        2,
+        3,
+        4,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "push-branch.sh",
+      "lang": "bash",
+      "caption": "after: fixups aimed at their commits, autosquash, then a lease push",
+      "source": "git switch feature/booking-reminders\n# tie each fix to the commit it belongs to\ngit commit --fixup 3f9a1c2\ngit commit --fixup a81be07\ngit fetch origin\ngit rebase -i --autosquash origin/main\n# review the result before publishing\ngit log --oneline origin/main..HEAD\ngit push --force-with-lease",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        6,
+        9
+      ]
+    },
+    {
+      "file": "bisect-check.sh",
+      "lang": "bash",
+      "caption": "after: a script bisect can run. 0 = good, 1 = bad, 125 = skip this commit",
+      "source": "#!/usr/bin/env bash\n# a commit that doesn't build can't be judged: tell bisect to skip it\ndotnet build -c Release --nologo -v q || exit 125\n\n# the test's own exit code is the verdict\ndotnet test --no-build -c Release --nologo --filter \"FullyQualifiedName~Totals_Include_Vat_Once\"",
+      "bad": [],
+      "good": [
+        3,
+        6
+      ]
+    },
+    {
+      "file": "bisect-session.sh",
+      "lang": "bash",
+      "caption": "after: find the first bad commit in ~8 steps, then leave the repo clean",
+      "source": "git bisect start\ngit bisect bad HEAD\ngit bisect good v3.8.0\ngit bisect run ./bisect-check.sh\n# ... git checks out and tests the midpoint each time ...\n# 4e1c9d2 is the first bad commit\ngit bisect log > bisect.txt\ngit bisect reset\ngit revert 4e1c9d2",
+      "bad": [],
+      "good": [
+        4,
+        9
+      ]
+    }
+  ],
+  "soundbite": "I'd mark the last known-good release and the broken commit, write a failing test, and run `git bisect run` on it. It halves the range each step, so 200 commits takes about eight tries. Then I'd `git revert` the culprit on main rather than rewrite shared history, and fix forward with a regression test."
+}

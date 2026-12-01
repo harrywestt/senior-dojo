@@ -1,0 +1,104 @@
+{
+  "oneLiner": "Terraform trusts its state file over its own eyes, so every refactor is really a conversation with that manifest: tell it the rename (moved), the adoption (import) or the release (removed) before you apply, or it will read the change as sink one ship and build another.",
+  "onTheJob": [
+    {
+      "title": "The tidy-up PR that deletes a queue",
+      "story": "You move a bare aws_sqs_queue into a shared module because the platform team wants one standard shape. The plan says 1 to destroy, 1 to add. The queue holds 40,000 unprocessed order events, and SQS won't let you recreate a queue with the same name for 60 seconds. You need to refactor the code without touching the real queue."
+    },
+    {
+      "title": "The bucket nobody wrote down",
+      "story": "Someone made an uploads bucket in the console two years ago. It now backs customer file uploads, and a security review wants versioning and encryption enforced on it. You can't just write a resource block, because apply would fail with 'bucket already exists'. You need to bring the existing bucket under Terraform's control without recreating it or emptying it."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What state is.** Your Terraform code says what cargo you want aboard. The **state** is the ship's manifest: for each line of your code, which real crate in the hold it refers to. It is a JSON file, and it maps each **address** to a real ID. An address is the name Terraform gives a resource: its type, its name, and any module path, like `aws_sqs_queue.events`. Next to the ID, state also keeps a cached copy of the resource's attributes.\n\n| Address in your code | Real thing (ID) | Cached attributes |\n|---|---|---|\n| aws_sqs_queue.events | https://sqs.eu-west-2.amazonaws.com/123456789012/events | visibility_timeout = 30 |\n| aws_s3_bucket.logs | acme-logs-prod | region = eu-west-2 |\n\n**Refresh and plan.** Three things get compared: your code (what you want), the state (what Terraform believes it owns) and the real cloud (what exists). **Refresh** means asking the cloud API about every item in state and updating the cached attributes. **Plan** means refreshing, then comparing code against state and listing the changes needed.\n\n| Code says | State says | Plan shows |\n|---|---|---|\n| queue `events` exists | no entry | create |\n| `events`, timeout 60 | entry, timeout 30 | update in place |\n| nothing | entry for `events` | destroy |\n| `events` exists | entry, but refresh finds it gone from the cloud | create |\n\n**Terraform matches by address, not by looks.** Say your queue is `aws_sqs_queue.events` in both code and state. Plan shows no changes. Now you move it into a module, so the code says `module.events.aws_sqs_queue.this`. The name inside AWS is still `events`, but Terraform only sees two facts:\n\n- State has an entry with no matching code. That means destroy.\n- Code has an address with no matching state. That means create.\n\nIt cannot guess these are the same queue. That is the whole reason refactoring is dangerous.\n\n**Backend and lock.** A **backend** is where the state file lives. On a laptop it is a local file only you can see. A **remote backend**, such as an S3 bucket, gives the whole team one manifest. A **lock** is a do-not-disturb sign: while one run holds it, others refuse to start. Without it:\n\n| Step | Alice | Bob |\n|---|---|---|\n| 1 | reads state (version 5) | reads state (version 5) |\n| 2 | creates a queue, writes version 6 | creates a bucket, writes version 6 (his own) |\n| 3 | | Bob's write wins. The queue is real, but the manifest doesn't know it exists |\n\nThat orphaned queue is the kind of mess the rest of this lesson helps you avoid and clean up."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Remote state and locking on S3.** The standard AWS setup is an S3 bucket with versioning on (so you can roll back a bad state), encryption on, and public access blocked. For locking you have two options.\n\n- **Native S3 locking.** Set `use_lockfile = true`. Terraform writes a small `.tflock` object next to the state, using a conditional write that fails if the object already exists. No extra infrastructure. Needs Terraform 1.10 or later (1.11 for the stable version).\n- **DynamoDB lock table.** The older way: a table with a `LockID` key. It still works, but it is deprecated and means one more thing to run and secure. New setups should use the lockfile.\n\n**force-unlock.** If a CI job is killed mid-apply, the lock can stay behind. `terraform force-unlock <LOCK_ID>` removes it. The risk: if that run is still alive, you now have two writers and the corrupted-manifest scenario from earlier. Read the lock info first (who, when, which operation). Confirm the process is dead. Then unlock.\n\n**Refactoring, in order of preference.** Each of these is written in code, shows up in the plan and goes through review.\n\n- **`moved` block:** tells Terraform 'this old address is that new address'. It works for renames, moving into a module and renaming a module.\n- **`import` block** (config-driven import): tells Terraform 'adopt this existing real thing at this address'. The plan shows 'to import'. `terraform plan -generate-config-out=generated.tf` can draft the resource block for you.\n- **`removed` block:** tells Terraform to forget a resource. With `lifecycle { destroy = false }` the real thing stays alive in the cloud.\n\n```hcl\nremoved {\n  from = aws_s3_bucket.legacy_uploads\n  lifecycle {\n    destroy = false\n  }\n}\n```\n\n**State surgery, the last resort.** `terraform state mv` and `terraform state rm` edit the manifest immediately. There is no plan preview and no review, and you must repeat them by hand in every environment. Use them only when a block can't express what you need. Always run `terraform state pull > backup.tfstate` first.\n\n**Splitting a big state.** One state for everything means three problems:\n\n- **Blast radius:** a bad apply can touch anything.\n- **Plan speed:** refresh calls the API for every resource, so plans crawl.\n- **Ownership:** everyone queues behind one lock and sees everyone's changes.\n\nSo you split by lifecycle and owner: network, data stores, each service. The pieces then need to share values, like a VPC ID. There are three ways:\n\n- **`terraform_remote_state`:** reads another stack's whole state. It is easy, but it needs read access to everything in there, secrets included, and it couples your stack to the other team's output names.\n- **Data sources:** look the thing up by tag or name straight from AWS.\n- **SSM Parameter Store:** the owning stack publishes a value, consumers read it. It's a clean contract with its own permissions.\n\n**Secrets in state.** State stores real attribute values in plain text. That includes database passwords and generated keys, even when the plan output hides them as `sensitive`. So protect the bucket: KMS encryption, tight IAM (a short list of roles, not 'all developers'), access logging and versioning. Better still, keep secrets out of state. RDS can manage its master password in Secrets Manager (`manage_master_user_password`), and newer Terraform has write-only arguments that never get stored.\n\n**Drift.** Drift means the real world no longer matches the manifest, usually because someone clicked in the console (ClickOps). `terraform plan -refresh-only` shows what changed in reality without proposing to undo it. `terraform apply -refresh-only` accepts those changes into state. Run `terraform plan -detailed-exitcode` on a nightly schedule: exit code 2 means there are differences, and CI can raise an alert."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say 'use a moved block'.** The plan shows a destroy and a create for the same logical thing. You're extracting a module, renaming for consistency, or changing `count` to `for_each`. If the PR title says 'refactor' and the plan isn't all moves, stop and look again.\n\n**Signals that say 'import'.** The apply fails with 'already exists', or someone says 'that was made by hand'. Prefer an `import` block over the CLI command `terraform import`. The block is code: reviewed in the PR, run by CI, repeatable in staging and prod.\n\n**Signals that say 'split the state'.** Plans take minutes. Two teams keep blocking each other on the lock. An unrelated change in the app layer once scared people because the same apply could touch the database. Split along lifecycle: things that change rarely and are dangerous to lose (networking, databases) stay apart from things that change daily (services).\n\n**When not to.**\n\n- **Splitting too early.** Ten tiny states means ten backends, ten pipelines and a web of cross-stack lookups. A small team with one product is often fine with one or two states.\n- **State surgery when a block would do.** `state mv` feels quick, but nobody reviews it and nobody can replay it.\n- **Deleting and recreating** when the thing is stateless and cheap, like a throwaway security group rule. The refactor ceremony isn't worth it there. It is for queues with messages, databases and buckets with data.\n\n**What seniors argue about.**\n\n- **`terraform_remote_state` or SSM/data sources.** Remote state is simpler to write. SSM gives a proper interface with less access, so it suits cross-team sharing.\n- **Whether anyone may apply from a laptop.** The strict answer is no: CI applies, humans plan. It gives you one writer, an audit trail and no 'works on my machine' credentials.\n- **Whether drift should be auto-reverted or just reported.** Auto-revert can undo a real emergency fix someone made at 3am. Most teams alert and let a human decide."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A payments team has one big state holding everything: queues, a Postgres instance, ECS services, a few Lambdas. Plans take six minutes. Two engineers keep hitting the lock, and one of them has started applying from a laptop to 'save time'.\n\nThey do the clean-up in three steps.\n\n**Step one: fix the backend.** They move to an encrypted, versioned S3 bucket with `use_lockfile = true` and a role that only CI can assume to write. Laptops get read-only access to plan.\n\n**Step two: the refactor PR.** The `events` queue moves into the standard queue module, and the old hand-made uploads bucket gets adopted. The PR contains the module call, a `moved` block and an `import` block. The reviewer reads the plan, not the diff. It says `has moved`, then `1 to import, 0 to add, 0 to change, 0 to destroy`. There is no destroy anywhere on the page, so the reviewer approves and CI applies. The queue's 40,000 messages never notice.\n\n**Step three: split and watch.** They split the state into `data` (RDS, queues) and `services` (ECS, Lambdas). The data stack publishes the queue URL to SSM Parameter Store, and the services stack reads it with a data source. Plans drop from six minutes to under one.\n\nA nightly job then runs `terraform plan -refresh-only -detailed-exitcode` on each stack. One morning it exits 2 on the data stack. Someone had raised the queue's visibility timeout in the console during an incident. The team puts the value in code, and the drift is gone."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Renaming or moving a resource without a `moved` block.** Plan shows destroy plus create. On a queue, database or bucket, that's data loss, or a failed create because the name is still reserved.\n- **Two people applying from laptops at once.** With no lock, or with the lock force-released, the second write silently overwrites the first and leaves real resources the manifest doesn't know about.\n- **`terraform state rm` on the wrong address.** The real resource stays, but Terraform forgets it. The next plan wants to create a duplicate, or fails on a name clash. Pointing at a module address removes everything inside it. Always `state list` first and take a `state pull` backup.\n- **Force-unlocking while a run is still alive.** You've created two writers. Check the lock info and the CI job first.\n- **Reading 'sensitive' as 'encrypted'.** Sensitive only hides values in the plan output. They sit in plain text in state, so lock down the state bucket and who can read it.\n- **Leaving the old `moved` or `import` blocks forever.** They are harmless but confusing. `import` blocks can be removed after a successful apply. Keep `moved` blocks for a release or two, because other people's states may still need the move.\n- **Accepting a plan that says 'must be replaced' during a refactor.** Any replace on a stateful resource means something didn't line up. Stop and fix the addresses.\n- **Using `terraform_remote_state` to read secrets by accident.** The consumer gets read access to the whole upstream state, not just the one output."
+    }
+  ],
+  "code": [
+    {
+      "file": "terraform plan (no moved block)",
+      "lang": "bash",
+      "caption": "before: queue moved into a module with no moved block. Plan destroys the live queue",
+      "source": "$ terraform plan\n  # aws_sqs_queue.events will be destroyed\n  # (because aws_sqs_queue.events is not in configuration)\n  - resource \"aws_sqs_queue\" \"events\" {\n      - name = \"events\"\n    }\n\n  # module.events.aws_sqs_queue.this will be created\n  + resource \"aws_sqs_queue\" \"this\" {\n      + name = \"events\"\n    }\n\nPlan: 1 to add, 0 to change, 1 to destroy.",
+      "bad": [
+        2,
+        3,
+        13
+      ],
+      "good": []
+    },
+    {
+      "file": "refactor.tf",
+      "lang": "hcl",
+      "caption": "after: moved tells Terraform the rename, import adopts the hand-made bucket",
+      "source": "moved {\n  from = aws_sqs_queue.events\n  to   = module.events.aws_sqs_queue.this\n}\n\nimport {\n  to = aws_s3_bucket.legacy_uploads\n  id = \"acme-legacy-uploads\"\n}\n\nresource \"aws_s3_bucket\" \"legacy_uploads\" {\n  bucket = \"acme-legacy-uploads\"\n}",
+      "bad": [],
+      "good": [
+        1,
+        2,
+        3,
+        4,
+        6,
+        7,
+        8,
+        9
+      ]
+    },
+    {
+      "file": "terraform plan (with blocks)",
+      "lang": "bash",
+      "caption": "after: the zero-risk plan. A move, an import, and no destroy anywhere",
+      "source": "$ terraform plan\n  # aws_sqs_queue.events has moved to module.events.aws_sqs_queue.this\n    resource \"aws_sqs_queue\" \"this\" {\n        name = \"events\"\n        # (7 unchanged attributes hidden)\n    }\n\n  # aws_s3_bucket.legacy_uploads will be imported\n    resource \"aws_s3_bucket\" \"legacy_uploads\" {\n        bucket = \"acme-legacy-uploads\"\n        id     = \"acme-legacy-uploads\"\n        # (unchanged attributes hidden)\n    }\n\nPlan: 1 to import, 0 to add, 0 to change, 0 to destroy.",
+      "bad": [],
+      "good": [
+        2,
+        8,
+        15
+      ]
+    },
+    {
+      "file": "backend.tf",
+      "lang": "hcl",
+      "caption": "after: S3 backend with native locking and KMS encryption, no DynamoDB table needed",
+      "source": "terraform {\n  required_version = \">= 1.11\"\n\n  backend \"s3\" {\n    bucket       = \"acme-tfstate-prod\"\n    key          = \"payments/data/terraform.tfstate\"\n    region       = \"eu-west-2\"\n    encrypt      = true\n    kms_key_id   = \"alias/tfstate\"\n    use_lockfile = true\n  }\n}",
+      "bad": [],
+      "good": [
+        8,
+        9,
+        10
+      ]
+    },
+    {
+      "file": "state-surgery.sh",
+      "lang": "bash",
+      "caption": "last resort: state surgery with a backup first, plus the nightly drift check",
+      "source": "terraform state pull > backup-$(date +%F).tfstate\nterraform state list | grep events\nterraform state mv aws_sqs_queue.events module.events.aws_sqs_queue.this\nterraform plan   # must show no destroy\n\n# nightly drift check in CI: exit code 2 means drift\nterraform plan -refresh-only -detailed-exitcode",
+      "bad": [],
+      "good": [
+        1,
+        2,
+        4,
+        7
+      ]
+    }
+  ],
+  "soundbite": "Terraform matches resources by address, so I never rename or move one without telling it: a moved block for renames and module moves, an import block to adopt existing things. Then I only approve the PR if the plan shows moves and imports with zero destroys or replaces, and I treat state mv and state rm as a backed-up last resort."
+}

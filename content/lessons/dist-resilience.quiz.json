@@ -1,0 +1,129 @@
+{
+  "monster": {
+    "name": "The Endless Redialler",
+    "taunt": "Engaged again? Ring back. Ring back now. Ring back forever — and bring twenty-six friends."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Finance reports customers charged twice on days the payment provider is slow. ChargeAsync is a POST through this client. What is the right fix?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddHttpClient<PaymentsClient>(c =>\n        c.BaseAddress = new Uri(\"https://pay.example\"))\n    .AddResilienceHandler(\"payments\", p =>\n    {\n        p.AddRetry(new HttpRetryStrategyOptions\n        {\n            MaxRetryAttempts = 3,\n            BackoffType = DelayBackoffType.Exponential,\n            UseJitter = true\n        });\n        p.AddTimeout(TimeSpan.FromSeconds(5));\n    });"
+      },
+      "options": [
+        "Raise the timeout to 30 seconds so the provider has time to respond before we retry",
+        "Remove jitter so retries land at predictable times and are easier to de-duplicate",
+        "Generate an Idempotency-Key once per charge and send that same key on every attempt",
+        "Add a circuit breaker before the retry so failing calls stop sooner"
+      ],
+      "answer": 2,
+      "explanation": "The provider took the money, but the reply came after our 5-second timeout. The retry then sent a second, fresh charge. A POST is only safe to retry if the server can recognise a repeat. With an idempotency key, the provider returns the original result instead of charging again. The key must be created once per logical charge, not once per attempt. Without that, the other choice is not to retry the POST at all.",
+      "tempting": "A longer timeout makes the problem rarer, but it doesn't remove it. Any response slower than the new limit still gets a duplicate charge, and every caller now waits up to 30 seconds."
+    },
+    {
+      "type": "spot",
+      "prompt": "Logs show four identical calls for every 422 validation error, and expired-token 401s are retried until Auth0 rate-limits you. Click the line that causes it.",
+      "code": {
+        "file": "RetryingSender.cs",
+        "lang": "cs",
+        "source": "public async Task<HttpResponseMessage> SendWithRetryAsync(\n    Func<HttpRequestMessage> makeRequest, CancellationToken ct)\n{\n    for (var attempt = 1; ; attempt++)\n    {\n        var response = await _http.SendAsync(makeRequest(), ct);\n        if (response.IsSuccessStatusCode || attempt == 4)\n            return response;\n        response.Dispose();\n        var delay = TimeSpan.FromMilliseconds(200 * Math.Pow(2, attempt));\n        await Task.Delay(delay + Jitter(), ct);\n    }\n}"
+      },
+      "answerLine": 7,
+      "explanation": "Line 7 treats every non-2xx response as worth another try. A 400, 401, 404 or 422 is a permanent fault: the request itself is wrong, so sending it again gets the same answer. Retry only transient faults: 5xx, 408, 429 and network errors. For a 401, refresh the token once rather than retrying blindly. The backoff and jitter on lines 10–11 are fine. They just spread out calls that should never have been made."
+    },
+    {
+      "type": "multi",
+      "prompt": "During a 40-second Postgres failover, the Inventory database saw about 27 connection attempts per user request. Each layer below makes up to 3 attempts. Which changes would actually reduce the load? Select all that apply.",
+      "code": {
+        "file": "call-chain.txt",
+        "lang": "text",
+        "source": "// Next.js BFF route handler\nconst res = await fetchWithRetry(`${API}/orders/${id}`, { attempts: 3 });\n\n// .NET Orders API -> Inventory API (Polly v8)\np.AddRetry(new HttpRetryStrategyOptions { MaxRetryAttempts = 2 });\n\n// Inventory API -> Postgres (EF Core)\noptions.EnableRetryOnFailure(maxRetryCount: 2);"
+      },
+      "options": [
+        "Retry at one layer only and let the other layers fail fast and pass the error up",
+        "Add jitter to the backoff so retries from thousands of requests don't arrive in synchronised waves",
+        "Raise MaxRetryAttempts at the Orders API so short failovers are more likely to be absorbed",
+        "Put a circuit breaker on Orders → Inventory so calls fail fast while Inventory is down",
+        "Replace the BFF's fetchWithRetry with TanStack Query's default retry: 3",
+        "Give every layer the same 30-second timeout so they all wait for the failover to finish"
+      ],
+      "answers": [
+        0,
+        1,
+        3
+      ],
+      "explanation": "Retries multiply across layers: 3 × 3 × 3 = 27 database hits for one click. Retrying in one place removes the multiplication. Jitter adds a random wait to each retry, so a crowd of clients doesn't hit the database at the same instant. (That crowd is called a thundering herd.) A circuit breaker stops calling a dependency that is clearly down. More retry attempts make the multiplication worse. TanStack Query's default retry is still a retry layer, just moved to the browser. Identical timeouts at every hop mean the outer caller gives up at the same moment as the inner one, so the inner work is wasted. Outer timeouts should be longer than inner ones, and the remaining time (the deadline) should be passed down."
+    },
+    {
+      "type": "order",
+      "prompt": "The tax-calculation API starts failing and later recovers. Put these circuit-breaker events in the order they happen.",
+      "items": [
+        "Calls pass through normally and their failures are counted in a sampling window",
+        "The failure ratio in the window crosses the threshold and the breaker trips",
+        "Calls fail immediately with BrokenCircuitException and never touch the network",
+        "The break duration elapses and a single trial call is let through",
+        "The trial call succeeds and normal traffic flows again"
+      ],
+      "explanation": "Closed: traffic flows and failures are counted. Open: once too many calls fail, the breaker stops calling the API and fails fast, so the API gets room to recover. Half-open: after the break duration, one test call is allowed through. If it succeeds, the breaker closes. If it fails, the breaker opens again for another break."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each production situation to the protection that fits it.",
+      "pairs": [
+        {
+          "left": "A slow PDF-rendering API ties up every outbound connection, so checkout calls queue behind it",
+          "right": "Bulkhead: a separate, capped concurrency limit per dependency"
+        },
+        {
+          "left": "The address-lookup provider has returned 503 for two minutes, yet each call still waits 10s to fail",
+          "right": "Circuit breaker that fails fast until a trial call succeeds"
+        },
+        {
+          "left": "The recommendations API is down, but the product page must still render",
+          "right": "Fallback to an empty list, plus a metric and an alert so it isn't silent"
+        },
+        {
+          "left": "The browser gave up after 8s, but the API keeps querying Postgres for another 20s",
+          "right": "Pass the request's CancellationToken through to every async call"
+        }
+      ],
+      "explanation": "A bulkhead splits capacity into separate compartments, like a ship's hull. One slow dependency then can't drain the capacity everyone else needs. A circuit breaker stops you paying the full timeout on calls that are certain to fail. A fallback keeps the page working, but if it's silent you won't notice the outage for weeks. Count fallbacks and alert on them. Cancellation tokens carry 'the caller has gone' down the stack, so abandoned work stops."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The quotes API is currently taking 15 seconds to respond. What does this code do?",
+      "code": {
+        "file": "QuoteService.cs",
+        "lang": "cs",
+        "source": "var pipeline = new ResiliencePipelineBuilder()\n    .AddTimeout(TimeSpan.FromSeconds(2))\n    .Build();\n\nvar quote = await pipeline.ExecuteAsync(async token =>\n{\n    var response = await _http.GetAsync($\"/quotes/{id}\");\n    response.EnsureSuccessStatusCode();\n    return await response.Content.ReadFromJsonAsync<Quote>();\n}, ct);"
+      },
+      "options": [
+        "Throws TimeoutRejectedException after 2 seconds",
+        "HttpClient throws TaskCanceledException after 2 seconds",
+        "Throws OperationCanceledException after 2 seconds, then Polly retries once",
+        "Returns the quote after about 15 seconds, as if there were no timeout"
+      ],
+      "answer": 3,
+      "explanation": "Polly v8 timeouts are cooperative: Polly cancels the token it hands you and waits for your code to stop. This lambda receives the token but never passes it to GetAsync or ReadFromJsonAsync, so nothing reacts to the cancellation. The call runs its full 15 seconds and returns normally. The fix is to pass the token to every async call: GetAsync(url, token) and ReadFromJsonAsync<Quote>(token).",
+      "tempting": "That is what the pipeline seems to promise. But Polly cannot forcibly abort running code. It can only signal cancellation, and the code has to pass that signal on."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "The FX-rates provider is flaky: it returns 503s, 429s with Retry-After, occasional 5-second stalls and the odd 400. Build a Polly v8 resilience pipeline (or a hand-rolled TypeScript equivalent) with: a total timeout, a per-attempt timeout, retry with exponential backoff and jitter on 5xx/408/429 only (honouring Retry-After), and a circuit breaker. Run the 30-call loop and log each attempt, status, delay chosen and breaker state change, so the behaviour is visible.",
+    "starter": "using System.Net;\nusing Microsoft.Extensions.Http.Resilience;\nusing Polly;\n\nvar http = new HttpClient(new FlakyHandler(seed: 42)) { BaseAddress = new Uri(\"https://rates.example\") };\n\nResiliencePipeline<HttpResponseMessage> pipeline = new ResiliencePipelineBuilder<HttpResponseMessage>()\n    // TODO: total timeout (outer)\n    // TODO: retry: 5xx/408/429 only, exponential + jitter, honour Retry-After, log OnRetry\n    // TODO: circuit breaker: log OnOpened / OnHalfOpened / OnClosed\n    // TODO: per-attempt timeout (inner)\n    .Build();\n\nfor (var i = 1; i <= 30; i++)\n{\n    // TODO: execute GET /rates/GBP through the pipeline, pass the token on, log the outcome\n    // (catch BrokenCircuitException and TimeoutRejectedException)\n    await Task.Delay(200);\n}\n\nsealed class FlakyHandler(int seed) : HttpMessageHandler\n{\n    private readonly Random _rng = new(seed);\n\n    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)\n    {\n        var roll = _rng.Next(10);\n        if (roll < 3) return new(HttpStatusCode.ServiceUnavailable);\n        if (roll == 3)\n        {\n            var r = new HttpResponseMessage(HttpStatusCode.TooManyRequests);\n            r.Headers.RetryAfter = new(TimeSpan.FromSeconds(2));\n            return r;\n        }\n        if (roll == 4) await Task.Delay(TimeSpan.FromSeconds(5), ct);\n        if (roll == 5) return new(HttpStatusCode.BadRequest);\n        return new(HttpStatusCode.OK) { Content = new StringContent(\"{\\\"rate\\\":1.17}\") };\n    }\n}",
+    "rubric": [
+      "Strategies are ordered deliberately: total timeout outermost, per-attempt timeout innermost, so a stalled attempt is cut short and retried (3)",
+      "Retries only transient faults (5xx, 408, 429, network errors); the 400 is returned at once, not retried (4)",
+      "Exponential backoff with jitter and a capped number of attempts (3)",
+      "Retry-After on a 429 sets the delay, via ShouldRetryAfterHeader or a DelayGenerator (3)",
+      "Circuit breaker with a sensible failure ratio, minimum throughput and break duration; logs show it opening, failing fast, going half-open and closing (4)",
+      "The CancellationToken is passed into SendAsync, and logs make each attempt, status and chosen delay easy to follow (3)"
+    ],
+    "max": 20
+  }
+}

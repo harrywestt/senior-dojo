@@ -1,0 +1,122 @@
+{
+  "monster": {
+    "name": "The Phantom Cut",
+    "taunt": "Somewhere in two hundred frames I spliced in the flaw. Go on, watch every one of them."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "Six engineers deploy whenever main is green, and feature flags are already in place. Every merge into develop turns into a conflict-fest. What change helps most?",
+      "code": {
+        "file": "git log --graph (trimmed)",
+        "lang": "text",
+        "source": "*   9f2e1c0 Merge branch 'develop' into release/4.2\n|\\\n| *   7a3d9b1 Merge branch 'feature/invoice-pdf' into develop\n| |\\\n| | * 41c0aa2 wip\n| | * 0b9e7f3 fix conflicts again\n| | * e55d210 Merge branch 'develop' into feature/invoice-pdf\n| | * 3c1f0a9 start invoice pdf          (6 weeks ago)\n| * | 88aa1b4 Merge branch 'feature/booking-holds' into develop\n* | | d2f7c61 hotfix: refund rounding\n|/ /\n* | 1b0c9e4 release 4.1"
+      },
+      "options": [
+        "Keep this flow, but turn on rerere for everyone so repeated conflicts resolve themselves",
+        "Switch to rebase-only merges so the graph becomes a straight line and is easier to read",
+        "Go trunk-based: branches live a day or two and merge to main, with unfinished work hidden behind flags",
+        "Add a weekly 'sync day' when every feature branch merges develop in, so drift stays bounded"
+      ],
+      "answer": 2,
+      "explanation": "Conflicts grow with how long two lines of work drift apart. The invoice branch drifted for six weeks. Short branches merged into main daily keep each merge small. Flags let half-finished work ship switched off. A release branch and a develop branch add nothing when you already deploy from a green main.",
+      "tempting": "rerere replays conflict fixes you have already made. It doesn't stop new conflicts piling up on a six-week branch. It treats the symptom, not the drift."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the command you'd actually reach for.",
+      "pairs": [
+        {
+          "left": "You rebased your own PR branch to update it, but a colleague may have pushed a commit to it in the meantime",
+          "right": "git push --force-with-lease"
+        },
+        {
+          "left": "A bad commit landed on main an hour ago and three people have already pulled it",
+          "right": "git revert <sha>"
+        },
+        {
+          "left": "A hotfix merged to main also has to go onto the release/2.3 branch, without the rest of main",
+          "right": "git cherry-pick <sha>"
+        },
+        {
+          "left": "Every time you rebase a long branch, the same conflict in the same DI registration file comes back",
+          "right": "git config rerere.enabled true"
+        }
+      ],
+      "explanation": "--force-with-lease only overwrites the remote if it still points where you last saw it. If your colleague pushed, the push is refused instead of deleting their work. Revert adds a new commit that undoes the bad one. That is safe because nobody's history changes, unlike reset on shared main. Cherry-pick copies one commit onto another branch. rerere ('reuse recorded resolution') remembers how you fixed a conflict and applies the same fix next time."
+    },
+    {
+      "type": "spot",
+      "prompt": "You ran `git bisect run ./bisect-check.sh` to find the commit that broke refund calculation. Bisect blames a commit that only moved files around halfway through a refactor. The refund code isn't touched in it. Click the line that causes it.",
+      "code": {
+        "file": "bisect-check.sh",
+        "lang": "bash",
+        "source": "#!/usr/bin/env bash\n# usage: git bisect run ./bisect-check.sh\nset -u\n\ndotnet build src/Orders.Api -c Release --nologo -v q || exit 1\n\ndotnet test tests/Orders.Tests \\\n  --filter \"FullyQualifiedName~RefundCalculatorTests\" \\\n  --no-build -c Release --nologo -v q\nstatus=$?\n\nif [ $status -ne 0 ]; then exit 1; fi\nexit 0"
+      },
+      "answerLine": 5,
+      "explanation": "bisect run reads your script's exit code. 0 means good. 1 to 127 means bad, except 125, which means 'can't test this one, skip it'. Mid-refactor commits often don't build. This script exits 1 there, so bisect believes that commit has the refund bug and jumps to it. Use `|| exit 125` on the build line so commits that won't build get skipped rather than blamed."
+    },
+    {
+      "type": "multi",
+      "prompt": "Your team squash-merges every PR. A PR is waiting with 40 commits and 3,000 changed lines. It mixes an EF Core migration, a rename refactor and the new booking-holds feature. What should happen before it merges? Select all that apply.",
+      "options": [
+        "Pull the migration and the refactor out into their own PRs that land first",
+        "Interactive-rebase it into three or four clean commits and merge without squashing",
+        "Squash it anyway; bisect can still narrow down which part of the squash commit is to blame",
+        "List every change in the squash commit message so the history stays readable",
+        "Turn off squash-merge for the whole repo so every commit, WIP ones included, lands on main"
+      ],
+      "answers": [
+        0,
+        1
+      ],
+      "explanation": "One giant squash commit is a dead end. Bisect can't look inside a commit, so it lands on 3,000 lines and stops. Revert can't separate them either: undoing the feature also undoes the migration. Split the PR, or shape it into a few meaningful commits and keep them. A long commit message describes the mess but doesn't let you bisect or revert any of it. Turning off squash everywhere fills main with 'wip' and 'fix again' commits. That is noise in the other direction."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A reviewer asks you to return 204 instead of 200. You commit the fix as below. What todo list does the rebase editor open with?",
+      "code": {
+        "file": "terminal",
+        "lang": "bash",
+        "source": "$ git log --oneline main..HEAD\nb19a0f4 test(bookings): cover late-cancellation fee\n5d2e8a3 feat(bookings): add cancellation endpoint\n$ # review: CancelBooking returns 200, should be 204\n$ git add src/Bookings.Api/CancelBooking.cs\n$ git commit --fixup=5d2e8a3\n$ git rebase -i --autosquash main"
+      },
+      "options": [
+        "pick 5d2e8a3 / pick b19a0f4 / fixup <new> (fixup stays in commit order, after the tests)",
+        "pick <new> / pick b19a0f4 / pick 5d2e8a3 (newest first, same as git log)",
+        "pick 5d2e8a3 / pick b19a0f4 / squash <new> (it asks you to edit the message)",
+        "pick 5d2e8a3 / fixup <new> / pick b19a0f4 (fixup moved up under its target)"
+      ],
+      "answer": 3,
+      "explanation": "--fixup makes a commit titled 'fixup! feat(bookings): add cancellation endpoint'. --autosquash finds the commit with that title and moves the fixup directly beneath it, marked 'fixup'. Fixup folds the change in and keeps the original message. You end up with two clean commits, and the reviewer sees the endpoint as it should have been.",
+      "tempting": "It's natural to expect the list to follow commit order. Autosquash reorders it, though, because a fixup has to sit right after the commit it repairs to fold into it."
+    },
+    {
+      "type": "order",
+      "prompt": "A refund bug turned up somewhere in the last 200 commits on main. Put these steps in the order you should do them.",
+      "items": [
+        "Check out the last release tag and confirm the refund bug isn't there",
+        "Write a check script: exit 0 if refunds are right, 1 if wrong, 125 if it won't build",
+        "git bisect start, mark HEAD as bad and the release tag as good",
+        "git bisect run ./check.sh and let it test about eight commits",
+        "Read the first bad commit's diff and work out why it broke refunds",
+        "git bisect reset to return to the branch you started on"
+      ],
+      "explanation": "Bisect needs a known good point and a known bad point. Confirm the good one first, or the whole search is built on a guess. With a script, bisect halves the range at each step: 200 → 100 → 50 … → 1. That takes about log₂(200) ≈ 8 tests, not 200. Reset at the end, or you'll be left on a detached commit in the middle of history."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Plan a bisect hunt. A scratch repo has 20 commits on main. Somewhere in them, a commit broke `CalculateLateFee` for bookings cancelled within 24 hours. Write: (1) the check script you'd pass to bisect run, with the correct exit codes; (2) which commits you'd mark good and bad, and how you'd confirm them; (3) a sketch of the session, showing which commits bisect would test if the culprit is commit 13; (4) how the number of steps grows from 20 commits to 200 to 20,000, and why; (5) one thing that would make bisect blame the wrong commit, and how you'd prevent it.",
+    "starter": "## 1. Check script (bisect-check.sh)\n#!/usr/bin/env bash\n\n\n## 2. Good and bad marks\n- bad:\n- good:\n- how I confirm them:\n\n## 3. Session sketch (culprit = commit 13)\n| step | range left | commit tested | result |\n|------|------------|---------------|--------|\n\n## 4. How it scales\n- 20 commits:\n- 200 commits:\n- 20,000 commits:\n- why:\n\n## 5. What makes bisect lie, and the fix\n",
+    "rubric": [
+      "Script exits 0 for good, non-zero for bad, and 125 when the build fails, using a targeted test filter (5)",
+      "Good and bad points chosen sensibly and confirmed before bisecting starts (3)",
+      "Session sketch halves the range correctly at each step and ends at commit 13 (4)",
+      "Explains log₂ growth: about 5, 8 and 15 steps, because each test halves the range (4)",
+      "Names a real false-blame cause (flaky test, broken build, giant squash commit) with a sound fix (4)"
+    ],
+    "max": 20
+  }
+}

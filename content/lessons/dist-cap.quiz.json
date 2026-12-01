@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Crossed-Line Clerk",
+    "taunt": "The phone line dropped, you stayed open, and I sold your last widget twice. Which shop's stock book is right now?"
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Support reports that customers change their shipping address, land on the order page, and still see the old address. It's intermittent and worse at lunchtime peaks. _readDb's connection string points at the RDS read replica. What's the cause, and what's the right fix?",
+      "code": {
+        "file": "OrdersController.cs",
+        "lang": "cs",
+        "source": "[HttpPost(\"{id}/address\")]\npublic async Task<IActionResult> UpdateAddress(Guid id, AddressDto dto)\n{\n    var order = await _writeDb.Orders.FindAsync(id);\n    order!.ShippingAddress = dto.ToAddress();\n    await _writeDb.SaveChangesAsync();\n    return RedirectToAction(nameof(Details), new { id });\n}\n\n[HttpGet(\"{id}\")]\npublic async Task<IActionResult> Details(Guid id) =>\n    View(await _readDb.Orders.AsNoTracking().SingleAsync(o => o.Id == id));"
+      },
+      "options": [
+        "The commit hasn't reached Postgres yet; wrap SaveChangesAsync in an explicit transaction",
+        "EF Core's change tracker served a cached entity; add AsNoTracking to the write context too",
+        "Replica lag: the redirect reads a replica that hasn't replayed the commit; read this user's next page from the primary",
+        "Postgres is eventually consistent; poll Details until the address changes, then render"
+      ],
+      "answer": 2,
+      "explanation": "SaveChangesAsync only returns after the primary commits, so the write is durable. The redirect then goes to a replica that replays the primary's log a little behind. Under load that delay grows, which is why it's worse at peaks. The user needs to see their own write, even though everyone else can lag a little. (That guarantee is called read-your-writes.) Cheap ways to get it: send that user's reads to the primary for a few seconds after a write, or render the page from the data you just saved.",
+      "tempting": "Polling treats the symptom and blames the wrong thing. The primary is effectively strongly consistent. The eventual consistency comes from the replica you added. Polling also has no upper bound, and it adds load at exactly the moment the replica is struggling."
+    },
+    {
+      "type": "spot",
+      "prompt": "An admin changes a product's price. The storefront keeps showing the old price for up to 24 hours, then corrects itself. Click the line that causes it.",
+      "code": {
+        "file": "ProductService.cs",
+        "lang": "cs",
+        "source": "public async Task<ProductDto> GetAsync(int id)\n{\n    var key = $\"product:{id}\";\n    var cached = await _cache.GetStringAsync(key);\n    if (cached is not null) return JsonSerializer.Deserialize<ProductDto>(cached)!;\n    var dto = await _db.Products.Where(p => p.Id == id).Select(ToDto).SingleAsync();\n    await _cache.SetStringAsync(key, JsonSerializer.Serialize(dto), _oneDay);\n    return dto;\n}\npublic async Task UpdatePriceAsync(int id, decimal price)\n{\n    await _db.Products.Where(p => p.Id == id).ExecuteUpdateAsync(s => s.SetProperty(p => p.Price, price));\n    await _cache.RemoveAsync($\"products:{id}\");\n}"
+      },
+      "answerLine": 13,
+      "explanation": "The read side caches under product:{id}, but the update removes products:{id}, a key that doesn't exist. Redis reports nothing, so nobody notices. The stale entry lives until its one-day expiry. That's the point about bounds: cache-aside is eventually consistent, and the TTL (time-to-live) is the only thing limiting how stale it gets. Build the key in one shared helper. A shorter TTL is a sensible safety net, but it doesn't replace invalidation."
+    },
+    {
+      "type": "multi",
+      "prompt": "Bookings sit in a replicated store with N=3 copies. A write succeeds once W replicas acknowledge it. A read asks R replicas and takes the newest version. The team wants every read to include at least one replica that holds the latest acknowledged write. Select all that apply.",
+      "options": [
+        "W=2, R=2",
+        "W=2, R=1",
+        "W=1, R=1",
+        "W=3, R=1",
+        "W=1, R=3",
+        "W=1, R=2"
+      ],
+      "answers": [
+        0,
+        3,
+        4
+      ],
+      "explanation": "The rule is R + W > N. If the write set and the read set together exceed N, they must share at least one replica, so the read sees the latest write. 2+2, 3+1 and 1+3 all make 4, which beats 3. 2+1 and 1+2 make exactly 3, so the read can land entirely on replicas that missed the write. These quorums still cost something. W=3 means a write fails if any one node is down, so you give up write availability. R=3 makes every read wait for the slowest node. Some stores also use 'sloppy' quorums, which accept writes on stand-in nodes during failures, and those quietly break the overlap guarantee."
+    },
+    {
+      "type": "match",
+      "prompt": "You're writing the consistency requirement for each read path in a new B2B ordering app. Match each situation to the weakest consistency model that still satisfies it.",
+      "pairs": [
+        {
+          "left": "Two sales agents must never both confirm the last pallet of stock",
+          "right": "Strong (linearizable)"
+        },
+        {
+          "left": "A reply in an order's comment thread must never appear before the comment it answers",
+          "right": "Causal"
+        },
+        {
+          "left": "After editing their delivery notes, the buyer must see the edit; colleagues can lag a few seconds",
+          "right": "Read-your-writes"
+        },
+        {
+          "left": "The 'orders today' tile on the ops dashboard can be up to a minute behind",
+          "right": "Eventual, with a stated bound"
+        }
+      ],
+      "explanation": "Pick the weakest model the business can live with, because stronger models cost latency and availability. The last pallet needs every reader to agree on one current value, as if there were a single copy. (That's linearizable.) Comment threads only need cause before effect: a reply must follow what it replies to, but unrelated comments can arrive in any order. (That's causal.) The buyer only needs to see their own edit. The dashboard can be eventual, but write the bound down, for example 'under 60 seconds, alarm on queue age'. Otherwise 'eventual' quietly turns into 'whenever'."
+    },
+    {
+      "type": "order",
+      "prompt": "A user saves a change and the next page shows the old value, served by a Postgres read replica. Put the events in the order they actually happen.",
+      "items": [
+        "The browser POSTs the edit and the API calls SaveChangesAsync against the primary",
+        "The primary writes the commit to its log (the WAL) and acknowledges",
+        "The API returns a redirect and the browser requests the details page",
+        "The details query is routed to the read replica",
+        "The replica, still behind on replaying the log, returns the old row",
+        "The replica applies the commit and a refresh shows the new value"
+      ],
+      "explanation": "The write was never lost. It was durable from the moment the primary acknowledged it. The bug lives in the gap between the primary's acknowledgement and the replica replaying that log record. Under load, that gap is your replica lag. Measure it (RDS exposes it as the ReplicaLag metric) and design for it. Close the gap for the writer with read-your-writes, and state the bound for everyone else."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A PR turns on strongly consistent reads for the product listing page, which does thousands of these reads a minute. The author says it's 'just to be safe'. What's the real cost?",
+      "code": {
+        "file": "ProductCatalogue.cs",
+        "lang": "cs",
+        "source": "public async Task<Product?> GetForListingAsync(string sku, CancellationToken ct)\n{\n    var response = await _dynamo.GetItemAsync(new GetItemRequest\n    {\n        TableName = \"catalogue\",\n        Key = new() { [\"pk\"] = new AttributeValue($\"SKU#{sku}\") },\n        ConsistentRead = true // \"to be safe\" - never show stale data\n    }, ct);\n    return response.IsItemSet ? Product.From(response.Item) : null;\n}"
+      },
+      "options": [
+        "None worth noting: DynamoDB charges the same for both read types and latency is identical",
+        "It only matters during a network partition; on a normal day there's no difference",
+        "Writes slow down, because DynamoDB must sync every replica before acknowledging a write",
+        "Double the read cost and higher latency every day, and reads can error instead of serving stale data in an outage"
+      ],
+      "answer": 3,
+      "explanation": "CAP only describes what happens during a partition, when part of the network can't reach the rest. PACELC adds the everyday half. If there's a Partition, you choose Availability or Consistency. Else, with no partition, you still choose Latency or Consistency. A strongly consistent DynamoDB read uses twice the read capacity of an eventually consistent one, and it can be slower. When the network has trouble, it can fail with a server error rather than return slightly stale data. A product listing can tolerate a second of staleness, so leave it eventually consistent. Keep strong reads for paths like stock checks at checkout.",
+      "tempting": "'Only matters in a partition' is CAP-only thinking. You pay the latency and cost of consistency on every request, not just on bad days. That everyday trade-off is exactly the gap PACELC was written to name."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Classify each of these 8 read paths. For each one, give: (a) its consistency guarantee (strong/linearizable, read-your-writes, eventual, and so on); (b) what bounds the staleness, or why there's no stale read; (c) for anything eventual, how you'd give the user who just saved read-your-writes. Then answer in 2-3 sentences: the new order-status read model is fed from the orders database via SQS. What guarantee do you promise the product team, and what number goes in the spec?",
+    "starter": "| # | Read path | Guarantee | What bounds staleness | Read-your-writes fix |\n|---|-----------|-----------|-----------------------|----------------------|\n| 1 | SELECT on the single RDS Postgres primary, after commit | | | |\n| 2 | SELECT on an RDS Postgres read replica | | | |\n| 3 | DynamoDB GetItem, default ConsistentRead = false | | | |\n| 4 | DynamoDB GetItem, ConsistentRead = true | | | |\n| 5 | S3 GetObject straight after PutObject (since Dec 2020) | | | |\n| 6 | CloudFront in front of the S3 bucket / API | | | |\n| 7 | Redis cache-aside (read cache, miss -> DB, invalidate on write) | | | |\n| 8 | TanStack Query cache in the browser after a mutation | | | |\n\nOrder-status read model (SQS-fed) - guarantee and bound:\n",
+    "rubric": [
+      "All 8 guarantees correct: 1 strong, 2 eventual, 3 eventual, 4 strong, 5 strong read-after-write, 6 eventual, 7 eventual, 8 stale until invalidated (8)",
+      "Each eventual path names its real bound: replica lag, TTL/max-age, invalidation, staleTime or invalidateQueries (4)",
+      "A workable read-your-writes fix for at least 3 eventual paths, e.g. read the primary briefly or return the saved entity (3)",
+      "Notes the PACELC cost of the strong options: DynamoDB strong reads cost double and can fail in an outage; primary load (2)",
+      "Read model answer promises eventual with a numeric bound (e.g. p99 < 5s) plus an alarm on SQS message age (2)",
+      "Avoids calling anything 'CA' and never writes 'eventual' without a bound (1)"
+    ],
+    "max": 20
+  }
+}

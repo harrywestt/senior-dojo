@@ -1,0 +1,88 @@
+{
+  "oneLiner": "Tech debt only matters where you keep paying interest, so find the code you change most and struggle with most, and make the case for fixing it in lead time, incidents and risk.",
+  "onTheJob": [
+    {
+      "title": "Product says no to the refactor",
+      "story": "You ask for three weeks to untangle the pricing module. Product asks what they get, and 'cleaner code' doesn't land. Last quarter, pricing changes took a median of nine days and caused four of the six sev-2 incidents. That is the argument, and you haven't put it in the ticket yet."
+    },
+    {
+      "title": "Five debts, one sprint of capacity",
+      "story": "The team's debt list has 40 items and everyone has a favourite. One engineer wants to replace the PDF exporter. Another wants to split the checkout service. You can only fund one this quarter, and picking by gut means the loudest person wins. You need a way to rank them by what each one costs per month."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**What tech debt is.** You need to change the VAT rate. It is typed as `0.2` in the cart, the invoice and the email receipt. Someone once copied it instead of putting it in one place. Now every change touches three files, and one of them gets forgotten.\n\n| Task | One shared constant | Copy-pasted |\n|---|---|---|\n| Change VAT rate | edit 1 file | edit 3 files, hope you find them all |\n\nThat extra effort is tech debt: a shortcut that made the day it was taken faster, and makes later work slower. The word comes from money. You borrowed time now, and you pay it back with extra effort later.\n\n**Principal and interest.** Debt has two parts. The *principal* is what it costs to fix it once. The *interest* is the extra cost you pay every time you work near it.\n\n| Debt | Principal (fix once) | Touched per year | Extra cost per touch | Interest per year |\n|---|---|---|---|---|\n| Copy-pasted discount logic in checkout | 4 days | 30 times | 2 hours | 60 hours |\n| Ugly legacy PDF exporter | 15 days | 1 time | 3 hours | 3 hours |\n\nThe exporter is bigger and uglier, but living with it costs almost nothing. The checkout logic is small and costs you about seven working days every year. Fix that one first. Debt you never touch charges no interest, so it can sit there.\n\n**Churn, complexity, hotspots.** How do you find the debt that charges interest? Look at two numbers from git. *Churn* is how often a file changes. *Complexity* is how hard it is to read. Line count is a crude but useful stand-in. A file that changes often and is hard to read is a *hotspot*.\n\n| File | Changes (12 months) | Lines | Churn × lines |\n|---|---|---|---|\n| PricingEngine.cs | 48 | 2,100 | 100,800 |\n| TaxRules.cs | 3 | 3,400 | 10,200 |\n| Settings.cs | 41 | 60 | 2,460 |\n\nPricingEngine.cs wins by a mile. TaxRules.cs is huge, but nobody touches it. Settings.cs changes all the time, but it is tiny and easy. Multiplying the two numbers points you at where the interest is actually being paid."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**1. Name the kind of debt.** Martin Fowler's debt quadrant sorts debt on two questions. Did you choose it? Was the choice sensible?\n\n| | Deliberate | Inadvertent |\n|---|---|---|\n| **Reckless** | 'We don't have time for design.' | 'What's a layer?' |\n| **Prudent** | 'Ship now, deal with the consequences.' | 'Now we know how we should have built it.' |\n\nPrudent and inadvertent is unavoidable. You only learn the right design by building the wrong one first. Prudent and deliberate is fine if you write down when you will repay it. Reckless and deliberate is a culture problem. Reckless and inadvertent is a skills gap, so fix it with review and pairing. The quadrant tells you what to change: the code, the habits or the process.\n\n**2. Price it.** Run the hotspot analysis. For each candidate, estimate the principal and the yearly interest. Pay where interest is highest relative to principal.\n\n**3. Make the case in business terms.** Product doesn't buy 'cleaner code'. Translate:\n\n- **Lead time:** 'A pricing change takes 9 days here and 3 elsewhere.'\n- **Incidents:** 'Four of our last six sev-2s started in this module.'\n- **Onboarding:** 'New joiners take six weeks to ship their first change here.'\n- **Risk:** 'Only one person understands it. If she leaves, we can't change pricing safely.'\n\nThen ask for something small with a target: 'Three weeks, two engineers, lead time from 9 days to under 5 by end of Q2. We'll show you the numbers.'\n\n**4. Pick a strategy.**\n\n- **Boy-scout rule:** leave the code a bit cleaner than you found it. Good for small things. It can't fix structure.\n- **Debt budget:** agree up front that, say, 15–20% of each sprint goes to debt. You stop haggling per item.\n- **Strangler fig:** named after a vine that grows around a tree until the tree is gone. Put a routing layer in front of the old system. Move one slice at a time to new code. When a slice is moved, delete the old one.\n- **Big rewrite:** usually fails. The old system holds years of quiet bug fixes and business rules nobody wrote down. You ship nothing for months. The old system keeps changing, so you chase a moving target.\n\n**5. Track it.** Three tools:\n\n- An *ADR* (architecture decision record) is a short note in the repo: context, decision, consequences. It records why you took a deliberate debt.\n- A *debt register* is a short list of known debts, each with an owner, an interest estimate and a trigger for repayment. Keep it to the top 10–20.\n- A *fitness function* is an automated check that fails the build when the architecture drifts. It stops paid-off debt coming back."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say 'pay this debt':**\n\n- The same two or three files appear in every incident review.\n- Estimates for one area are always double the estimate for similar work elsewhere.\n- People say 'don't touch that' or 'ask Sam'.\n- New joiners avoid one module for months.\n- A platform you depend on is going out of support. That is a hard deadline, not a preference.\n\n**Signals that say 'leave it':**\n\n- The code is ugly but stable and nobody has changed it in a year.\n- The debt is in something you plan to delete.\n- The only argument is taste. Interest is zero, so skip it.\n\n**The simpler alternative that is often enough.** Before you plan a project, try the cheap version. Write tests that pin down what the hotspot does today (*characterisation tests*). Then use the boy-scout rule every time you touch it. Many hotspots cool down with no project at all.\n\n**What seniors argue about:**\n\n- *Budget vs per-item asks.* A standing 15–20% saves negotiation, but it can become a dumping ground. Many leads use a budget for small items and a separate, measured ask for big ones.\n- *Is 'debt' the right word?* Some say it hides real risks behind a soft metaphor. Say 'single point of failure' when that is what it is.\n- *Rewrite for tech reasons.* Almost never worth it. Rewriting because the runtime is out of support is a different case. That is risk with a date on it."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "An ordering platform has a 2,100-line `PricingEngine` that handles discounts, promo codes and regional tax. The numbers below are illustrative, but the pattern is real.\n\nThe tech lead runs the hotspot analysis. `PricingEngine.cs` changed 48 times in a year. Median time from 'ticket started' to 'in production' for pricing work is 9 days. For the rest of the codebase it is 3. Four of the last six sev-2 incidents were pricing bugs. Only two engineers have ever changed it.\n\nProduct's first reaction is no, because the roadmap is full. So the lead doesn't ask for a 'refactoring sprint'. She brings one page: the three numbers above, plus a plan. Six weeks, two engineers, and they stay on feature work for a day a week.\n\nThe plan is a strangler fig. Week one: characterisation tests around current behaviour. Then put an `IPricingRules` interface in front of the engine. Move discount rules first, as they change most. Route 10% of checkouts through the new path behind a feature flag, compare the totals to the old path, then raise the percentage. Delete each old rule once its slice reaches 100%.\n\nThe target is written down: median pricing lead time under 5 days, sev-2s from pricing down to one per quarter. She also writes an ADR explaining why tax rules stay in the old engine for now, because nobody touches them. Two quarters later, lead time is 4 days and pricing caused one sev-2. Product funds the next hotspot without being asked.\n\nThe same shape works for any legacy-to-new migration. Cut one slice at a time, measure each slice, and delete the old code at the end. Skipping the delete leaves you with two systems, which is more debt than you started with."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **A 'refactoring sprint' with no measurable outcome.** Nobody can tell whether it worked. Product learns that debt work is a black hole. Always attach a number: lead time, incident count, build time.\n- **Rewriting stable code nobody touches.** It is ugly and it works. The interest is near zero, and a rewrite adds new bugs for no gain. Let hotspot data pick the target.\n- **Calling everything debt.** Bugs, missing features and plain disagreements about style are not debt. If it has no interest, it is not debt.\n- **The big-bang rewrite.** Months of no shipped value, a moving target and a split team. Strangle it slice by slice instead.\n- **A debt register nobody reads.** Forty stale items is a graveyard. Keep the top 10–20 with owners and triggers, and prune every quarter.\n- **Migrating without deleting.** If the old path stays alive 'just in case', you now maintain both.\n- **Fitness functions that cry wolf.** Rules that fail on harmless code get disabled. Start with one or two rules that guard real boundaries."
+    }
+  ],
+  "code": [
+    {
+      "file": "hotspots.sh",
+      "lang": "bash",
+      "caption": "before: churn only. Lockfiles and changelogs win, and complexity is ignored",
+      "source": "# Which files change most?\ngit log --since=\"12 months ago\" --format=format: --name-only \\\n  | grep -v '^$' \\\n  | sort | uniq -c | sort -rn | head -10",
+      "bad": [
+        4
+      ],
+      "good": []
+    },
+    {
+      "file": "hotspots.sh",
+      "lang": "bash",
+      "caption": "after: churn × size on source files only, so the ranking points at real interest",
+      "source": "#!/usr/bin/env bash\n# Hotspots = churn x complexity, last 12 months, source files only\ngit log --since=\"12 months ago\" --format=format: --name-only -- '*.cs' '*.ts' '*.tsx' \\\n  | grep -v '^$' | sort | uniq -c | sort -rn | head -30 \\\n  | while read -r churn file; do\n      [ -f \"$file\" ] || continue            # skip deleted or renamed files\n      lines=$(wc -l < \"$file\")              # crude complexity proxy\n      echo \"$((churn * lines)) $churn $lines $file\"\n    done \\\n  | sort -rn | head -10",
+      "bad": [],
+      "good": [
+        3,
+        7,
+        8,
+        10
+      ]
+    },
+    {
+      "file": "OrderService.cs",
+      "lang": "cs",
+      "caption": "before: new code reaches straight into the legacy billing engine, so the old system keeps growing",
+      "source": "using Legacy.Billing;\n\npublic sealed class OrderService(AppDbContext db)\n{\n    public async Task<Invoice> CheckoutAsync(Order order, CancellationToken ct)\n    {\n        var engine = new InvoiceEngine(db.Database.GetConnectionString()!);\n        var invoice = engine.BuildInvoice(order.Id, order.Lines.ToArray());\n        await db.SaveChangesAsync(ct);\n        return invoice;\n    }\n}",
+      "bad": [
+        1,
+        7,
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "ArchitectureTests.cs",
+      "lang": "cs",
+      "caption": "after: a fitness function fails the build if ordering code depends on legacy billing again",
+      "source": "using NetArchTest.Rules;\nusing Xunit;\n\npublic class ArchitectureTests\n{\n    [Fact]\n    public void New_code_does_not_depend_on_legacy_billing()\n    {\n        var result = Types.InAssembly(typeof(OrderService).Assembly)\n            .That().ResideInNamespace(\"Shop.Ordering\")\n            .ShouldNot().HaveDependencyOn(\"Legacy.Billing\")\n            .GetResult();\n\n        Assert.True(result.IsSuccessful,\n            \"Ordering must call billing through IBillingGateway. \" +\n            string.Join(\", \", result.FailingTypeNames ?? []));\n    }\n}",
+      "bad": [],
+      "good": [
+        7,
+        9,
+        10,
+        11,
+        12,
+        14
+      ]
+    }
+  ],
+  "soundbite": "I stop talking about code quality and show numbers from the hotspot: how long changes there take, how many incidents came from it, and who can safely touch it. Then I ask for a small, time-boxed slice with a measurable target, plus a standing debt budget so we don't renegotiate every sprint."
+}

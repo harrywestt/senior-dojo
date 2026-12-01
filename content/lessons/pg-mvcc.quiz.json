@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Hoarding Librarian",
+    "taunt": "I never throw an edition away. Someone, somewhere, might still be reading chapter one."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "You added a nullable region column to bookings and backfilled it with one UPDATE across all 30M rows. The table went from 30 GB to 61 GB overnight, and the row count hasn't changed. What happened?",
+      "options": [
+        "Adding the column rewrote the table, and Postgres keeps the pre-ALTER copy until the next checkpoint",
+        "The UPDATE's WAL records are written into the table's own data files until they are archived",
+        "Every row got a new version; the 30M old ones are dead but still sit in the pages until VACUUM reclaims them",
+        "Postgres stores the new column's value twice per row: once in the tuple and once in a TOAST copy"
+      ],
+      "answer": 2,
+      "explanation": "Postgres never edits a row in place. An UPDATE writes a fresh copy of the row and stamps the old copy as superseded (its xmax is set). Updating every row therefore leaves 30M live copies plus 30M dead ones, which is roughly double the pages. Plain VACUUM later marks the dead space as reusable. It does not hand that space back to the operating system, so the file stays near 61 GB, and new rows will fill the gaps over time.",
+      "tempting": "ADD COLUMN feels like the expensive step. Since Postgres 11, adding a nullable column, or one with a constant default, only changes the catalogue and rewrites nothing. The growth came from the backfill."
+    },
+    {
+      "type": "spot",
+      "prompt": "Every night, pg_stat_activity shows this export job's session as 'idle in transaction' for about 20 minutes. During that window, n_dead_tup climbs on busy tables across the database and only drops after the job finishes. Click the line that causes it.",
+      "code": {
+        "file": "OrderExportJob.cs",
+        "lang": "cs",
+        "source": "public async Task ExportAsync(CancellationToken ct)\n{\n    await using var tx = await _db.Database.BeginTransactionAsync(ct);\n    await _db.Orders.Where(o => o.Status == OrderStatus.Ready)\n        .ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, OrderStatus.Exporting), ct);\n    var batch = await _db.Orders.Where(o => o.Status == OrderStatus.Exporting).ToListAsync(ct);\n    foreach (var order in batch)\n    {\n        await _erpClient.PushAsync(order, ct); // ~2s each, with retries\n        order.Status = OrderStatus.Exported;\n    }\n    await _db.SaveChangesAsync(ct);\n    await tx.CommitAsync(ct);\n}"
+      },
+      "answerLine": 3,
+      "explanation": "Line 3 opens a transaction that stays open across hundreds of slow HTTP calls. The ExecuteUpdateAsync on lines 4-5 is a write, so it gives the transaction a transaction ID straight away. While that ID is still running, VACUUM has to assume someone might need any row version that died after it started. So it can't remove those dead versions anywhere in the database, not just on Orders. Between statements the session shows as 'idle in transaction'. The ERP calls on line 9 are legitimate work. The bug is that they sit inside the transaction's scope. Fix: claim the batch in its own short transaction, make the HTTP calls with no transaction open, then record the results in another short transaction."
+    },
+    {
+      "type": "order",
+      "prompt": "A table keeps growing although its row count is stable. Put these steps in the order you should do them.",
+      "items": [
+        "Query pg_stat_user_tables for n_dead_tup against n_live_tup, and check last_autovacuum",
+        "Check pg_stat_activity for sessions with an old xact_start or the state 'idle in transaction'",
+        "Fix or terminate the session that is holding back cleanup",
+        "Run a plain VACUUM on the table and confirm n_dead_tup falls",
+        "Lower that table's autovacuum_vacuum_scale_factor so cleanup keeps pace with its write rate",
+        "If you need the disk space back, rebuild the table with pg_repack, or use VACUUM FULL in a maintenance window"
+      ],
+      "explanation": "Measure first, so you know whether dead row versions are really the problem. Then look for what is blocking cleanup. Running VACUUM while a three-day-old transaction is still open achieves nothing, because it isn't allowed to remove the rows that transaction might still see. Once the blocker is gone, a normal VACUUM makes the space reusable. Tuning autovacuum stops it happening again. A rebuild comes last, and only if you actually need to shrink the file. VACUUM FULL takes an exclusive lock for the whole rewrite, and pg_repack needs roughly the table's size again in free disk."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the move you'd make.",
+      "pairs": [
+        {
+          "left": "Table is 70% dead space, the disk is filling, and the app must stay online",
+          "right": "Rebuild online with pg_repack"
+        },
+        {
+          "left": "Very frequent updates to a last_seen column that no index covers",
+          "right": "Lower fillfactor so the new versions fit on the same page (HOT updates)"
+        },
+        {
+          "left": "A migration needs to set a flag on 50M rows of a busy table",
+          "right": "UPDATE in committed batches of ~10k rows, letting vacuum keep up"
+        },
+        {
+          "left": "Logs warn that the database must be vacuumed within 10M transactions",
+          "right": "Clear old transactions, then VACUUM the tables with the oldest frozen XID now"
+        }
+      ],
+      "explanation": "pg_repack copies the live rows into a new table and swaps it in, holding a strong lock only briefly. VACUUM FULL holds an exclusive lock for the whole rewrite. HOT (heap-only tuple) updates skip new index entries entirely, but only when no indexed column changes and the new version fits on the same page. Spare room from a lower fillfactor makes that likely. Batching keeps each transaction short, so dead rows can be cleaned between batches rather than all piling up at once. Transaction IDs are 32-bit and wrap around. Old rows must be 'frozen' before that happens, or they would look as if they came from the future. As the limit nears, Postgres warns, then refuses new writes, so you remove whatever blocks vacuum and freeze the oldest tables immediately."
+    },
+    {
+      "type": "multi",
+      "prompt": "It's 2026-11-23 14:00 and you're paged about slow booking queries. You run this query. Which conclusions are safe? Select all that apply.",
+      "code": {
+        "file": "diagnose.sql",
+        "lang": "sql",
+        "source": "SELECT relname, n_live_tup, n_dead_tup, last_autovacuum\nFROM pg_stat_user_tables\nWHERE relname IN ('bookings', 'audit_log');\n\n-- relname   | n_live_tup | n_dead_tup | last_autovacuum\n-- ----------+------------+------------+------------------\n-- bookings  |  2,100,000 |  3,900,000 | 2026-11-20 03:12\n-- audit_log | 48,000,000 |      1,200 | 2026-11-23 02:01"
+      },
+      "options": [
+        "bookings has nearly twice as many dead row versions as live ones, so queries scan far more pages than needed",
+        "With default settings, autovacuum should have triggered on bookings at about 420k dead rows",
+        "Autovacuum hasn't completed on bookings for three days, so look for it being cancelled or starved, or old transactions",
+        "audit_log looks healthy: 1,200 dead rows out of 48M is noise",
+        "The safest first move is VACUUM FULL bookings during business hours",
+        "Once a plain VACUUM runs, the bookings file will shrink back to its live size"
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "explanation": "The default trigger is 50 rows plus 20% of the table: 50 + 0.2 × 2.1M ≈ 420k dead rows. bookings is far past that, and last_autovacuum is three days old, so something is stopping autovacuum from finishing. Common causes are frequent lock conflicts cancelling it, too few workers, or a long transaction keeping it from making progress. VACUUM FULL would lock bookings exclusively in the middle of an incident. Plain VACUUM makes the dead space reusable but rarely shrinks the file. It can only trim empty pages at the very end of it."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "bookings takes about 2k of these updates a second. pg_stat_user_tables shows n_tup_hot_upd at almost zero, and the indexes are bloating fast. What's the real reason?",
+      "code": {
+        "file": "bookings.sql",
+        "lang": "sql",
+        "source": "CREATE TABLE bookings (\n  id          bigint PRIMARY KEY,\n  tenant_id   bigint NOT NULL,\n  status      text   NOT NULL,\n  updated_at  timestamptz NOT NULL\n) WITH (fillfactor = 100);\n\nCREATE INDEX ix_bookings_tenant_status ON bookings (tenant_id, status);\nCREATE INDEX ix_bookings_updated_at    ON bookings (updated_at);\n\n-- hot path:\nUPDATE bookings SET status = $2, updated_at = now() WHERE id = $1;"
+      },
+      "options": [
+        "fillfactor = 100 leaves no free space, so lowering it to 70 will make these updates HOT",
+        "HOT updates are disabled on any table that has more than one secondary index",
+        "Every update changes indexed columns, so it can't be HOT; question whether updated_at needs an index at all",
+        "Autovacuum isn't freeing page space quickly enough for HOT to find room"
+      ],
+      "answer": 2,
+      "explanation": "An update can only be HOT if none of the columns it changes are indexed. Then the index entries can keep pointing at the old version, which links on to the new one. This statement changes both status and updated_at, and both are indexed, so every update writes new entries into every index regardless of free space. The useful questions are whether ix_bookings_updated_at earns its keep, and whether status needs to be in that index. Remove those and HOT becomes possible. Then a lower fillfactor helps.",
+      "tempting": "Lowering fillfactor is the textbook HOT fix, so it's the reflex answer. But spare room on the page only matters once no indexed column is changing. Here it would cost disk space and change nothing."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "A nightly job runs a single UPDATE that touches every row of audit_log (48M rows), e.g. to recompute a retention flag. Each week the table gets bigger and queries on it get slower, although the row count barely moves. Write a short design note: (1) why the table roughly doubles and slows down, in terms of row versions and VACUUM; (2) what you would expect pg_stat_user_tables to show just after the job and over the following days; (3) three concrete fixes, with the trade-off of each.",
+    "starter": "## Why it doubles and slows\n\n\n## What pg_stat_user_tables shows\n- n_live_tup / n_dead_tup:\n- n_tup_upd / n_tup_hot_upd:\n- last_autovacuum:\n\n## Fixes\n1. \n   Trade-off:\n2. \n   Trade-off:\n3. \n   Trade-off:\n",
+    "rubric": [
+      "Explains that each UPDATE writes a new row version and leaves the old one dead, so updating every row roughly doubles the pages (4)",
+      "Explains that plain VACUUM makes dead space reusable but doesn't shrink the file, and that scans and indexes slow down because there are more pages to read (3)",
+      "Names the signals: n_dead_tup close to n_live_tup after the job, a jump in n_tup_upd, low n_tup_hot_upd, and last_autovacuum lagging or running long (4)",
+      "Fix: stop rewriting unchanged rows, using a WHERE clause that only touches rows that change, or a redesign such as date partitions you drop instead of updating (3)",
+      "Fix: run the update in short committed batches, with per-table autovacuum tuning so cleanup keeps up between batches (3)",
+      "Fix: reclaim the space once, using pg_repack online or VACUUM FULL in a window, and states the lock or disk-space cost (3)"
+    ],
+    "max": 20
+  }
+}

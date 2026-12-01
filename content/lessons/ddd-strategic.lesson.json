@@ -1,0 +1,65 @@
+{
+  "oneLiner": "A word only has one meaning inside a boundary, so draw the boundaries around language, give each one its own model, and put a translator wherever two of them meet.",
+  "onTheJob": [
+    {
+      "title": "Three meanings of \"Account\"",
+      "story": "Billing adds a `Status` value to the shared `Account` table, and the login flow starts rejecting users because Identity reads that column as 'can this person sign in'. Sales asks for a field on the same table and now needs sign-off from two other teams. Nobody is being careless. One word is carrying three jobs."
+    },
+    {
+      "title": "Where does the next module go?",
+      "story": "The product has grown from bookings into payments, notifications and reporting, and every new feature touches five folders. You're asked to propose module boundaries before the team doubles. If you split by database table, the same business rule will end up spread across three modules."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**A word means what the room says it means.** Three teams in the same company, one word:\n\n| Team | \"Account\" means | Cares about |\n|---|---|---|\n| Billing | who we send invoices to | tax number, payment terms |\n| Identity | someone who can log in | email, MFA device |\n| Sales | a company we're trying to sign | owner, deal stage |\n\nNobody is wrong. Each meaning is correct where it's used. The trouble starts when one `Account` class tries to serve all three.\n\n**Bounded context.** A bounded context is a boundary inside which every word has exactly one meaning. Inside Billing, \"account\" is the invoiced party, always. Inside Identity, it's a login, always. The boundary is usually a team plus a codebase plus a database schema, but the thing that defines it is the language.\n\n**Ubiquitous language.** This is the vocabulary that developers and domain experts (the people who do the real job, like a receptionist or a finance controller) share inside one context. 'Ubiquitous' means it shows up everywhere: in conversation, in class names, in tests, in tickets.\n\nA quick check:\n\n| What the expert says | What the code says | Verdict |\n|---|---|---|\n| \"Book a slot\" | `slot.Book(patient)` | Same language |\n| \"Reschedule\" | `UpdateAppointmentDate()` | Language has split |\n\nWhen the code drifts from what the experts say, every conversation needs a translator. That's the early warning that the model is wrong.\n\n**Subdomain.** A subdomain is a part of the business problem itself, whether or not you've written any software for it. A bounded context is a part of your solution. They often line up one-to-one, but they are different things: one is the problem, the other is your answer to it.\n\nSubdomains come in three kinds. The kind decides how much effort and which people you spend on it:\n\n| Kind | What it is | Hospital-appointments example | What you do |\n|---|---|---|---|\n| Core | What makes customers choose you | Smart scheduling (fewer gaps, fewer no-shows) | Build in-house, best people |\n| Supporting | Needed, specific to you, not a differentiator | Patient records, reporting | Build simply, or modest effort |\n| Generic | Everyone has the same problem | Login, email and SMS sending, card payments | Buy or use a service |\n\n**Context map.** A context map is a drawing of your bounded contexts and the relationship between each pair that talks to each other. Think of embassies. Each country has its own language, and the embassy is where translation happens. The map tells you who has to translate, and who gets to dictate terms."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Start with the relationships on a map. Every pair of contexts that exchange data has one. Two words first. The **upstream** context is the one whose changes ripple outwards. The **downstream** context is the one that has to react.\n\n**Partnership.** Two teams succeed or fail together, so they plan releases together. Scheduling and Notifications might do this while a new reminder feature is built. It's expensive in meetings, so it's usually temporary.\n\n**Shared kernel.** Two contexts co-own a small slice of the model, for example a `Money` type or a set of clinic IDs. Any change needs both teams to agree. Keep it tiny, or it becomes the one canonical model by the back door.\n\n**Customer–supplier.** Upstream supplies, downstream is the customer. The difference from a plain dependency is that the customer's needs are planned into the supplier's roadmap. Billing asks Scheduling for a `ServiceCode` on each booking, and Scheduling puts it in the sprint.\n\n**Conformist.** Downstream has no leverage, so it accepts upstream's model as it is. Reporting reading Scheduling's events without asking for changes is a conformist. It's cheap and honest. It costs you when upstream's model is a poor fit for your needs.\n\n**Anti-corruption layer (ACL).** Downstream puts a translator at its border so the upstream's language never leaks into its own model. Billing receives Scheduling's `AppointmentBooked` and converts it into a `BillableVisit` straight away. Use it when the upstream is messy, legacy or outside your control.\n\n**Open host service.** Upstream serves many consumers, so instead of bespoke integrations it publishes one stable, versioned API. A Patients context that Scheduling, Billing and Notifications all call is a typical example.\n\n**Published language.** A well-documented shared format for exchange: a JSON schema, an event contract, or an industry standard such as FHIR in healthcare. An open host service usually speaks a published language.\n\n**Finding the boundaries: event storming.** Event storming is a workshop where developers and domain experts stand at a long wall and stick up orange notes for domain events, written in the past tense: `AppointmentBooked`, `PatientCheckedIn`, `InvoiceIssued`. Then you arrange them in time order.\n\nTwo things show up. First, the same word turning up with different meanings on different parts of the wall. Second, the moments when the people in the room change, or the vocabulary shifts. Both are candidate context boundaries, found from the language rather than from the database schema."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you need this:**\n\n- One word is used with different meanings in standups, and arguments about what a field means keep reappearing.\n- A change in one team's module breaks another team's tests.\n- One shared entity has dozens of nullable columns, each used by only one team.\n- Release dates depend on three teams agreeing on one table change.\n\n**The simpler alternative that is often enough.** For a small team, you don't need separate services. A modular monolith (one deployable, with folders or projects per context and a small public interface between them) gives you most of the benefit. Each module owns its tables, and other modules ask through an interface instead of reaching into those tables.\n\nA plain CRUD admin screen with one team and one vocabulary doesn't need any of this. Strategic DDD pays off when there are several teams, a real business domain and language that is drifting.\n\n**What seniors argue about:**\n\n- **Is a context a service?** Not necessarily. A context is a language boundary. A service is a deployment choice. Start with modules, and split to services only when scaling or team autonomy demands it.\n- **How big should a context be?** Big enough that a team can own the language, small enough that one meaning of each word survives. If you can't agree a single definition of a word, split.\n- **Is the ACL worth it?** Yes for a messy upstream you'll live with for years. No for a clean, stable one where conforming is cheaper than translating."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A hospital appointments product has grown to six areas: scheduling, patients, clinicians, billing, notifications and reporting. Everyone shares one `Appointment` table with 40 columns.\n\nThe team runs an event storming session with a receptionist, a finance controller and a clinician. They find that \"appointment\" means three things. To Scheduling it's a booked slice of a clinician's time. To Billing it's a billable visit with a procedure code and an insurer. To Notifications it's a trigger for a message at 24 hours before.\n\nThe map they draw:\n\n- **Scheduling is core.** It's what makes the product better than a spreadsheet, so it gets the strongest team and its own model.\n- **Patients is an open host service.** Several contexts need patient details, so it exposes one stable, versioned API.\n- **Scheduling to Billing is customer–supplier.** Billing needs a `ServiceCode` on each booking, and Scheduling plans that in. Billing also puts an ACL in front of the events, so Scheduling's words never reach its invoicing model.\n- **Scheduling to Notifications is conformist.** Notifications is generic work, so it simply takes the `AppointmentBooked` event as published. The events are the published language, sent over SNS and SQS.\n- **Reporting is a conformist** to everyone, reading events and never asking for changes.\n- **Clinicians and Scheduling share a small kernel:** the clinician ID and working-hours type. It's small on purpose.\n\nNothing here required a rewrite. The first step was to stop sharing the table, and have each context hold only what its own language needs."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **One canonical model for the whole company.** A single `Customer` or `Account` that every team agrees on ends up as the union of everyone's needs and nobody's meaning. Accept that the same word will mean different things in different contexts, and translate at the border.\n- **Contexts drawn around tables instead of language.** `Appointments`, `Patients` and `Invoices` tables make tidy modules, but one business rule then spans three of them. Draw boundaries around who says what, not around where rows live.\n- **Skipping the domain experts.** If only developers draw the map, you get a map of the code. Put the receptionist and the finance controller in the room.\n- **Shared kernels that grow.** A small shared library turns into a shared model within a year. Review it and keep it to a few types.\n- **Conforming when you should translate.** Conformist is fine when the upstream fits you. When it doesn't, its vocabulary seeps into your domain, and you'll pay for it later.\n- **Treating the map as a one-off drawing.** Relationships change as teams and products change. Revisit the map when the organisation moves."
+    }
+  ],
+  "code": [
+    {
+      "file": "Shared.Domain/Appointment.cs",
+      "lang": "cs",
+      "caption": "before: one shared Appointment that every team edits, mixing three languages",
+      "source": "// Shared.Domain/Appointment.cs: used by every team\npublic class Appointment\n{\n    public Guid Id { get; set; }\n    public DateTimeOffset StartsAt { get; set; }\n    public Guid ClinicianId { get; set; }\n    public string Status { get; set; } = \"Booked\";  // whose status?\n    public decimal Fee { get; set; }                // Billing\n    public string? InsuranceCode { get; set; }      // Billing\n    public bool ReminderSent { get; set; }          // Notifications\n    public bool InMonthlyReport { get; set; }       // Reporting\n}",
+      "bad": [
+        7,
+        8,
+        9,
+        10,
+        11
+      ],
+      "good": []
+    },
+    {
+      "file": "Billing/Acl/SchedulingTranslator.cs",
+      "lang": "cs",
+      "caption": "after: Billing translates Scheduling's published event into its own language",
+      "source": "// Billing/Acl/SchedulingTranslator.cs\npublic sealed record AppointmentBooked(Guid AppointmentId, Guid PatientId,\n    string ServiceCode, DateTimeOffset StartsAt); // Scheduling's published event\n\npublic sealed record BillableVisit(Guid VisitId, Guid PatientId, string ProcedureCode);\n\npublic sealed class SchedulingTranslator(IProcedureCatalogue catalogue)\n{\n    public BillableVisit ToBillable(AppointmentBooked e) =>\n        new(e.AppointmentId, e.PatientId, catalogue.ProcedureFor(e.ServiceCode));\n}",
+      "bad": [],
+      "good": [
+        5,
+        7,
+        9,
+        10
+      ]
+    }
+  ],
+  "soundbite": "I'd get both teams and a domain expert in a room and find out whether they mean different things, which they almost always do. Then I'd give each meaning its own bounded context and put an anti-corruption layer or a published event contract at the border, rather than forcing one shared model."
+}

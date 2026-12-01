@@ -1,0 +1,87 @@
+{
+  "oneLiner": "Subqueries and CTEs let you break a question into named steps, and a recursive CTE walks a whole tree in one round trip, provided you give it a way to stop.",
+  "onTheJob": [
+    {
+      "title": "Everyone under me, at any depth",
+      "story": "Approvals needs a manager to see bookings from their whole reporting line, not just direct reports. The current C# loops one query per level, so a deep org takes six round trips. Last week an HR import set someone's manager to one of their own reports, and the loop never finished."
+    },
+    {
+      "title": "Latest status on the orders list",
+      "story": "The orders page shows 50 orders, each with its most recent status from an events table. Someone wrote two correlated subqueries per row, one for the status and one for its timestamp. It's fine on the page but crawls on the 200,000-row CSV export, and nobody can say why the two queries run so differently."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Every example here uses one tiny table. `users` stores each person and the id of their manager. The boss has no manager, so that column is NULL, which means 'no value' rather than zero.\n\n| id | name | manager_id |\n|---|---|---|\n| 1 | Asha | NULL |\n| 2 | Ben | 1 |\n| 3 | Cara | 2 |\n| 4 | Dev | 1 |\n\nRows point at other rows in the same table. That one column is enough to store a whole org chart. (This design is called an **adjacency list**.)\n\n**A subquery is a query inside brackets.** You put a SELECT in parentheses and use its answer inside another query. Where you put it decides what it must return.\n\n**Scalar subquery: exactly one value.** It must return one row with one column. Who is Cara's manager?\n\n```sql\nSELECT name FROM users\nWHERE id = (SELECT manager_id FROM users WHERE name = 'Cara');\n```\n\nThe inner query returns 2, so the outer query becomes `WHERE id = 2`.\n\n| name |\n|---|\n| Ben |\n\nIf the inner query returned two rows, Postgres would raise an error. If it returned none, you'd get NULL, and `id = NULL` matches nothing.\n\n**Correlated subquery: it reads the outer row.** This one mentions `u`, which belongs to the outer query. So it runs once for each outer row, four times here.\n\n```sql\nSELECT u.name,\n       (SELECT m.name FROM users m WHERE m.id = u.manager_id) AS manager\nFROM users u;\n```\n\n| name | manager |\n|---|---|\n| Asha | NULL |\n| Ben | Asha |\n| Cara | Ben |\n| Dev | Asha |\n\n**Derived table: a subquery in FROM.** It returns a whole table, and the outer query treats it like any other table. Which managers have more than one direct report?\n\n```sql\nSELECT manager_id, reports\nFROM (SELECT manager_id, count(*) AS reports\n      FROM users WHERE manager_id IS NOT NULL\n      GROUP BY manager_id) AS t\nWHERE reports > 1;\n```\n\nThe inner query gives (1, 2) and (2, 1). The outer query keeps one row:\n\n| manager_id | reports |\n|---|---|\n| 1 | 2 |\n\n**EXISTS: is there at least one?** It returns true or false and stops at the first match. Who manages anybody?\n\n```sql\nSELECT m.name FROM users m\nWHERE EXISTS (SELECT 1 FROM users r WHERE r.manager_id = m.id);\n```\n\n| name |\n|---|\n|Asha|\n|Ben|\n\n`SELECT 1` is just a convention. EXISTS only cares whether a row comes back, not what's in it.\n\n**CTE: a subquery with a name, written up front.** `WITH report_counts AS (...)` names the derived table above. The main query then reads `SELECT * FROM report_counts WHERE reports > 1`, and the output is the same. CTE stands for common table expression.\n\n**Recursive CTE: a query that feeds on its own output.** You start with some rows. Then you keep finding rows linked to the last batch until a round finds nothing. Here is everyone under Asha:\n\n| round | finds | depth |\n|---|---|---|\n| start | Asha | 0 |\n| 1 | Ben, Dev | 1 |\n| 2 | Cara | 2 |\n| 3 | nobody, so it stops | |"
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Recursive CTE, piece by piece.** This lists everyone with their depth and their chain of names from the top:\n\n```sql\nWITH RECURSIVE chart AS (\n  SELECT id, name, 0 AS depth, ARRAY[id] AS path, name::text AS chain\n  FROM users WHERE manager_id IS NULL                 -- anchor\n  UNION ALL\n  SELECT u.id, u.name, c.depth + 1, c.path || u.id,\n         c.chain || ' > ' || u.name                   -- recursive member\n  FROM users u\n  JOIN chart c ON u.manager_id = c.id\n  WHERE u.id <> ALL(c.path) AND c.depth < 20          -- stop conditions\n)\nSELECT name, depth, chain FROM chart ORDER BY chain;\n```\n\nThe query has three parts:\n\n- The **anchor** runs once and gives the starting rows. Here that's Asha.\n- The **recursive member** joins `users` to the rows found in the previous round only, not to everything found so far.\n- **Termination**: it stops when a round returns zero rows.\n\nUse `UNION ALL`. Plain `UNION` removes duplicates across the whole result, which costs time. It also can't stop a loop once each row carries a different depth or path.\n\n**Cycles.** Say Asha's manager_id gets set to Cara by mistake. Every round then finds someone again, and the query never stops. Postgres has no default limit; the query runs until it hits `statement_timeout` or uses up memory and disk. (SQL Server does stop, after 100 levels, which is its `MAXRECURSION` default.)\n\nThe `path` array is the guard. It records every id visited so far, and `u.id <> ALL(c.path)` refuses to revisit one. `depth < 20` is a second cap in case the data is weird in a way you didn't predict. Postgres 14+ also has a built-in version: `CYCLE id SET is_cycle USING path`. It marks the repeated row and doesn't expand it any further.\n\n**CTE inlining.** Before Postgres 12, every CTE was computed on its own first. Your outer WHERE couldn't reach inside it, so a CTE could quietly scan a whole table. (People called it an **optimisation fence**.)\n\nFrom 12 onwards, a non-recursive CTE that's used once and has no side effects is folded into the main query, just like a subquery. You can override either way:\n\n- `WITH x AS MATERIALIZED (...)` computes it once and reuses the result. Use it when it's expensive and referenced several times.\n- `WITH x AS NOT MATERIALIZED (...)` inlines it even when it's referenced twice.\n\nRecursive CTEs and CTEs that run INSERT, UPDATE or DELETE are always materialised. SQL Server goes the other way: it always inlines, so a CTE used twice is computed twice.\n\n**LATERAL: a subquery that can see the row beside it.** A normal subquery in FROM can't refer to other tables in the same FROM. `LATERAL` allows it, which gives you 'for each tenant, run this small query':\n\n```sql\nSELECT t.name, c.title, c.updated_at\nFROM tenants t\nLEFT JOIN LATERAL (\n  SELECT title, updated_at FROM controls\n  WHERE controls.tenant_id = t.id\n  ORDER BY updated_at DESC LIMIT 3\n) c ON true;\n```\n\nThe `LEFT JOIN ... ON true` keeps tenants that have no controls. `CROSS JOIN LATERAL` would drop them. In SQL Server the same query is `OUTER APPLY` / `CROSS APPLY` with `TOP (3)`. Add an index on `(tenant_id, updated_at DESC)`, and each tenant costs a three-row index read."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signs a recursive CTE is the answer:**\n\n- C# that loops `await db.Users.Where(...)` until the result is empty. That's one round trip per level.\n- A chain like `.Include(u => u.Reports).ThenInclude(...)` that quietly assumes the org is three levels deep.\n- Any 'all ancestors' or 'all descendants' question about categories, folders, org charts or bill-of-materials.\n\nEF Core LINQ can't express a recursive CTE. Write it in SQL and call `db.Database.SqlQuery<T>($\"...\")`. The interpolated string is turned into proper parameters, so it isn't injectable.\n\n**Signs you want LATERAL or something like it:** 'latest X per Y' or 'top 3 per group'. The giveaway is a `GroupBy` and `Max`, then a join back to fetch the rest of the row. Npgsql often generates `LEFT JOIN LATERAL` for you when you project `o.Events.OrderByDescending(e => e.CreatedAt).Take(3)`, so check the SQL in the logs before rewriting.\n\n**When something simpler is enough:**\n\n- If the hierarchy is genuinely fixed at two levels, say team lead and member, one self-join is clearer than recursion.\n- For only the single latest row per group, Postgres has `DISTINCT ON (order_id) ... ORDER BY order_id, created_at DESC`. It keeps the first row of each group.\n- When you need every row in a big set, such as an export, a **window function** often beats a lookup per group. A window function computes a value for each row from related rows without merging them. `ROW_NUMBER() OVER (PARTITION BY tenant_id ORDER BY updated_at DESC)` numbers each tenant's controls 1, 2, 3, and you keep those numbered 3 or less.\n\n**What seniors argue about:**\n\n- **LATERAL vs ROW_NUMBER.** LATERAL with a good index reads only N rows per group. ROW_NUMBER reads every row but in one pass. Few groups with long histories favour LATERAL; a full scan of everything favours the window.\n- **Adjacency list vs a precomputed tree.** If 'everyone under X' sits on a hot path over a big, deep tree, some teams store it differently. A **closure table** holds every ancestor–descendant pair. Postgres's `ltree` holds a path such as `1.2.3`. Reads get trivial and moves get expensive.\n- **CTEs for readability.** Since Postgres 12 this is mostly free. On older versions, or when a CTE is referenced twice, check the plan rather than assume."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B bookings product lets managers approve travel for anyone in their reporting line. The first version walked the tree in C#, one query per level. That was slow but worked, until an HR sync set a team lead's manager to one of their own reports.\n\nThe loop never emptied. Each request held a database connection until the 30-second `statement_timeout` killed its current query. Then the loop simply issued the next one. Within minutes the connection pool (the fixed set of open connections the app shares) was exhausted, and unrelated pages started returning 500s.\n\nThe fix had three parts:\n\n- **One query.** A recursive CTE anchored on the manager's direct reports. The anchor's path starts as `ARRAY[manager_id, id]`, so a loop back to the manager is caught as well.\n- **Two guards.** A path check stops revisits, and a depth cap of 50 is a backstop. An index on `users(tenant_id, manager_id)` keeps each round a quick lookup.\n- **Write-time checks.** The HR sync now runs a separate query to find users who are their own ancestor. It rejects those rows into a data-quality report instead of saving them.\n\nOne subtle point came up in review. The org-chart page anchors on `manager_id IS NULL`, the people at the very top. A loop with no top person, such as A reports to B and B reports to A, is never reached from there. Those people just vanish from the chart with no error. That's why the separate cycle check matters.\n\nThe orders list got the same treatment. Two correlated subqueries per row became one `LEFT JOIN LATERAL ... LIMIT 1`, backed by an index on `(order_id, created_at DESC)`.\n\nBe honest about what that bought. LATERAL still runs once per order. The win was one indexed lookup per row instead of two, and one place to change the logic. The export, which wanted every order, switched to `DISTINCT ON`. That reads the events table once instead of doing 200,000 separate lookups."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Correlated subquery in SELECT runs per row.** Fifty rows with an index on `order_id` is fine. A 200,000-row export with no index is 200,000 scans. Two subqueries fetching sibling columns double it. Fix it with an index, a single LATERAL that returns several columns, or `DISTINCT ON` / a window function when you need every row.\n- **Recursive CTE with no depth guard on cyclic data.** Postgres won't stop you. Always carry a path array with a revisit check, add a depth cap, and keep `statement_timeout` set as the last line of defence.\n- **UNION instead of UNION ALL in recursion.** It costs a de-duplication step and gives false comfort. Rows with different depth or path are never duplicates, so it won't break a loop.\n- **`NOT IN` with a subquery that can return NULL.** `WHERE id NOT IN (SELECT manager_id FROM users)` returns nothing at all here. Asha's NULL makes every comparison 'don't know', and WHERE drops anything that isn't a clear yes. Use `NOT EXISTS`.\n- **A scalar subquery that 'always' returns one row.** It works in test, then throws 'more than one row returned' the day a duplicate appears. Add `LIMIT 1` with an ORDER BY, or fix the uniqueness with a constraint.\n- **`CROSS JOIN LATERAL` silently drops groups with no matches.** Use `LEFT JOIN LATERAL ... ON true` when every tenant must appear.\n- **Assuming the output order of a recursive query.** There's no guaranteed order. Sort by the chain or path column, or use Postgres 14's `SEARCH DEPTH FIRST BY id SET ord`.\n- **Assuming a CTE behaves the same everywhere.** It's a fence before Postgres 12, materialised in Postgres when used twice, and recomputed for each use in SQL Server."
+    }
+  ],
+  "code": [
+    {
+      "file": "ReportingLineService.cs",
+      "lang": "cs",
+      "caption": "before: one round trip per level, and a cycle in the data loops forever",
+      "source": "public async Task<List<Guid>> GetReportingLineAsync(Guid managerId, CancellationToken ct)\n{\n    var result = new List<Guid>();\n    var frontier = new List<Guid> { managerId };\n    while (frontier.Count > 0)\n    {\n        var reports = await db.Users\n            .Where(u => u.ManagerId != null && frontier.Contains(u.ManagerId.Value))\n            .Select(u => u.Id)\n            .ToListAsync(ct);\n        result.AddRange(reports);\n        frontier = reports;\n    }\n    return result;\n}",
+      "bad": [
+        5,
+        7,
+        12
+      ],
+      "good": []
+    },
+    {
+      "file": "ReportingLineService.cs",
+      "lang": "cs",
+      "caption": "after: one parameterised recursive CTE with a path check and a depth cap",
+      "source": "public async Task<List<ReportRow>> GetReportingLineAsync(Guid managerId, CancellationToken ct) =>\n    await db.Database.SqlQuery<ReportRow>($\"\"\"\n        WITH RECURSIVE line AS (\n            SELECT id, name, 1 AS depth, ARRAY[manager_id, id] AS path\n            FROM users WHERE manager_id = {managerId}\n            UNION ALL\n            SELECT u.id, u.name, l.depth + 1, l.path || u.id\n            FROM users u\n            JOIN line l ON u.manager_id = l.id\n            WHERE u.id <> ALL(l.path)\n              AND l.depth < 50\n        )\n        SELECT id AS \"Id\", name AS \"Name\", depth AS \"Depth\" FROM line\n        \"\"\").ToListAsync(ct);",
+      "bad": [],
+      "good": [
+        2,
+        4,
+        10,
+        11
+      ]
+    },
+    {
+      "file": "orders_list.sql",
+      "lang": "sql",
+      "caption": "before: two correlated subqueries per row, the same lookup written twice",
+      "source": "SELECT o.id,\n       o.reference,\n       (SELECT s.status\n          FROM order_status_events s\n         WHERE s.order_id = o.id\n         ORDER BY s.created_at DESC\n         LIMIT 1) AS latest_status,\n       (SELECT s.created_at\n          FROM order_status_events s\n         WHERE s.order_id = o.id\n         ORDER BY s.created_at DESC\n         LIMIT 1) AS status_at\nFROM orders o\nWHERE o.tenant_id = $1\nORDER BY o.created_at DESC\nLIMIT 50;",
+      "bad": [
+        3,
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "orders_list.sql",
+      "lang": "sql",
+      "caption": "after: one LATERAL lookup per order returning both columns, backed by an index",
+      "source": "SELECT o.id,\n       o.reference,\n       s.status AS latest_status,\n       s.created_at AS status_at\nFROM orders o\nLEFT JOIN LATERAL (\n    SELECT e.status, e.created_at\n    FROM order_status_events e\n    WHERE e.order_id = o.id\n    ORDER BY e.created_at DESC\n    LIMIT 1\n) s ON true\nWHERE o.tenant_id = $1\nORDER BY o.created_at DESC\nLIMIT 50;\n-- CREATE INDEX ON order_status_events (order_id, created_at DESC);",
+      "bad": [],
+      "good": [
+        6,
+        11,
+        12,
+        16
+      ]
+    }
+  ],
+  "soundbite": "I'd write a recursive CTE: the anchor selects the manager's direct reports, and the recursive member joins users to the previous round on manager_id with UNION ALL, carrying a depth and an array of visited ids. The revisit check and a depth cap make it stop even if the data contains a cycle, and an index on manager_id keeps each round a cheap lookup, so it's one round trip however deep the org goes."
+}

@@ -1,0 +1,133 @@
+{
+  "monster": {
+    "name": "The Lock Shunter",
+    "taunt": "Change my wheels at full speed? Lovely. I'll grab the table lock the moment you reach for the spanner."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "At 11:02 a deploy ran this migration on a busy bookings table. Adding a nullable column should be instant, yet every bookings API call hung for about 90 seconds, then recovered by itself. What happened, and what do you change?",
+      "code": {
+        "file": "migrations/20261120_add_bookings_source.sql",
+        "lang": "sql",
+        "source": "-- deployed 11:02, peak traffic\n-- bookings: ~45M rows\n-- a finance report was mid-run (SELECT ... FROM bookings, ~90s)\n\nALTER TABLE bookings\n  ADD COLUMN source text;"
+      },
+      "options": [
+        "Add DEFAULT '' to the column so Postgres skips the scan it otherwise does on every row",
+        "Postgres rewrote all 45M rows to add the column; move migrations to an out-of-hours window",
+        "The ALTER waited behind the report, and every new query queued behind the ALTER; set lock_timeout and retry",
+        "Autovacuum was holding the table; disable autovacuum on bookings during deploys"
+      ],
+      "answer": 2,
+      "explanation": "Adding a nullable column only changes the catalogue, so it's instant once it starts. But every ALTER TABLE needs the strongest lock there is (ACCESS EXCLUSIVE), which conflicts with everything, even plain reads. It couldn't get that lock while the 90-second report was reading. Postgres hands out locks in a queue, so every ordinary query that arrived after the ALTER queued behind it. The ALTER itself took a millisecond. The waiting took 90 seconds. Fix: run SET lock_timeout = '3s' before the DDL. If it can't get the lock quickly, it gives up and releases the queue. Then you retry with backoff.",
+      "tempting": "Out-of-hours feels safe, but nothing was rewritten. A nullable ADD COLUMN is metadata-only. A long query at 2am causes exactly the same pile-up. The real fix is a lock timeout plus retry, not a clock."
+    },
+    {
+      "type": "spot",
+      "situation": "Incident",
+      "prompt": "This EF Core migration went out mid-afternoon against a 40M-row orders table. For about four minutes checkout couldn't insert or update orders, though reads still worked. Click the line that causes it.",
+      "code": {
+        "file": "Migrations/20261118_AddOrderExternalRef.cs",
+        "lang": "cs",
+        "source": "protected override void Up(MigrationBuilder migrationBuilder)\n{\n    migrationBuilder.AddColumn<string>(\n        name: \"external_ref\",\n        table: \"orders\",\n        type: \"text\",\n        nullable: true);\n\n    migrationBuilder.CreateIndex(\n        name: \"ix_orders_external_ref\",\n        table: \"orders\",\n        column: \"external_ref\");\n}"
+      },
+      "answerLine": 9,
+      "explanation": "The nullable AddColumn is a quick catalogue change. The damage is the plain CREATE INDEX. It takes a SHARE lock on the table, which allows reads but blocks every INSERT, UPDATE and DELETE until the whole index is built. On 40M rows that takes minutes. That matches the symptom exactly: reads fine, writes stuck. The fix is CREATE INDEX CONCURRENTLY. It builds the index while writes continue, at the cost of being slower and doing two passes over the table. In Npgsql you get it with .IsCreatedConcurrently() on the index, or raw SQL. Either way the migration must run outside a transaction, because CONCURRENTLY refuses to run inside one. Also check afterwards for an INVALID index left by a failed build. Drop it and retry."
+    },
+    {
+      "type": "order",
+      "prompt": "You're replacing customers.phone (free text) with customers.phone_e164 (normalised) on a live table, with old and new app versions overlapping during each rollout. Put the steps in the order you'd ship them.",
+      "items": [
+        "Migration: add phone_e164 as a nullable column, with lock_timeout set",
+        "Deploy code that writes both phone and phone_e164 but still reads phone",
+        "Backfill phone_e164 for existing rows in small committed batches, then verify no gaps remain",
+        "Deploy code that reads phone_e164 and still writes both columns",
+        "Deploy code that stops writing phone entirely",
+        "Migration: drop the phone column"
+      ],
+      "explanation": "This is expand → migrate → contract. Each deploy must work alongside the version before it, because during a rolling deploy both are live. Dual-writing goes in before the backfill. Otherwise rows changed during the backfill would be missed. Reads switch only once the new column is complete. You keep writing both for one release, so rolling back the read switch is a plain redeploy. The drop comes last, in its own deploy, once no running code mentions phone. Every step before the drop can be undone by redeploying the previous version. The drop is the only step that throws away data."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each change on a busy Postgres 16 table to the way you'd ship it without blocking traffic.",
+      "pairs": [
+        {
+          "left": "Add an optional notes column to a 50M-row table",
+          "right": "Plain ADD COLUMN, nullable, with lock_timeout: a catalogue-only change"
+        },
+        {
+          "left": "Add a lookup index on a table taking constant writes",
+          "right": "CREATE INDEX CONCURRENTLY, in a migration that runs outside a transaction"
+        },
+        {
+          "left": "Add status text NOT NULL DEFAULT 'active' to a large table",
+          "right": "One ADD COLUMN with the constant default: stored in the catalogue, no rewrite"
+        },
+        {
+          "left": "Enforce NOT NULL on an existing, already-backfilled column",
+          "right": "CHECK (col IS NOT NULL) NOT VALID, then VALIDATE, then SET NOT NULL"
+        }
+      ],
+      "explanation": "A nullable column is metadata-only, so the only risk is the lock queue, which lock_timeout handles. A plain CREATE INDEX blocks writes for the whole build. CONCURRENTLY doesn't, but it can't run inside a transaction. Since Postgres 11, a constant default is stored once in the catalogue and handed back for old rows, so there's no table rewrite. A volatile default such as now() or gen_random_uuid() still rewrites the table. SET NOT NULL on its own scans every row while holding the exclusive lock. Add the check constraint as NOT VALID first, which is instant. VALIDATE then scans under a weaker lock that lets writes carry on. Once a valid check exists, SET NOT NULL skips its own scan."
+    },
+    {
+      "type": "multi",
+      "situation": "Code review",
+      "prompt": "This API runs as four ECS tasks behind a load balancer, with rolling deploys. A colleague's PR adds the code below. What would you ask for in review? Select all that apply.",
+      "code": {
+        "file": "src/Bookings.Api/Program.cs",
+        "lang": "cs",
+        "source": "var builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddDbContext<BookingsDb>(o =>\n    o.UseNpgsql(builder.Configuration.GetConnectionString(\"Bookings\")));\n\nvar app = builder.Build();\n\nusing (var scope = app.Services.CreateScope())\n{\n    var db = scope.ServiceProvider.GetRequiredService<BookingsDb>();\n    await db.Database.MigrateAsync();\n}\n\napp.MapBookingEndpoints();\napp.Run();"
+      },
+      "options": [
+        "Take migrations out of startup and run them as one pipeline step, from an idempotent script or a migration bundle",
+        "Wrap MigrateAsync in try/catch and log, so a failed migration doesn't stop the instance serving traffic",
+        "Keep startup migration but add a Polly retry around it, so the tasks stop tripping over each other",
+        "Run the migration step under a role with DDL rights, and give the app's runtime role data access only",
+        "Require every migration in a release to stay compatible with the version that's currently running",
+        "Switch MigrateAsync to EnsureCreatedAsync, which is lighter and safe to call from every task"
+      ],
+      "answers": [
+        0,
+        3,
+        4
+      ],
+      "explanation": "Startup migration ties schema changes to app boot. Four tasks start and all try to migrate. Newer EF Core versions take a lock, so they no longer corrupt each other. But the other problems remain. A slow migration fails health checks and the deploy loops. The schema changes while old tasks still serve traffic. And the app needs rights to ALTER and DROP. Make migration one explicit pipeline step: an idempotent SQL script or an EF migration bundle, run once, before the rollout. Run it under a separate privileged role. Then expand/contract keeps each release compatible with the code already running. Swallowing the error leaves new code running against an old schema. A retry just hides the design problem. EnsureCreated ignores migrations entirely, and it's for throwaway databases, not production."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "It's 2pm. You run this backfill directly against production to populate a new column ahead of the read switch. bookings takes about 300 writes a second. What do you expect?",
+      "code": {
+        "file": "scripts/backfill_starts_at_utc.sql",
+        "lang": "sql",
+        "source": "-- bookings: ~45M rows, starts_at_utc added yesterday (nullable)\n-- app already dual-writes starts_at_utc for new/changed rows\n\nUPDATE bookings b\nSET    starts_at_utc = b.starts_at AT TIME ZONE v.timezone\nFROM   venues v\nWHERE  v.id = b.venue_id\n  AND  b.starts_at_utc IS NULL;"
+      },
+      "options": [
+        "Little impact: UPDATE takes row locks rather than a table lock, so normal traffic keeps flowing",
+        "It takes ACCESS EXCLUSIVE on bookings, so every read and write waits until the update finishes",
+        "It errors out: Postgres caps a single UPDATE statement at about a million affected rows",
+        "Each touched row stays locked until the one commit, so app writes to those bookings block; batch by id and commit each"
+      ],
+      "answer": 3,
+      "explanation": "It's one statement, so it's one transaction. Every row it updates stays locked until the very end, which could be 20 or 30 minutes away. Any app request that edits one of those bookings waits, then times out. It's worse than that, too. You get a huge burst of WAL (the change log Postgres writes and ships to replicas), so read replicas fall behind. You also get millions of dead row versions in one go, and a failure near the end rolls back the lot. Backfill in batches instead. Take a range of ids, say 5,000 at a time where id > last_id, then commit and pause briefly. Make it resumable and safe to re-run. The IS NULL filter already helps with that.",
+      "tempting": "It's true that UPDATE takes row locks, not a table lock, so reads on the table carry on. But those row locks are held until commit, and here commit only comes once all 45M rows are done. On a table with 300 writes a second, plenty of live requests will hit those rows."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Plan renaming controls.owner_id to controls.accountable_person_id with zero downtime. The API runs as several ECS tasks with rolling deploys, and migrations ship through CI/CD with EF Core. For each deploy, give: (1) the SQL, (2) the application/EF Core change, (3) how you'd roll it back, and (4) what you check before moving on. Assume controls has about 20M rows, takes steady writes, and owner_id has a foreign key and an index.",
+    "starter": "# Rename controls.owner_id -> controls.accountable_person_id\n\n## Deploy 1 — \nSQL:\nCode:\nRollback:\nCheck before next step:\n\n## Backfill (between deploys) — \nSQL:\nRollback:\nCheck before next step:\n\n## Deploy 2 — \nSQL:\nCode:\nRollback:\nCheck before next step:\n\n## Deploy 3 — \nSQL:\nCode:\nRollback:\nCheck before next step:\n\n## Deploy 4 — \nSQL:\nCode:\nRollback:\n\n## How migrations run in the pipeline\n",
+    "rubric": [
+      "Expand: adds accountable_person_id as a nullable column with lock_timeout and retry; doesn't use EF's generated RenameColumn, which would break running instances (3)",
+      "Dual-write (app code or trigger) is live before the backfill starts, so no rows changed mid-backfill are missed (3)",
+      "Batched backfill: key-range batches with a commit per batch, resumable and safe to re-run, with a parity check showing no rows where the columns differ (3)",
+      "Index with CREATE INDEX CONCURRENTLY outside a transaction; foreign key added NOT VALID then VALIDATEd; NOT NULL via a NOT VALID check if needed (3)",
+      "Reads switch in their own deploy while both columns are still written; old-column writes stop in a later deploy; the drop comes last, after no running code uses owner_id (3)",
+      "A concrete rollback at every step (redeploy the previous version, drop the unused new column), noting the drop is the one irreversible step (3)",
+      "Migrations run once as a pipeline step from an idempotent script or bundle, before rollout, never via MigrateAsync on startup; EF mapping handled with HasColumnName during the overlap (2)"
+    ],
+    "max": 20
+  }
+}

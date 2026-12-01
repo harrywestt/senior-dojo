@@ -1,0 +1,64 @@
+{
+  "oneLiner": "Design is a conversation in a fixed order: pin down what we're building, do the sums, sketch the simplest thing that fits, then attack its weakest point, and say your trade-offs out loud.",
+  "onTheJob": [
+    {
+      "title": "The 10× question in review",
+      "story": "A teammate opens a PR adding per-action audit rows, and someone asks, 'Does this survive ten times the tenants?' Nobody has numbers. The thread turns into opinions, and the table quietly becomes the biggest one in the database a year later."
+    },
+    {
+      "title": "The design meeting that starts with boxes",
+      "story": "You're leading a 45-minute session for a new notifications feature. Within five minutes someone is drawing Kafka next to a queue next to a cache. Nobody has said how many notifications a day, whether late is acceptable, or whether the team can run any of it."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Think of planning an expedition. You don't buy rope before you know the mountain. You decide the route, count the supplies, and plan for the day something goes wrong. System design is the same, in the same order.\n\n**Requirements.** These say what the thing must do and how well. There are three kinds.\n\n- **Functional**: what it does. 'A user can book a slot.'\n- **Non-functional**: how well it does it. 'Booking responds in under 300 ms. No double-bookings. 99.9% available.'\n- **Constraints**: things fixed before you start. 'Must run on our existing Postgres. Two engineers. Live in eight weeks.'\n\nClarifying scope means asking until each kind is written down, and also writing down what is out of scope.\n\n**Back-of-envelope estimate.** This is rough arithmetic, done in a minute, to learn the order of magnitude of the load. You want to know whether it's 10 requests a second or 10,000, because those are different designs. The key unit is **QPS** (queries per second: requests hitting your system each second).\n\n| Given | Step | Result |\n|---|---|---|\n| 1,000,000 requests/day | ÷ 86,400 seconds in a day | ≈ 12 QPS average |\n| 12 QPS average | × 5 for the busy hour | ≈ 60 QPS peak |\n| 1,000,000 writes/day × 1 KB each | 1 GB/day × 365 | ≈ 365 GB/year |\n\nSize your system for peak, not average. Storage grows with writes, not reads.\n\n**Powers of 2.** Memory and disks are counted in powers of 2, and each step is roughly a factor of a thousand.\n\n| Power | About | Name |\n|---|---|---|\n| 2^10 | a thousand | KB |\n| 2^20 | a million | MB |\n| 2^30 | a billion | GB |\n| 2^40 | a trillion | TB |\n\nThis lets you do the sums in your head. 700 million rows × 400 bytes is 700 million × 0.4 KB, which is about 280 GB.\n\n**Latency numbers.** These are rough costs of basic operations. They tell you what is cheap and what is not.\n\n| Operation | Rough time |\n|---|---|\n| Read from memory | 100 ns |\n| Random read from SSD | 100 µs |\n| Round trip inside one data centre | 0.5 ms |\n| Round trip across continents | 100–150 ms |\n\nA network hop is about 5,000 times slower than a memory read. That is why 'just add a service call' is never free.\n\n**Single point of failure (SPOF).** This is any one component whose death takes the whole system down. One app server, one database instance, one queue worker. You find them by asking of each box on the diagram, 'If this dies, what happens?'\n\n**Trade-off.** Every choice buys something and costs something. Naming the trade-off means saying both halves: 'A cache makes reads fast but means users can see stale data for up to 60 seconds.'"
+    },
+    {
+      "heading": "How it works",
+      "markdown": "Run the conversation in a fixed order. Each step uses the output of the one before, so skipping ahead means guessing.\n\n**1. Requirements (5 minutes).** Ask questions until you can write three short lists: functional, non-functional, constraints. Ask for numbers. 'How many tenants? How many users? Is a few seconds of delay okay?' Then say what is out of scope. This stops the meeting growing a second product halfway through.\n\n**2. Estimate (5 minutes).** Turn the numbers into QPS, writes per second, storage per year and bandwidth. Bandwidth is bytes moved per second, which is QPS × payload size. Round hard. You're looking for the order of magnitude and for which number is scary.\n\n**3. API (5 minutes).** Write the handful of endpoints or messages. `POST /bookings`, `GET /bookings?tenantId=...`. The API is the contract. It forces you to say what the feature really does.\n\n**4. Data model (5 minutes).** Name the tables, keys, and the queries you'll run most. Storage design follows access patterns, so write the access patterns first.\n\n**5. High-level design (10 minutes).** Draw the simplest boxes that meet the requirements: client, API, database, maybe a queue. Trace one request through the picture, end to end. If you can't trace it, it isn't a design yet.\n\n**6. Deep dives and bottlenecks (10 minutes).** Now pick the riskiest part and attack it. A bottleneck is whichever resource runs out first as load grows. Go through each tier and ask:\n\n- **App tier**: stateless, so add instances behind a load balancer. Cheap to scale.\n- **Database tier**: harder. Add read replicas for reads, an index or partitioning for big tables, and eventually sharding (splitting data across databases) for writes.\n- **Queue and workers**: add consumers, but watch downstream limits.\n\nThen run the SPOF check. One app instance, one database with no standby, one worker: each is a risk. Decide which ones you accept and say so.\n\n**Communicating.** Draw as you talk, with one picture the whole room can point at. Name each trade-off as you make it: 'I'm choosing X over Y because of Z, and it costs us W.' Timebox out loud: 'We have ten minutes on storage, then we move on.' If a debate stalls, write down both options and park it. The timebox is how you finish."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you need the full method:**\n\n- A new feature that adds a table which grows with every request, such as audit, events or notifications.\n- A new tenant type or customer that is ten times bigger than your current largest.\n- Someone says 'we'll just put a queue in front of it' and nobody can say what the queue is protecting.\n- A reviewer asks 'will this scale?' and the room goes quiet.\n\n**The simpler alternative that is often enough:** a ten-minute version. Write the requirements in five bullets, do the estimate on one line, and compare it to what one Postgres instance and two app instances can handle. Most B2B SaaS features end there. A single well-indexed Postgres handles thousands of simple queries per second.\n\n**What seniors argue about:**\n\n- **How much scale to design for.** Gold-plating means building for load you don't have. A common rule is to design for about 10× today's load and to know the path to 100×, without building that path yet.\n- **Monolith or services.** Splitting costs network hops, deployment complexity and distributed failure. It buys independent scaling and team autonomy. If the estimate says one process is fine, the answer is one process.\n- **Estimate precision.** A number within 2–3× is useful. Spending an hour to get 5% closer is not.\n\nThe method is a tool for finding the bottleneck cheaply. It is not a ritual to run on every ticket."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B booking platform plans an audit trail: every create, update or cancel records who did what. The team has 2,000 tenants today and expects growth. The lead runs the session.\n\n**Requirements.** Functional: record every write with tenant, user, action and payload, and let admins view a tenant's history. Non-functional: writes must not slow bookings, and history must load in under a second. Constraint: Postgres on RDS, no new infrastructure this quarter. Out of scope: full-text search over payloads.\n\n**Estimate.** 100,000 users, 200 calls a day each, gives 20 million calls a day. That is about 230 QPS on average and roughly 1,150 at peak. Ten per cent are writes, so about 115 writes per second at peak. That's comfortable for one Postgres. Each write adds one audit row, so 2 million rows a day and about 730 million a year. At around 400 bytes a row, that's roughly 300 GB of table before indexes.\n\n**Design.** API stays as it is. The data model is one `audit_log` table, written in the same transaction as the booking so the two can't disagree. The high-level picture is unchanged: client, API, Postgres.\n\n**Bottleneck.** Request rate is not the problem. The audit table is. After a year, one 700-million-row table with a big index is slow to query, slow to vacuum, and painful to delete from. The deep dive is partitioning by month, an index on `(tenant_id, created_at)`, and a retention rule that drops old partitions instead of running huge deletes.\n\n**SPOF check.** The database is one instance, so the team turns on a Multi-AZ standby, which is a second copy in another data centre that takes over if the first fails. They record the one accepted risk: a failover takes about a minute.\n\nThe whole conversation took forty minutes, and it ended with one clear decision rather than a diagram full of services."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Jumping to boxes before requirements.** If you draw a queue before you know whether delay is acceptable, you're designing to a guess. Ask first, draw second.\n- **Gold-plating for scale you don't have.** Sharding, multi-region and event streaming for 1,000 QPS is cost with no benefit. Estimate first, then build only what the numbers justify.\n- **Averaging instead of peaking.** Systems fail at the busy hour, not the average one. Always multiply for peak.\n- **Looking at the wrong bottleneck.** Request rate sounds scary, but it's often storage growth or connection count that runs out first. Check every tier.\n- **Hidden trade-offs.** If you present only the upside of a choice, the room will find the downside later, at a worse time. Say both halves.\n- **No timebox.** Forty minutes disappear into one deep dive and the API never gets written. Announce time per step and keep to it.\n- **Skipping the SPOF pass.** The single instance nobody drew is the one that fails on a Friday."
+    }
+  ],
+  "code": [
+    {
+      "file": "V12__audit_log.sql",
+      "lang": "sql",
+      "caption": "before: one table for ever. About 730 million rows a year, and the only way to remove old data is a huge DELETE.",
+      "source": "CREATE TABLE audit_log (\n  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  tenant_id  uuid        NOT NULL,\n  user_id    uuid        NOT NULL,\n  action     text        NOT NULL,\n  payload    jsonb       NOT NULL,\n  created_at timestamptz NOT NULL DEFAULT now()\n);\n\n-- admins ask: 'show tenant X's history, newest first'\nCREATE INDEX ix_audit_user ON audit_log (user_id);",
+      "bad": [
+        1,
+        11
+      ],
+      "good": []
+    },
+    {
+      "file": "V12__audit_log.sql",
+      "lang": "sql",
+      "caption": "after: partitioned by month, indexed for the real query. Old months are dropped, not deleted.",
+      "source": "CREATE TABLE audit_log (\n  id         bigint GENERATED ALWAYS AS IDENTITY,\n  tenant_id  uuid        NOT NULL,\n  user_id    uuid        NOT NULL,\n  action     text        NOT NULL,\n  payload    jsonb       NOT NULL,\n  created_at timestamptz NOT NULL DEFAULT now(),\n  PRIMARY KEY (id, created_at)\n) PARTITION BY RANGE (created_at);\n\nCREATE TABLE audit_log_2026_11 PARTITION OF audit_log\n  FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');\n\nCREATE INDEX ix_audit_tenant_time\n  ON audit_log (tenant_id, created_at DESC);",
+      "bad": [],
+      "good": [
+        8,
+        9,
+        11,
+        12,
+        14,
+        15
+      ]
+    }
+  ],
+  "soundbite": "I start by pinning down requirements and numbers, then do a quick estimate to find which resource runs out first, and only then draw the simplest design that fits, with trade-offs named and a timebox on each step. In the exercise, peak is about 1,150 QPS and 115 writes a second, which Postgres handles easily, but the audit table adds around 730 million rows a year, so that's what breaks first."
+}

@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Double Postman",
+    "taunt": "Every letter I deliver arrives at least once. Most of yours will arrive twice."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "You scale a receipts worker from 1 to 3 ECS tasks. Some customers now get two receipts for one order. The queue is SQS standard with the default 30-second visibility timeout, and each email takes about 5 seconds. What is happening?",
+      "code": {
+        "file": "ReceiptWorker.cs",
+        "lang": "cs",
+        "source": "while (!ct.IsCancellationRequested)\n{\n    var resp = await _sqs.ReceiveMessageAsync(new ReceiveMessageRequest\n    {\n        QueueUrl = _queueUrl,\n        MaxNumberOfMessages = 10,\n        WaitTimeSeconds = 20\n    }, ct);\n\n    foreach (var msg in resp.Messages)\n    {\n        await _mailer.SendReceiptAsync(Parse(msg.Body), ct); // ~5s each\n        await _sqs.DeleteMessageAsync(_queueUrl, msg.ReceiptHandle, ct);\n    }\n}"
+      },
+      "options": [
+        "SQS standard duplicates messages by design under load; switching to a FIFO queue is the fix",
+        "The last few messages in each batch are still waiting after 30s, so another task receives and sends them again",
+        "Long polling with WaitTimeSeconds = 20 hands the same message to every task that is waiting",
+        "DeleteMessageAsync is eventually consistent, so deletes get lost when three tasks run at once"
+      ],
+      "answer": 1,
+      "explanation": "Ten messages at 5 seconds each, one after another, takes 50 seconds. The 30-second clock starts for all ten the moment they're received. Messages 7 to 10 become visible again while this task is still working through them. With one task, the same task often picked them up again later and the duplicates were rarer. With three, another task grabs them straight away. Fixes: take fewer messages per receive, or process them in parallel. Extend visibility with ChangeMessageVisibility while you work. Set the timeout above worst-case processing time. Make the send idempotent anyway, meaning a second attempt does nothing harmful.",
+      "tempting": "Standard queues can deliver a message twice, but that is rare. This pattern is systematic and grew with the number of tasks. FIFO wouldn't save you either. A message whose visibility expires before you delete it is delivered again on a FIFO queue too."
+    },
+    {
+      "type": "spot",
+      "prompt": "This Lambda consumes a batch of 10 messages from SQS. The event source mapping has ReportBatchItemFailures enabled. When one email fails, customers whose emails already went out get them again. Click the line that causes it.",
+      "code": {
+        "file": "SendReceiptsFunction.cs",
+        "lang": "cs",
+        "source": "public async Task<SQSBatchResponse> Handle(SQSEvent evt, ILambdaContext ctx)\n{\n    var failures = new List<SQSBatchResponse.BatchItemFailure>();\n    foreach (var msg in evt.Records)\n    {\n        try { await _mailer.SendReceiptAsync(Parse(msg.Body)); }\n        catch (Exception ex)\n        {\n            ctx.Logger.LogError(ex, \"Receipt failed {Id}\", msg.MessageId);\n            throw;\n        }\n    }\n    return new SQSBatchResponse(failures);\n}"
+      },
+      "answerLine": 10,
+      "explanation": "Rethrowing fails the whole invocation. Lambda then treats every message in the batch as failed, including the ones already sent, and they come back after the visibility timeout. The code has a failures list but never fills it. Instead, add new SQSBatchResponse.BatchItemFailure { ItemIdentifier = msg.MessageId } and carry on. Lambda then deletes the successes and retries only the failure. That's partial batch failure. It needs both the setting on the mapping and the response from the handler; one without the other doesn't work."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each requirement to the messaging shape you'd reach for.",
+      "pairs": [
+        {
+          "left": "OrderPlaced must reach billing, warehouse and analytics, each retrying and failing on its own",
+          "right": "SNS topic with one SQS queue subscribed per consumer"
+        },
+        {
+          "left": "Status changes for each booking must apply in order, but different bookings can run in parallel",
+          "right": "SQS FIFO queue with MessageGroupId = bookingId"
+        },
+        {
+          "left": "Only payments over £10,000 from EU tenants should start the fraud-review workflow",
+          "right": "EventBridge rule with a content-based event pattern"
+        },
+        {
+          "left": "A new consumer must reprocess the last 7 days of clickstream, in order, from a chosen point",
+          "right": "Kinesis or Kafka stream with retention"
+        }
+      ],
+      "explanation": "SNS→SQS gives every consumer its own buffer, retries and DLQ, so slow analytics doesn't hold up billing. A DLQ (dead-letter queue) is where messages go after too many failed attempts. FIFO orders messages only within a message group, so you group by the thing that needs ordering and keep parallelism across groups. EventBridge rules filter on any field in the event body and can target Step Functions directly. Queues and topics delete a message once it's consumed. If you need to rewind and replay in order, you want a log you can read from any point, which is what Kinesis and Kafka are. The rough Azure Service Bus equivalents are queues, topics with subscriptions, and sessions for per-key ordering."
+    },
+    {
+      "type": "multi",
+      "prompt": "Customers get the same 'order shipped' email twice. The pipeline is an SQS standard queue feeding a Lambda. Which changes actually reduce or prevent the duplicates? Select all that apply.",
+      "options": [
+        "Insert (orderId, 'shipped-email') into a table with a unique constraint before sending; skip if it already exists",
+        "Switch to a FIFO queue with content-based deduplication and trust it to deliver exactly once",
+        "Set the queue's visibility timeout to at least six times the function timeout",
+        "Return batchItemFailures so only the failed messages are retried, not the whole batch",
+        "Set maxReceiveCount to 1 so a message can never be processed twice",
+        "Enable long polling so receivers stop getting the same message back"
+      ],
+      "answers": [
+        0,
+        2,
+        3
+      ],
+      "explanation": "SQS gives you at-least-once delivery, so your consumer has to cope with seeing a message twice. A unique key recorded before or alongside the send means a redelivered message does nothing. The visibility timeout and partial batch failure settings remove the two most common causes of redelivery. FIFO deduplication only drops repeat sends from the producer within a 5-minute window. It doesn't help if your consumer sends the email and then crashes before deleting the message. A maxReceiveCount of 1 sends every brief blip straight to the DLQ, and a message can still be delivered twice. Long polling only cuts down empty responses; it has nothing to do with duplicates."
+    },
+    {
+      "type": "order",
+      "prompt": "A message on a queue with a DLQ (maxReceiveCount = 3) keeps failing because of a bug. Put these in the order they happen.",
+      "items": [
+        "A consumer receives the message; its receive count goes up and it becomes invisible to other consumers",
+        "The handler throws and the message is not deleted",
+        "The visibility timeout expires and the message is available on the queue again",
+        "After the third failed receive, SQS moves the message to the dead-letter queue",
+        "A CloudWatch alarm on DLQ depth pages the on-call engineer",
+        "The bug is fixed and deployed",
+        "A DLQ redrive sends the message back to the source queue for reprocessing"
+      ],
+      "explanation": "The receive count goes up on every receive, not on every failure. That's why a visibility timeout that's too short can push a perfectly healthy message into the DLQ. A DLQ is useless unless something alarms on it. Fix the bug before you redrive, or the messages loop straight back into the DLQ. The redrive replays the messages, so the handler must be idempotent: running it again must not repeat the side effects."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The billing queue is subscribed to an SNS topic with default settings. The publisher sends the OrderPlaced JSON as the SNS message. What does this consumer do?",
+      "code": {
+        "file": "BillingFunction.cs",
+        "lang": "cs",
+        "source": "public record OrderPlaced(Guid OrderId, decimal Total, string Currency);\n\npublic async Task Handle(SQSEvent evt, ILambdaContext ctx)\n{\n    foreach (var msg in evt.Records)\n    {\n        var e = JsonSerializer.Deserialize<OrderPlaced>(msg.Body, _json)!;\n        await _billing.InvoiceAsync(e.OrderId, e.Total, e.Currency);\n    }\n}"
+      },
+      "options": [
+        "It throws a JsonException because the SNS envelope doesn't match the OrderPlaced shape",
+        "It works: SNS passes the original body through to SQS unchanged by default",
+        "No error, but OrderId is Guid.Empty and Total is 0; the real payload sits in the envelope's Message field",
+        "Delivery fails because SNS can only deliver to SQS queues that are FIFO"
+      ],
+      "answer": 2,
+      "explanation": "Without raw message delivery, SNS wraps your message in its own JSON envelope: Type, MessageId, TopicArn, and Message, which holds your payload as a string. System.Text.Json ignores properties it doesn't recognise. So nothing throws, and every field falls back to its default value. That's worse than a crash, because junk flows silently into billing. Set raw_message_delivery = true on the subscription, or unwrap the Message field. Also check for required values (OrderId != Guid.Empty) so bad data fails loudly.",
+      "tempting": "It feels as though a payload of the wrong shape should throw, but it doesn't. By default the deserialiser ignores unknown fields and leaves missing ones at their default values. That's why this bug ships."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Design async processing for 'integration sync finished → re-evaluate checks → notify owners' in a multi-tenant B2B SaaS, using SQS, SNS and/or EventBridge. A sync can finish several times an hour per integration. Re-evaluating checks takes 5–60 seconds. Owners must be notified only when a check's status actually changes. Specify: the event and where it's published, each queue/topic/bus and why, ordering, idempotency keys, retry policy, DLQs and how you'd replay. Keep it to a page.",
+    "starter": "## Event\nName / source / key fields:\n\n## Flow (producer → ... → notification)\n1.\n2.\n3.\n\n## Why each piece (queue vs topic vs bus)\n\n## Ordering\nWhat must be ordered, and how:\n\n## Idempotency\nKeys and where they're enforced:\n\n## Retry policy & timeouts\n\n## DLQs, alarms, replay\n\n## What happens if the same sync event arrives twice?\n",
+    "rubric": [
+      "Publishes a SyncCompleted event (tenantId, integrationId, syncRunId) to EventBridge and routes it with a rule, with a reason for using a bus here (3)",
+      "Puts an SQS queue in front of the check evaluator: buffering, Lambda partial batch failure, visibility timeout comfortably above worst-case processing (3)",
+      "Handles ordering deliberately: FIFO with MessageGroupId per integration, or order-independent evaluation (latest syncRunId/version wins) (3)",
+      "Idempotency: evaluation keyed on syncRunId; notification keyed on (checkId, evaluationId/status change) with a unique constraint or outbox; notifies only on change (4)",
+      "Retry policy: backoff, maxReceiveCount, separates transient from permanent errors, EventBridge target retry policy plus target DLQ (3)",
+      "DLQ on every hop with depth alarms and a redrive runbook; mentions EventBridge archive/replay for rebuilding (2)",
+      "Notification fan-out (e.g. SNS or per-channel queues) and explicitly does not assume exactly-once delivery anywhere (2)"
+    ],
+    "max": 20
+  }
+}

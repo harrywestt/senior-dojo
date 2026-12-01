@@ -1,0 +1,132 @@
+{
+  "monster": {
+    "name": "The Mis-Sorting Conveyor Golem",
+    "taunt": "I scanned your parcel before anyone stuck a label on it. Straight to the returns cage it goes: 401."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "After a refactor, depot admins with perfectly valid tokens get 401 on the close-depot endpoint. Nobody has touched Auth0. What is actually happening?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "var builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddAuthentication().AddJwtBearer();\nbuilder.Services.AddAuthorizationBuilder()\n    .AddPolicy(\"depot-admin\", p => p.RequireClaim(\"role\", \"admin\"));\n\nvar app = builder.Build();\napp.UseExceptionHandler();\napp.UseRouting();\napp.UseAuthorization();\napp.UseAuthentication();\n\napp.MapPost(\"/depots/{id:guid}/close\", CloseDepot)\n   .RequireAuthorization(\"depot-admin\");\napp.Run();"
+      },
+      "options": [
+        "The JWT audience no longer matches the API identifier, so every token fails validation",
+        "RequireAuthorization is ignored on minimal APIs; the handler needs an [Authorize] attribute",
+        "Authorisation runs before authentication, sees an anonymous User and challenges with a 401",
+        "UseRouting has to come after UseAuthorization, otherwise the policy name can't be found"
+      ],
+      "answer": 2,
+      "explanation": "Middleware runs in the order you register it. Here the authorisation middleware checks the policy before the authentication middleware has read the token and filled in HttpContext.User. So the user looks anonymous, the policy fails, and the response is a challenge, which is a 401. It's like checking a parcel's label before the labelling machine has run. Swap the two lines: UseRouting, then UseAuthentication, then UseAuthorization.",
+      "tempting": "A wrong audience also gives you 401s, so it's the natural first guess. But nobody changed Auth0, and the only thing the refactor touched was the order of the pipeline. Check the order of your middleware before you go digging through token settings."
+    },
+    {
+      "type": "spot",
+      "prompt": "A new audit middleware went live. Since then, every POST to a controller fails with 400 'A non-empty request body is required', even though the clients send JSON. Click the line that causes it.",
+      "code": {
+        "file": "AuditBodyMiddleware.cs",
+        "lang": "cs",
+        "source": "public sealed class AuditBodyMiddleware(RequestDelegate next, ILogger<AuditBodyMiddleware> log)\n{\n    public async Task InvokeAsync(HttpContext ctx)\n    {\n        if (HttpMethods.IsPost(ctx.Request.Method))\n        {\n            var body = await new StreamReader(ctx.Request.Body).ReadToEndAsync();\n            log.LogInformation(\"POST {Path} {Body}\", ctx.Request.Path, body);\n        }\n\n        await next(ctx);\n    }\n}"
+      },
+      "answerLine": 7,
+      "explanation": "The request body is a stream that can only be read once, straight off the network. Line 7 reads it all the way to the end. When model binding runs later, there is nothing left to read, so it sees an empty body and returns a 400. To fix it, call ctx.Request.EnableBuffering() first. Then read with a StreamReader created with leaveOpen: true, and set Body.Position = 0 afterwards. Even better, don't log whole bodies at all, because they can hold personal data and can be very large."
+    },
+    {
+      "type": "order",
+      "prompt": "A POST /orders request arrives at the API. Put these stages in the order they happen.",
+      "items": [
+        "Kestrel parses the bytes off the socket into an HttpContext",
+        "Exception-handler middleware wraps everything downstream of it",
+        "Routing matches the URL and picks the endpoint and its metadata",
+        "Authentication handler validates the bearer token and sets User",
+        "Authorisation middleware evaluates the endpoint's policy",
+        "Model binding and validation populate the handler's parameters",
+        "Endpoint or action filters wrap the call into the handler"
+      ],
+      "explanation": "Kestrel is the web server inside your app. It turns raw bytes into an HttpContext. The exception handler is registered early so it can catch anything that goes wrong further down. Routing runs before auth so that auth can see which endpoint was chosen, and so which policy applies. Authentication works out who the caller is, and authorisation then decides whether they're allowed in. Only after that does ASP.NET Core bind and validate the parameters. Filters run last, around the handler itself. Think of the depot: the label is read, the parcel is sorted to a bay, its security clearance is checked, and only then is the parcel opened."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each requirement on the bookings API to where it belongs.",
+      "pairs": [
+        {
+          "left": "Work out the tenant from the subdomain for every request, before auth and logging run",
+          "right": "Custom middleware early in the pipeline"
+        },
+        {
+          "left": "Reject malformed CreateBooking payloads on three minimal API endpoints with a 400 ProblemDetails",
+          "right": "Endpoint filter (or validator) on that route group"
+        },
+        {
+          "left": "Refuse a booking that overlaps an existing one for the same room",
+          "right": "Application/domain service called by the handler"
+        },
+        {
+          "left": "Publish unsent outbox rows to SQS every few seconds",
+          "right": "BackgroundService registered as a hosted service"
+        }
+      ],
+      "explanation": "Middleware sees every request and runs before endpoint selection, which suits tenant resolution that other middleware depends on. Filters are for HTTP-shaped concerns on particular endpoints, such as validation that turns into a 400. The overlap check is a business rule, so it belongs in a service where a queue consumer or a test can reach it too. A filter would hide it behind HTTP. Polling the outbox has nothing to do with requests, so it runs as a BackgroundService that lives as long as the app does."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review: this endpoint filter was added to POST /orders. Which problems should you raise? Select all that apply.",
+      "code": {
+        "file": "CreditLimitFilter.cs",
+        "lang": "cs",
+        "source": "public sealed class CreditLimitFilter(OrdersDb db) : IEndpointFilter\n{\n    public async ValueTask<object?> InvokeAsync(\n        EndpointFilterInvocationContext ctx, EndpointFilterDelegate next)\n    {\n        var cmd = ctx.GetArgument<PlaceOrder>(0);\n        var customer = await db.Customers.FindAsync(cmd.CustomerId);\n        if (customer!.Balance < cmd.Total)\n            return Results.BadRequest(\"Over credit limit\");\n\n        customer.Balance -= cmd.Total;\n        await db.SaveChangesAsync();\n        return await next(ctx);\n    }\n}"
+      },
+      "options": [
+        "The credit rule lives in an HTTP filter, so the SQS order consumer bypasses it entirely",
+        "Endpoint filters can't take constructor-injected services, so db will be null at runtime",
+        "The error body is a bare string, not ProblemDetails, unlike the API's other 400s",
+        "Endpoint filters run before model binding, so cmd is always null here",
+        "The balance is saved before the order is; if the handler throws, the customer is charged for nothing",
+        "FindAsync bypasses the change tracker, so the balance update won't be saved"
+      ],
+      "answers": [
+        0,
+        2,
+        4
+      ],
+      "explanation": "The real problem is business logic sitting in a filter. Any other entry point skips the rule, and the filter commits its own save outside the handler's unit of work. If the handler then fails, the balance has been deducted but no order exists. Move the check and the deduction into the order service, inside one transaction. Also, Results.BadRequest(\"...\") returns a plain string, so clients get an error shape that doesn't match the rest of the API. Use Results.Problem or a ValidationProblem instead. The distractors are false. AddEndpointFilter<T> creates the filter through dependency injection. Endpoint filters run after binding, which is why GetArgument works. FindAsync returns a tracked entity."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The ECS task runs with ASPNETCORE_ENVIRONMENT=Production and the env var ConnectionStrings__Orders=Host=rds-prod... The app uses the default WebApplication builder. Which connection string does it use?",
+      "code": {
+        "file": "appsettings*.json",
+        "lang": "json",
+        "source": "// appsettings.json\n{ \"ConnectionStrings\": { \"Orders\": \"Host=localhost;Database=orders\" } }\n\n// appsettings.Production.json\n{ \"ConnectionStrings\": { \"Orders\": \"Host=rds-staging;Database=orders\" } }\n\n// ECS task definition environment\n// ConnectionStrings__Orders = Host=rds-prod;Database=orders"
+      },
+      "options": [
+        "rds-staging, because the environment-specific JSON file is the most specific source",
+        "rds-prod, because environment variables are added after the JSON files and the last provider wins",
+        "localhost, because appsettings.json is loaded first and its keys can't be overridden",
+        "None; a key defined in two providers throws at startup so you can fix the conflict"
+      ],
+      "answer": 1,
+      "explanation": "Configuration is a stack of providers. The default order is appsettings.json, then appsettings.{Environment}.json, then user secrets (only in Development), then environment variables, then command-line arguments. When two providers set the same key, the one added last wins. The double underscore in the env var name stands for the ':' in the nested key. So the ECS variable overrides both JSON files. That's why secrets and per-deployment values belong in env vars or Secrets Manager, not in files committed to the repo.",
+      "tempting": "'Most specific wins' sounds right, and it is true when you compare the two JSON files: the Production file beats the base file. But environment variables are added later than either file, so they beat both. Someone who forgot about the stale staging value in the Production file would ship this exact bug."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Draw a Mermaid sequenceDiagram of an authenticated POST /orders request on an ASP.NET Core API. Follow it from Kestrel to Postgres and back. Name each middleware, the auth steps, any endpoint filter, the handler, the service and the DbContext it passes through. Show a happy path that returns 201. Then add an alt branch where the service throws, and show exactly where that exception becomes a ProblemDetails response and which status code the client receives. Add one note that says where tenant resolution sits and why.",
+    "starter": "sequenceDiagram\n    participant C as Client\n    participant K as Kestrel\n    participant EH as ExceptionHandler MW\n    participant R as Routing\n    participant AuthN as Authentication\n    participant AuthZ as Authorization\n    participant F as Endpoint filter\n    participant H as Handler\n    participant S as OrderService\n    participant DB as Postgres (EF Core)\n\n    C->>K: POST /orders + Bearer token\n    %% continue the journey here",
+    "rubric": [
+      "Middleware in the correct order: exception handler early, then routing, authentication, authorisation (4)",
+      "Authentication shown validating the JWT and setting User; authorisation evaluating the endpoint's policy, with a 401/403 short-circuit (3)",
+      "Model binding/validation and the endpoint filter shown before the handler, with invalid input returning a 400 ValidationProblem (3)",
+      "Handler delegates to a service, which uses the DbContext to talk to Postgres; no business rules drawn inside the filter (3)",
+      "Alt branch: the exception travels back up and the exception handler turns it into ProblemDetails with a sensible status, e.g. 500 or a mapped 409 (4)",
+      "Note placing tenant resolution in early middleware (before auth/logging), with a one-line reason (2)",
+      "Happy path returns 201 with a Location header back through the pipeline (1)"
+    ],
+    "max": 20
+  }
+}

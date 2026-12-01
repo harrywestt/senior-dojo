@@ -1,0 +1,117 @@
+{
+  "oneLiner": "Write the event into the same transaction as the data, publish it from there afterwards, and make every receiver safe to hear it twice.",
+  "onTheJob": [
+    {
+      "title": "The order nobody heard about",
+      "story": "A customer pays, the order row commits, and then ECS replaces the task during a deploy before the `OrderPlaced` event leaves the process. The warehouse never sees it. Support finds the order three days later, when the customer asks where their parcel is."
+    },
+    {
+      "title": "Charged twice on a retry",
+      "story": "The mobile app calls `POST /payments` and times out on a slow connection. The server had actually succeeded, but the client retries anyway. The customer now has two charges, and finance spends Monday refunding them by hand."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Six small ideas carry this whole lesson. Take them one at a time.\n\n**A transaction is all-or-nothing.** You insert an order row and a payment row. If the process dies after the first, the database throws both away. Nobody ever sees half a job. (That property is called atomicity, and the unit that gives it to you is a transaction.)\n\n| step | what other people can see |\n|---|---|\n| BEGIN, insert order 42 | nothing yet |\n| crash | nothing (rolled back) |\n| BEGIN, insert order 42, COMMIT | order 42 |\n\n**Publishing is a different system.** Sending a message to SQS, SNS or Kafka is a network call to another service. Your database transaction can't roll it back, and the broker can't join your transaction. They are two separate systems with two separate failure modes.\n\n**The dual write.** Save to the database, then publish. Two writes to two systems, with no shared transaction. List every outcome:\n\n| DB commit | publish | what the world looks like |\n|---|---|---|\n| ok | ok | fine |\n| ok | fails or process dies | order exists, nobody was told (**lost event**) |\n| fails | ok (publish came first) | everyone told about an order that doesn't exist (**ghost event**) |\n| fails | never reached | fine |\n\nNo ordering of the two calls fixes this. Something can always die between them. (This is the dual-write problem.)\n\n**At-least-once delivery.** If a sender isn't sure a message arrived, it sends it again. Duplicates are better than losses. A queue works this way: a consumer must acknowledge (tell the queue 'done') or the message comes back.\n\n| attempt | consumer does the work | acknowledges | queue thinks |\n|---|---|---|---|\n| 1 | yes | crash before ack | not done, redeliver |\n| 2 | yes, again | ok | done |\n\n**Idempotent** means doing it twice has the same effect as doing it once.\n\n| operation | start | run once | run twice |\n|---|---|---|---|\n| add £10 to balance | £100 | £110 | £120 |\n| set balance to £110 | £100 | £110 | £110 |\n\nThe first is not idempotent. The second is.\n\n**A unique constraint is the cheapest duplicate detector.** The database refuses a second row with the same key.\n\n| try | insert message_id | result |\n|---|---|---|\n| 1 | m-1 | inserted |\n| 2 | m-1 | rejected: duplicate key |\n| 3 | m-2 | inserted |\n\nThe rest of the lesson is these ideas combined."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The outbox.** Don't publish from the request. In the same transaction that saves the order, insert a row into an `outbox` table describing the event, then commit. The order and the 'please tell people' note now live or die together, because they sit in one database transaction. (That's the transactional outbox.)\n\nA separate process, the **relay**, reads unsent outbox rows, publishes them and marks them sent. If it dies after publishing but before marking, it publishes again next time. So the outbox gives you at-least-once: never zero, sometimes twice.\n\n**Two ways to build the relay.**\n\n- **Polling.** A worker loops every few hundred milliseconds: claim a batch, publish, mark sent. Simple and portable. It costs a little latency and some constant query load.\n- **CDC (change data capture).** A tool such as Debezium reads Postgres's write-ahead log, the file where the database records every change before applying it, and turns new outbox rows into messages. Lower latency and no polling queries. The price is another system to run and monitor.\n\n**Claiming a batch safely.** Run two relays for resilience and both will `SELECT` the same unsent rows. That means duplicates and wasted work. `FOR UPDATE SKIP LOCKED` fixes it. `FOR UPDATE` locks the rows a query returns. `SKIP LOCKED` tells other queries to step over locked rows instead of waiting. Relay A locks rows 1-50, relay B skips them and takes 51-100. Nobody blocks, nobody double-claims.\n\nOrder the claim by an increasing `seq` column so each batch is oldest-first. One catch: with several relays, order across batches is no longer guaranteed. If order matters, it matters per entity (all events for order 42). Partition by that, for example with an SQS FIFO message group id.\n\n**The inbox.** The consumer is the other half. Give every message a stable id, the outbox row's id, and let the consumer keep a `processed messages` table (the inbox). In one transaction it inserts the message id and does its work. If the insert hits the unique constraint, the message was already handled, so it acknowledges and does nothing.\n\nThe insert and the work must share a transaction. If you record 'done' first and crash before working, the message is lost. If you work first and crash before recording, you do the work twice.\n\n**Idempotency keys for APIs.** The same trick works for HTTP, and it's what Stripe does. The client generates a unique key once per intent ('pay for basket 981') and sends it as an `Idempotency-Key` header. Every retry carries the same key.\n\nThe server stores the key, a fingerprint of the request and, once finished, the response. A repeat with the same key returns the stored response without charging again. The same key with a different body is a bug in the client, so reject it with a 422. A repeat while the first is still running gets a 409.\n\n**Natural idempotency.** Often you don't need a table at all. Design the operation so repeating it is harmless:\n\n- `PUT /orders/42/status` with `shipped` instead of 'advance the status'.\n- `INSERT ... ON CONFLICT DO UPDATE` (an upsert) instead of a blind insert.\n- `UPDATE orders SET status = 'shipped' WHERE id = 42 AND status = 'packed'`. The second run matches zero rows.\n\nReach for this first. Use keys and inboxes when the operation can't be made naturally safe, such as charging a card or sending an email.\n\n**Putting it together.** At-least-once delivery plus an idempotent consumer is **effectively once**. True exactly-once delivery over a network isn't on offer, because the sender can never be sure the receiver got the message. What you can get is exactly-once *effect*: the message may arrive many times, but it changes the world once."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals in a codebase that say use it:**\n\n- `SaveChangesAsync()` followed by `Publish`, `SendMessage` or an HTTP call to another service.\n- A nightly job that 'fixes up' orders with no shipment or bookings with no confirmation email.\n- Money, stock, bookings or notifications that users would notice going missing.\n- Consumers that charge cards, send emails or call third parties. Those must never run twice.\n\n**Simpler options that are often enough:**\n\n- **Don't publish at all.** Inside one service, the consumer can poll the table (`WHERE status = 'paid' AND shipped_at IS NULL`). The row is the message.\n- **A reconciliation sweep.** A scheduled job finds rows that should have an event and re-sends it. Cheap, but slow to heal, and you still need idempotent consumers.\n- **Best effort.** For cache invalidation, a missed event repairs itself on the next write. Don't build an outbox for it.\n- **Your bus library's outbox.** MassTransit and NServiceBus both ship one for EF Core. Use it before hand-rolling.\n\n**What seniors argue about:**\n\n- **Polling vs CDC.** Polling is easy to own. CDC is faster and gentler on the database, but it is one more thing on call.\n- **Retention.** Outbox and inbox tables grow forever unless you delete or partition them. Keep inbox rows at least as long as the longest redelivery window you can imagine.\n- **Idempotency-key lifetime.** Stripe keeps them for 24 hours. Pick yours from the longest realistic client retry, not from habit.\n- **Ordering.** Global order is expensive. Most teams settle for order per entity and make handlers tolerate out-of-order arrival."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A bookings platform confirms a booking, takes a deposit and emails the guest. The first version saved the booking, then published `BookingConfirmed` to SNS. Once a fortnight, a deploy landed between those two lines and a guest never got their email or deposit request.\n\nThe fix has four parts. The ECS API service writes the booking row and an outbox row in one EF Core `SaveChanges`. A relay worker, also on ECS, polls every 500 ms with `FOR UPDATE SKIP LOCKED`, publishes to SNS and marks rows sent. Two relay tasks run so a deploy never leaves the outbox unattended.\n\nA Lambda consumes from SQS. Its first step, in one database transaction, inserts the message id into an inbox table and records the deposit request. If the insert collides, it returns quietly. SQS redelivers a few messages a day, and the inbox absorbs every one.\n\nThere's a gap, though. The Lambda also calls the payment provider, and that call isn't part of the database transaction. So it passes an idempotency key derived from the booking id, and the provider refuses to charge twice. The inbox protects your own tables. The key protects the outside world.\n\nThey added two alerts: the age of the oldest unsent outbox row, and the depth of the dead-letter queue. A growing outbox age means the relay is stuck. Before, nobody would have noticed for days."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Publishing inside the transaction, before commit.** The consumer may receive the event and query a row that isn't visible yet. Or the transaction rolls back and you've announced something that never happened. Publish only from the relay, after commit.\n- **Using timestamps as dedup keys.** A retry gets a new timestamp, so duplicates slip through. Two genuine events in the same millisecond get merged, so real work is dropped. The key must be an identity generated once by the originator, such as a UUID, and carried unchanged through every retry.\n- **Marking sent before publishing.** If the publish then fails, the event is lost again. Publish first, mark second. Accept the occasional duplicate.\n- **Recording 'done' outside the work's transaction.** Inbox insert and side effect must commit together, or you trade duplicates for losses.\n- **Forgetting the outside world.** An inbox can't undo an email or a card charge. Pass an idempotency key downstream wherever the provider supports one.\n- **Reusing a key with a different body.** Store a fingerprint of the request and reject mismatches. Otherwise a client bug silently returns the wrong response.\n- **Assuming order with several relays.** `SKIP LOCKED` lets batches interleave. Partition by entity if order matters.\n- **Holding the claim transaction open across a slow publish.** Locks stay held and the table bloats. Keep batches small, or claim with a `locked_until` timestamp instead.\n- **Never cleaning up.** Outbox and inbox tables grow without limit. Delete or partition by date on a schedule."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrdersService.cs",
+      "lang": "cs",
+      "caption": "before: dual write. A crash between commit and publish loses the event forever",
+      "source": "public async Task<Guid> PlaceOrderAsync(PlaceOrder cmd, CancellationToken ct)\n{\n    var order = Order.Create(cmd.CustomerId, cmd.Lines);\n    db.Orders.Add(order);\n    await db.SaveChangesAsync(ct);\n\n    // a deploy, crash or timeout here and nobody is ever told\n    await bus.PublishAsync(new OrderPlaced(order.Id), ct);\n    return order.Id;\n}",
+      "bad": [
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "OrdersService.cs",
+      "lang": "cs",
+      "caption": "after: the event is a row in the same transaction as the order",
+      "source": "public async Task<Guid> PlaceOrderAsync(PlaceOrder cmd, CancellationToken ct)\n{\n    var order = Order.Create(cmd.CustomerId, cmd.Lines);\n    db.Orders.Add(order);\n    db.Outbox.Add(new OutboxMessage\n    {\n        Id = Guid.CreateVersion7(),\n        Type = nameof(OrderPlaced),\n        Payload = JsonSerializer.Serialize(new OrderPlaced(order.Id)),\n    });\n    await db.SaveChangesAsync(ct);   // one transaction: both rows or neither\n    return order.Id;\n}",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    },
+    {
+      "file": "001_outbox.sql",
+      "lang": "sql",
+      "caption": "the outbox table: a sequence for ordering, and a partial index so unsent rows stay cheap to find",
+      "source": "CREATE TABLE outbox (\n  id          uuid PRIMARY KEY,\n  seq         bigint GENERATED ALWAYS AS IDENTITY,\n  type        text NOT NULL,\n  payload     jsonb NOT NULL,\n  created_at  timestamptz NOT NULL DEFAULT now(),\n  sent_at     timestamptz\n);\n\nCREATE INDEX outbox_unsent ON outbox (seq) WHERE sent_at IS NULL;",
+      "bad": [],
+      "good": [
+        3,
+        10
+      ]
+    },
+    {
+      "file": "outbox_flow.sql",
+      "lang": "sql",
+      "caption": "atomic write, then a relay claiming a batch with SKIP LOCKED and marking it sent",
+      "source": "BEGIN;\nINSERT INTO orders (id, customer_id, total) VALUES ($1, $2, $3);\nINSERT INTO outbox (id, type, payload) VALUES ($4, 'OrderPlaced', $5);\nCOMMIT;\n\n-- relay: claim a batch\nBEGIN;\nSELECT id, type, payload FROM outbox\nWHERE sent_at IS NULL\nORDER BY seq\nLIMIT 50\nFOR UPDATE SKIP LOCKED;\n-- publish these to the broker here, then:\nUPDATE outbox SET sent_at = now() WHERE id = ANY($6);\nCOMMIT;",
+      "bad": [],
+      "good": [
+        3,
+        12,
+        14
+      ]
+    },
+    {
+      "file": "ShipmentHandler.cs",
+      "lang": "cs",
+      "caption": "consumer inbox: the dedup insert and the work commit together",
+      "source": "public async Task HandleAsync(OrderPaid msg, CancellationToken ct)\n{\n    await using var tx = await db.Database.BeginTransactionAsync(ct);\n\n    var inserted = await db.Database.ExecuteSqlInterpolatedAsync(\n        $\"\"\"\n        INSERT INTO inbox (message_id, consumer) VALUES ({msg.MessageId}, 'shipping')\n        ON CONFLICT DO NOTHING\n        \"\"\", ct);\n    if (inserted == 0) return;      // seen it before: acknowledge and move on\n\n    db.Shipments.Add(Shipment.For(msg.OrderId));\n    await db.SaveChangesAsync(ct);\n    await tx.CommitAsync(ct);\n}",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ]
+    },
+    {
+      "file": "PaymentsEndpoint.cs",
+      "lang": "cs",
+      "caption": "Stripe-style idempotency key: replay the stored answer, never charge twice",
+      "source": "app.MapPost(\"/payments\", async (\n    [FromHeader(Name = \"Idempotency-Key\")] string key,\n    PaymentRequest req, PaymentsDb db, IPsp psp, CancellationToken ct) =>\n{\n    var claim = await db.TryClaimKeyAsync(key, req.Fingerprint(), ct);\n    if (claim.Replay) return Results.Json(claim.StoredBody, statusCode: claim.StoredStatus);\n    if (claim.Mismatch) return Results.UnprocessableEntity(\"Key reused with a different request.\");\n    if (claim.InProgress) return Results.Conflict();\n\n    var charge = await psp.ChargeAsync(req.Amount, req.Token, idempotencyKey: key, ct);\n    await db.SaveResponseAsync(key, 201, charge, ct);\n    return Results.Created($\"/payments/{charge.Id}\", charge);\n});",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        7,
+        8,
+        10,
+        11
+      ]
+    }
+  ],
+  "soundbite": "The database commit and the publish are two separate systems, so they can't be made atomic, and a crash between them loses the event. Write the event to an outbox table in the same transaction as the data, let a relay publish it afterwards, and make consumers idempotent, because that relay delivers at least once."
+}

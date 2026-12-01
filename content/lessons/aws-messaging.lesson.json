@@ -1,0 +1,90 @@
+{
+  "oneLiner": "A queue gives you at-least-once delivery, not exactly-once, so every consumer has to be safe to run twice, and the queue needs a visibility timeout longer than the work and a dead-letter queue for the messages that keep failing.",
+  "onTheJob": [
+    {
+      "title": "The sync endpoint that does everything",
+      "story": "An integration sync finishes and the API call re-evaluates 200 checks and emails the owners before it returns. This week the email provider got slow, the request hit the gateway timeout, the client retried, and the whole thing ran again. Moving the slow work behind a queue fixes the timeout, but only if you also decide what happens when a message is delivered twice or fails five times."
+    },
+    {
+      "title": "Two emails, same subject, same minute",
+      "story": "Support forwards a screenshot: an owner got 'Checks updated' twice, 40 seconds apart. The Lambda was timing out at 60 seconds, but the queue's visibility timeout was still the default 30. SQS decided the first worker was dead and handed the message to a second one while the first was still running."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**Why async at all.** Today the 'sync finished' API call does the whole job before it replies:\n\n| step | time |\n|---|---|\n| save sync result | 50 ms |\n| re-evaluate 200 checks | 8 s |\n| email 40 owners | 12 s |\n| reply to the caller | after 20 s |\n\nThe caller waits 20 seconds, and if the email provider hiccups, the caller sees an error for work that mostly succeeded. Async means: do the 50 ms part, drop a note saying 'sync 42 finished', reply straight away, and let something else do the slow part.\n\n**Message, queue, producer, consumer.** The note is a **message**. The line of notes waiting to be picked up is a **queue**. The code that adds notes is the **producer**. The code that picks them up is the **consumer** (or worker).\n\n**A queue hands each message to one worker.** Here is what SQS does with three messages:\n\n| step | visible in queue | what happens |\n|---|---|---|\n| 1 | m1, m2, m3 | producer adds three messages |\n| 2 | m2, m3 (m1 hidden) | worker A receives m1 |\n| 3 | m2, m3 | A finishes and **deletes** m1 |\n\nNotice step 2. Receiving a message does not remove it. It hides it. Only an explicit delete removes it.\n\n**Visibility timeout.** The hiding lasts a fixed time, called the **visibility timeout**. If the worker deletes the message in time, great. If it doesn't, the message becomes visible again and another worker can take it. Suppose the timeout is 30 s and the work takes 45 s:\n\n| time | event |\n|---|---|\n| 0 s | A receives m1. It is hidden until 30 s |\n| 30 s | A is still working. m1 becomes visible again |\n| 31 s | B receives m1 and starts the same work |\n| 45 s | A finishes, sends the email, deletes m1 |\n| 76 s | B finishes, sends the email again |\n\nThat is your duplicate email.\n\n**At-least-once delivery.** SQS cannot tell a dead worker from a slow one. So it picks the safer mistake: deliver again rather than lose the message. The promise is that every message arrives **at least once**. Sometimes it arrives twice. That is the official name for what you just saw.\n\n**Idempotent.** The cure is to make the work safe to repeat. Something is **idempotent** if doing it twice has the same result as doing it once.\n\n| operation | run twice | idempotent? |\n|---|---|---|\n| set order status to 'shipped' | still 'shipped' | yes |\n| add 1 to a counter | counter is +2 | no |\n| send email 'Checks updated' | two emails | no, unless you record that you sent it |\n\n**Topic.** A queue gives each message to one worker. A **topic** (SNS) gives a copy to every subscriber. One publish, three copies: one to the email service, one to analytics, one to the audit log.\n\n**Bus.** An **event bus** (EventBridge) is a router that reads inside the event and decides who gets it. A rule says 'if `detail-type` is `sync.completed` and `status` is `failed`, send it to the alerting queue'. Everything else goes elsewhere or nowhere."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**SQS standard vs FIFO.** A **standard** queue scales almost without limit. It is at-least-once and only best-effort on order, so messages can arrive out of order as well as twice. A **FIFO** queue (first in, first out) keeps order, but only within a **message group**. You set a `MessageGroupId`, say the integration ID. Messages in one group are delivered one at a time, in order. Different groups run in parallel. FIFO also has **deduplication**: send the same `MessageDeduplicationId` twice within five minutes and the second is dropped. That protects you from a producer retrying, not from a consumer being slow. FIFO costs you throughput, and one poisoned message blocks the rest of its group until it is deleted or moved to a DLQ.\n\n**Visibility timeout, DLQ, redrive.** Set the visibility timeout longer than your worst-case processing time. For Lambda, AWS suggests at least six times the function timeout. Each time a message is received, SQS bumps its receive count. A **dead-letter queue (DLQ)** is a second queue that takes a message once it has been received `maxReceiveCount` times without being deleted. That stops one bad message looping forever. The DLQ's retention clock starts from the original send time, so give it longer retention than the source. **Redrive** means moving DLQ messages back to the source queue once you've fixed the bug. SQS has a built-in 'start message move task' for it.\n\n**Long polling.** A plain receive call returns straight away, often empty, and you pay for each empty call. With **long polling** (`WaitTimeSeconds` up to 20), the call waits until a message arrives. Fewer calls, lower cost, faster pickup. Set it on every queue. Lambda's SQS trigger does it for you.\n\n**Batches and partial batch failure.** A consumer receives up to 10 messages at once. If Lambda processes a batch and your handler throws, the whole batch goes back, including the nine that worked. That is a duplicate-email factory. Turn on `ReportBatchItemFailures` on the event source mapping and return the IDs of only the messages that failed. Lambda deletes the rest. On FIFO queues, stop at the first failure in a group and report it and everything after it from that group, so order holds.\n\n**SNS fan-out and SNS→SQS.** **Fan-out** is one event going to many independent consumers. SNS publishes to a topic, and each consumer has its own SQS queue subscribed to it. Each queue has its own DLQ, retry pace and backlog. If analytics is down for an hour, only its queue fills. Subscription **filter policies** let a queue receive just the messages it cares about.\n\n**EventBridge.** A **bus** receives events. **Rules** match them with an **event pattern** (JSON that says which fields must have which values) and send them to up to five **targets**: SQS, Lambda, Step Functions and more. Each target has its own retry policy and DLQ. Other pieces:\n\n- **Schema registry**: discovers the shape of events on the bus and can generate typed code for them.\n- **Archive and replay**: store events and re-send a time window to the bus. Handy after a bug. Dangerous if consumers aren't idempotent.\n- **Scheduler**: fires a one-off or recurring call at a set time, with retries and a DLQ. Use it for 'remind the guest 24 hours before the booking', not a cron loop scanning a table.\n\nEventBridge is also at-least-once, with no ordering promise.\n\n**Streams: Kafka and Kinesis.** A queue deletes a message once it's processed. A **stream** is an append-only log that keeps messages for days or longer. Each consumer tracks its own position (an **offset**) and can rewind. Order holds within a **partition** (Kafka) or **shard** (Kinesis), chosen by a key. Reach for a stream when several consumers need to read the same history, when you need to rebuild state by replaying, or when you need ordered, high-volume processing per key. You pay in operational weight: partitions, consumer lag, rebalancing.\n\n**Azure Service Bus equivalents.** Service Bus **queues** map to SQS. **Topics** with **subscriptions** map to SNS→SQS in one product: each subscription is its own queue with its own filter rules. **Sessions** map to FIFO message groups. The **lock duration** is the visibility timeout. A DLQ is built into every queue and subscription. Event Grid is the closest cousin of EventBridge."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you want a queue:**\n\n- An API handler does slow or flaky work (email, third-party calls, PDF generation) after the part the user is waiting for.\n- You see retry loops inside request handlers.\n- Traffic is spiky and the downstream system can only take so much. The queue is a buffer.\n- Something must happen eventually but not now.\n\n**Pick by what you need:**\n\n| you need | reach for |\n|---|---|\n| one worker per job, buffer, retries | SQS standard |\n| order per customer or entity | SQS FIFO with a message group |\n| one event, many independent consumers | SNS → one SQS queue per consumer |\n| route by event content, schedule, replay, SaaS events | EventBridge |\n| replayable, ordered, many readers of the same history | Kafka or Kinesis |\n\n**The simpler thing that is often enough.** If the work is small, fast and must succeed with the request, do it in the request. If it is 'do this later at a set time', use Scheduler instead of a worker that polls. If one consumer needs one message type, a plain SQS queue beats a bus. Don't add EventBridge until you have routing to do.\n\n**What seniors argue about:**\n\n- **FIFO or standard plus idempotency?** Most teams end up needing idempotency anyway, because FIFO dedup only covers a five-minute window and doesn't stop redelivery to a slow consumer. Many choose standard and make handlers safe. They use FIFO only where order matters per entity.\n- **SNS or EventBridge for fan-out?** SNS is cheaper and faster with high volume and simple filters. EventBridge has richer patterns, schemas, archive and cross-account routing, at higher latency and cost per event.\n- **Queue or stream?** If you never replay and each message is a job, a stream is overkill. If you keep saying 'we need to reprocess last Tuesday', you wanted a log."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "The flow is: integration sync finishes, checks are re-evaluated, owners are notified.\n\nThe sync worker publishes one event, `integration.sync.completed`, to a custom EventBridge bus. It carries the `syncRunId`, `integrationId` and `tenantId`. It doesn't know who is listening. A rule matches that detail type and targets a **FIFO** queue, `reevaluate-checks.fifo`, with `MessageGroupId = integrationId`. Two syncs for the same integration must not re-evaluate checks at the same time, but different integrations should run in parallel. The dedup ID is the `syncRunId`.\n\nThe re-evaluation Lambda reads batches from that queue. Re-evaluating checks is naturally idempotent: it computes the current state from current data, so running it twice gives the same answer. When it finishes, it publishes `checks.evaluated` to an SNS topic. Subscribers are separate queues: `notify-owners`, `audit-log`, and later a dashboard refresh. Each has its own DLQ.\n\nThe notify Lambda is where duplicates would hurt. Email isn't idempotent, so before sending it checks a small table keyed by `syncRunId` and owner ID. If the row exists, it skips. If not, it sends and writes the row. There's still a tiny window if the Lambda dies between send and write, so you accept a very rare duplicate instead of a missed notification. For an alert email that is the right trade.\n\n**Retry policy.** Visibility timeout is 720 s for a 120 s Lambda. `maxReceiveCount` is 5. The handler returns partial batch failures. After five failures, the message goes to the DLQ. A CloudWatch alarm fires when the DLQ depth is above zero. Someone looks, fixes the bug, and redrives.\n\n**Ordering.** Only the re-evaluation step needs it, and only per integration. The notification queue is standard because two owners being emailed in a different order doesn't matter.\n\nThe interview answer is the same story in small: the duplicate wasn't a bug in SQS. The handler assumed exactly-once, and SQS never promised that."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Visibility timeout shorter than processing time.** The message reappears while the first worker is still running, so a second worker starts the same job. Set it above the worst case, and for Lambda at least six times the function timeout.\n- **Assuming exactly-once.** Standard queues, SNS and EventBridge are all at-least-once. Make handlers idempotent: a dedupe table with a unique key, a conditional write, or an operation that is naturally repeatable.\n- **Failing the whole batch for one bad message.** Without `ReportBatchItemFailures`, every message in the batch is redelivered. Return only the failed IDs.\n- **No DLQ.** A poison message (one that always fails) loops until retention expires and burns capacity. Add a DLQ, alarm on its depth, and give it longer retention than the source.\n- **DLQ with no owner.** A DLQ nobody watches is a silent data-loss bucket. Alarm on it and write the redrive runbook before you need it.\n- **One poison message in a FIFO group.** It blocks everything behind it in that group. Keep `maxReceiveCount` low and keep groups fine-grained (per entity, not one group for everything).\n- **Throttled Lambda eats retries.** If the function is at its concurrency limit, SQS keeps receiving and failing to deliver, and messages can reach the DLQ without ever running. Leave headroom or raise `maxReceiveCount`.\n- **Trusting FIFO dedup for ever.** It only remembers IDs for five minutes. A retry an hour later is a new message.\n- **Replaying archives into non-idempotent consumers.** EventBridge replay re-sends events. Check your consumers are safe before pressing the button.\n- **Big payloads in messages.** Messages have a size cap. Put the file in S3 and send the key."
+    }
+  ],
+  "code": [
+    {
+      "file": "NotifyOwnersHandler.cs",
+      "lang": "cs",
+      "caption": "before: one failure fails the whole batch, and every retry re-sends the emails",
+      "source": "public async Task Handle(SQSEvent evt, ILambdaContext ctx)\n{\n    foreach (var record in evt.Records)\n    {\n        var msg = JsonSerializer.Deserialize<SyncFinished>(record.Body)!;\n        await checks.ReEvaluateAsync(msg.IntegrationId);\n        await mailer.SendAsync(msg.OwnerEmail, \"Checks updated\");\n    }\n    // any exception here -> all 10 messages return to the queue\n}",
+      "bad": [
+        6,
+        7,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "NotifyOwnersHandler.cs",
+      "lang": "cs",
+      "caption": "after: dedupe on the sync run, and report only the messages that failed",
+      "source": "public async Task<SQSBatchResponse> Handle(SQSEvent evt, ILambdaContext ctx)\n{\n    var failed = new List<SQSBatchResponse.BatchItemFailure>();\n    foreach (var r in evt.Records)\n    {\n        try\n        {\n            var msg = JsonSerializer.Deserialize<SyncFinished>(r.Body)!;\n            if (await dedupe.SeenAsync(msg.SyncRunId)) continue;\n            await checks.ReEvaluateAsync(msg.IntegrationId);\n            await mailer.SendAsync(msg.OwnerEmail, \"Checks updated\");\n            await dedupe.RecordAsync(msg.SyncRunId);\n        }\n        catch { failed.Add(new() { ItemIdentifier = r.MessageId }); }\n    }\n    return new SQSBatchResponse(failed);\n}",
+      "bad": [],
+      "good": [
+        1,
+        9,
+        12,
+        14,
+        16
+      ]
+    },
+    {
+      "file": "messaging.tf",
+      "lang": "hcl",
+      "caption": "before: 30 s visibility timeout against a 120 s Lambda, and no DLQ",
+      "source": "resource \"aws_sqs_queue\" \"sync_finished\" {\n  name                       = \"sync-finished\"\n  visibility_timeout_seconds = 30\n}\n\nresource \"aws_lambda_function\" \"notify\" {\n  function_name = \"notify-owners\"\n  timeout       = 120\n  # ...\n}",
+      "bad": [
+        3,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "messaging.tf",
+      "lang": "hcl",
+      "caption": "after: timeout 6x the Lambda's, long polling, and a DLQ after 5 receives",
+      "source": "resource \"aws_sqs_queue\" \"sync_finished_dlq\" {\n  name                      = \"sync-finished-dlq\"\n  message_retention_seconds = 1209600\n}\n\nresource \"aws_sqs_queue\" \"sync_finished\" {\n  name                       = \"sync-finished\"\n  visibility_timeout_seconds = 720\n  receive_wait_time_seconds  = 20\n  redrive_policy = jsonencode({\n    deadLetterTargetArn = aws_sqs_queue.sync_finished_dlq.arn\n    maxReceiveCount     = 5\n  })\n}",
+      "bad": [],
+      "good": [
+        3,
+        8,
+        9,
+        10,
+        11,
+        12
+      ]
+    }
+  ],
+  "soundbite": "SQS is at-least-once, so the same message can reach two workers, most often because the visibility timeout is shorter than the processing time and the queue assumes the first worker died. I'd raise the timeout above the worst-case run, return partial batch failures, and make the email step idempotent by recording the sync run ID before treating it as done."
+}

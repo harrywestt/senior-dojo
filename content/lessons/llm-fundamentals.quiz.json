@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Ad-Lib Phantom",
+    "taunt": "Hand me half a script and I'll finish the scene. Whether it's true is your problem, darling."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "This test fails about 1 run in 20 on CI. A teammate says 'temperature is 0, so it's a flaky network thing'. What do you change?",
+      "code": {
+        "file": "OrderNoteSummaryTests.cs",
+        "lang": "cs",
+        "source": "[Fact]\npublic async Task Summary_is_stable()\n{\n    var request = new MessageRequest\n    {\n        Model = \"sonnet-class\",\n        Temperature = 0,\n        MaxTokens = 200,\n        Messages = [new(\"user\", $\"Summarise this order note: {Note}\")]\n    };\n    var first = await _client.SendAsync(request);\n    var second = await _client.SendAsync(request);\n    Assert.Equal(first.Text, second.Text);\n}"
+      },
+      "options": [
+        "Also set top_p to 0, so sampling is fully greedy and both calls must produce the same text",
+        "Stop asserting on the exact text. Assert on properties instead: length, the order ID appears, no invented items",
+        "Add a retry so the test passes if any one of three attempts matches",
+        "Mock the HTTP layer with a recorded response, so the real model never runs in any test"
+      ],
+      "answer": 1,
+      "explanation": "Temperature 0 makes the model favour its top choice, but the provider doesn't promise identical output. Batching and floating-point differences on the servers can flip a near-tie between two tokens. Once one word differs, every word after it can differ too. So a test that compares exact text will always be flaky. Test what you actually care about, such as the order ID being present and the length staying under a limit.",
+      "tempting": "Tightening top_p feels like closing the last gap, but the variation doesn't come from sampling settings. It comes from the hardware and the batching, so the output still isn't guaranteed. Recording the response does make the test stable, but then the test no longer checks how the real model behaves."
+    },
+    {
+      "type": "spot",
+      "prompt": "Support says the chat bot 'forgets' the order number a customer gave two messages earlier. The conversation is saved correctly in the database. Click the line that causes it.",
+      "code": {
+        "file": "ChatEndpoint.cs",
+        "lang": "cs",
+        "source": "app.MapPost(\"/chat/{id}\", async (Guid id, ChatInput input, ChatStore store, LlmClient llm) =>\n{\n    var convo = await store.LoadAsync(id);\n    convo.Add(new Message(\"user\", input.Text));\n    var request = new MessageRequest\n    {\n        System = SupportPrompt, MaxTokens = 800,\n        Messages = [new Message(\"user\", input.Text)]\n    };\n    var reply = await llm.SendAsync(request);\n    convo.Add(new Message(\"assistant\", reply.Text));\n    await store.SaveAsync(id, convo);\n    return Results.Ok(reply.Text);\n});"
+      },
+      "answerLine": 8,
+      "explanation": "The model keeps nothing between calls. The API is stateless, so each request is the whole script. This code loads the history and adds to it, but then it sends only the latest message. Pass `convo` (all earlier user and assistant turns) as Messages. Once that works, decide how to trim or summarise long conversations, because you pay for the full history in input tokens on every turn."
+    },
+    {
+      "type": "multi",
+      "prompt": "This function runs about 45,000 times a month and the bill is painful. Which changes would cut the cost without making the answers worse? Select all that apply.",
+      "code": {
+        "file": "answerQuestion.ts",
+        "lang": "ts",
+        "source": "export async function answerQuestion(q: string) {\n  const policies = await loadAllPolicyDocs(); // ~90k tokens\n  return client.messages.create({\n    model: \"opus-class\",\n    max_tokens: 4000,\n    system: `You answer security questionnaires.\\n${policies}`,\n    messages: [{ role: \"user\", content: q }],\n  });\n}"
+      },
+      "options": [
+        "Retrieve the few policy chunks relevant to each question instead of sending every document",
+        "Use prompt caching on the unchanging policy prefix, so repeat reads are billed at the reduced cached rate",
+        "Lower max_tokens from 4000 to 600, because max_tokens is what you're charged for",
+        "Run a labelled sample through a Sonnet-class model and switch over if the quality holds",
+        "Set temperature to 0 so the model writes shorter, cheaper answers",
+        "Move to a model with a bigger context window so the documents fit more comfortably"
+      ],
+      "answers": [
+        0,
+        1,
+        3
+      ],
+      "explanation": "Input tokens dominate the bill here: 90k tokens on every call. Sending only the relevant chunks cuts that directly, and long, stuffed contexts often make answers worse anyway, because detail buried in the middle gets missed. Caching makes the stable prefix much cheaper to resend. A cheaper tier is a real saving, but only once you've checked the quality on real questions. You pay for the output tokens actually generated, not for the max_tokens ceiling. That setting only caps runaway answers. Temperature doesn't control length, and a bigger window just lets you overspend further."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each feature to the cheapest option that does the job well.",
+      "pairs": [
+        {
+          "left": "Tag 200k inbound support emails a day into one of six queues",
+          "right": "Small, fast Haiku-class model"
+        },
+        {
+          "left": "Customer-facing booking assistant that needs good quality and replies within a couple of seconds",
+          "right": "Mid-tier Sonnet-class model"
+        },
+        {
+          "left": "Multi-step review of a supplier contract against your payment terms, run a few times a week",
+          "right": "Top-tier Opus-class model"
+        },
+        {
+          "left": "Check that a submitted value is a valid UK postcode",
+          "right": "No model: a regex or a lookup"
+        }
+      ],
+      "explanation": "Choose by what the task needs, then by volume and speed. Simple classification at huge volume suits the cheapest, fastest tier. An interactive assistant needs solid quality without a long wait. Rare, high-stakes reasoning can justify the top tier, because the volume is tiny. If plain code can do the job deterministically, an LLM adds cost, delay and the chance of a made-up answer for no benefit."
+    },
+    {
+      "type": "order",
+      "prompt": "Product asks what a new AI feature will cost per month. Put these steps in the order you should do them.",
+      "items": [
+        "Agree the monthly volume of model calls from usage data or Product's forecast",
+        "Run realistic sample inputs and record input and output token counts per call",
+        "Multiply out total monthly input tokens and output tokens separately",
+        "Apply the chosen tier's per-million rates for input and output",
+        "Add headroom for retries, long outliers and growth",
+        "Price an alternative (cheaper tier, smaller context, caching) and present the range"
+      ],
+      "explanation": "Cost is calls × (input tokens × input rate + output tokens × output rate). Volume comes first because it multiplies everything else. Measure real token counts rather than guessing. Roughly 4 characters per English token is fine for a first sketch, but code, numbers and JSON tokenise less efficiently. Keep input and output separate, because output is priced several times higher. Present a range with options, because Product will ask how to make it cheaper."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Your docs assistant confidently tells a customer to call `client.refunds.schedule()`. That method has never existed in your SDK. What's the right fix?",
+      "options": [
+        "Upgrade to the newest top-tier model, which is better informed and less likely to invent methods",
+        "Add 'Never make things up' in capitals to the system prompt",
+        "Fine-tune a model on the SDK docs so it memorises the real method names",
+        "Retrieve the current SDK reference into the prompt, answer only from it, and say 'not found' when it's missing"
+      ],
+      "answer": 3,
+      "explanation": "The model predicts plausible text. A method called `refunds.schedule()` is very plausible, so it gets written. That isn't a bug you can patch out: confident invention (hallucination) is how these models behave. Your SDK may also have changed since the model's training data ends (its training cutoff). The fix is grounding: put the real source into the context, tell the model to answer only from it, and let it say it doesn't know. Citing the doc section also makes wrong answers easy to check.",
+      "tempting": "A bigger model invents less often, but it still invents, and it knows nothing about releases after its training cutoff. It also costs more on every call. Fine-tuning goes stale the moment the SDK changes, and it still doesn't make the model stick to the facts."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Estimate the monthly cost in GBP of an AI questionnaire-answering feature. Volume: 300 questionnaires a month, 150 questions each. Each question sends ~6,000 input tokens of retrieved context and gets ~300 output tokens back. Cost it on two tiers. Use the illustrative rates in the starter, or current list prices if you know them, and state which you used. Show your working. Then propose two concrete ways to roughly halve the cost of the more expensive tier. For each one, give its new estimated cost and the risk it introduces.",
+    "starter": "Assumptions (illustrative, per million tokens, USD):\n- Haiku-class:  input $1,  output $5\n- Sonnet-class: input $3,  output $15\n- FX: $1 = £0.79\n\n1. Calls per month:\n2. Input tokens per month:\n3. Output tokens per month:\n4. Haiku-class monthly cost (USD -> GBP):\n5. Sonnet-class monthly cost (USD -> GBP):\n6. Which side of the bill dominates, and why:\n\nHalving idea A:\n  Change:\n  New estimate:\n  Risk / how you'd check quality:\n\nHalving idea B:\n  Change:\n  New estimate:\n  Risk / how you'd check quality:\n",
+    "rubric": [
+      "Correct volume: 45,000 calls/month; 270M input tokens and 13.5M output tokens (4)",
+      "Correct tier maths: about $337.50 (~£267) Haiku-class and about $1,012.50 (~£800) Sonnet-class, with input and output priced separately (5)",
+      "Notices that input is about 80% of the Sonnet bill, so input is the lever to pull (3)",
+      "Two credible halving ideas with numbers, e.g. trim retrieved context from 6k to ~3k tokens, Batch API discount for non-interactive runs, prompt caching of a shared prefix, or routing easy questions to the cheaper tier (5)",
+      "Names a quality risk for each idea and a way to check it, such as a labelled eval set, plus headroom for retries and outliers (3)"
+    ],
+    "max": 20
+  }
+}

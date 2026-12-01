@@ -1,0 +1,131 @@
+{
+  "monster": {
+    "name": "The Understudy Who Never Left",
+    "taunt": "Your preview closed three weeks ago, darling. I'm still on stage, and the meter is still running."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "An engineer ran `terraform destroy` to clear dev. An earlier `terraform workspace select prod` was still active, and prod's RDS instance went. All three environments use this config with workspaces. What change stops this class of mistake?",
+      "code": {
+        "file": "infra/main.tf",
+        "lang": "hcl",
+        "source": "terraform {\n  backend \"s3\" {\n    bucket       = \"orders-tfstate\"\n    key          = \"orders/terraform.tfstate\"\n    region       = \"eu-west-2\"\n    use_lockfile = true\n  }\n}\n\nprovider \"aws\" {\n  region = \"eu-west-2\"\n  assume_role { role_arn = \"arn:aws:iam::111122223333:role/terraform\" }\n}"
+      },
+      "options": [
+        "Add a mandatory `terraform workspace show` check to the runbook before any destroy",
+        "Wrap the same workspace layout in Terragrunt so the commands are shorter and more consistent",
+        "Give each environment its own root config, state bucket, AWS account and deploy role, so dev credentials can't reach prod",
+        "Enable versioning on the state bucket so the prod state can be rolled back"
+      ],
+      "answer": 2,
+      "explanation": "The real fault is that one set of credentials and one backend can reach every environment. The only thing between dev and prod is a word in local CLI state. With a separate account and role per environment, a dev session physically cannot delete prod. The mistake turns into an access-denied error.",
+      "tempting": "State versioning feels like a safety net, but it restores the state file, not the database. The RDS instance is still gone, and you'd be restoring a snapshot either way."
+    },
+    {
+      "type": "spot",
+      "prompt": "Finance flags 40 preview stacks still running, around £1,900 a month. Every one belongs to a PR that was closed without being merged. Click the line that causes it.",
+      "code": {
+        "file": ".github/workflows/preview-teardown.yml",
+        "lang": "yaml",
+        "source": "name: preview-teardown\non:\n  pull_request:\n    types: [closed]\njobs:\n  destroy:\n    if: github.event.pull_request.merged == true\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: terraform init -backend-config=\"key=preview/pr-${{ github.event.number }}.tfstate\"\n      - run: terraform destroy -auto-approve -var=\"pr=${{ github.event.number }}\""
+      },
+      "answerLine": 7,
+      "explanation": "The `closed` event fires for both merged and abandoned PRs, but the `if` keeps only the merged ones. Abandoned PRs never get destroyed. Drop the condition so teardown runs on every close. Even then, keep a scheduled sweeper for runs that fail halfway, because a single teardown hook is never enough on its own."
+    },
+    {
+      "type": "order",
+      "prompt": "A change to the shared ecs-service module needs to reach prod. Put these in the order they should be done.",
+      "items": [
+        "Merge the module change and tag the release v2.4.0",
+        "Pin dev's root config to v2.4.0, review dev's plan and apply it",
+        "Run smoke tests against dev",
+        "Pin qa's root config to v2.4.0, review qa's plan and apply it",
+        "Pin prod to v2.4.0, save the plan to a file and get a second reviewer to approve it",
+        "Apply the saved prod plan file exactly as approved"
+      ],
+      "explanation": "The same tagged artefact moves through each environment. Nothing is rebuilt along the way. Each environment gets its own plan review, because the same module can produce a different plan against different state. Prod applies the saved plan file, so what was approved is exactly what runs, even if something changed in the meantime."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the environment approach that fits it best.",
+      "pairs": [
+        {
+          "left": "Three long-lived envs, small team, happy to copy a 20-line main.tf if state and providers are obviously separate",
+          "right": "A directory per environment, each calling a shared, version-pinned module"
+        },
+        {
+          "left": "Short-lived copies of one stack in the same account and backend, created and destroyed many times a day",
+          "right": "Workspaces, one per PR"
+        },
+        {
+          "left": "Forty stacks across six accounts, with copied backend and provider blocks quietly drifting apart",
+          "right": "Terragrunt generating backend and provider config from one place"
+        },
+        {
+          "left": "A dev engineer must be unable to touch prod data, even with a typo or a stolen dev token",
+          "right": "Separate AWS accounts under Organizations, with SCPs as guardrails"
+        }
+      ],
+      "explanation": "Workspaces are fine when every copy should share credentials and a backend, which is true for disposable previews. Long-lived environments want visible separation. Terragrunt earns its place when the repetition itself starts causing drift. Hard isolation comes from account boundaries, not from VPCs or naming conventions."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're reviewing prod's tfvars, with dev's values in the comments. Which differences risk a snowflake prod, where prod behaves in ways nothing upstream ever tested? Select all that apply.",
+      "code": {
+        "file": "envs/prod/terraform.tfvars",
+        "lang": "hcl",
+        "source": "# dev value shown in each comment\ninstance_class          = \"db.r7g.xlarge\" # dev: \"db.t4g.medium\"\nmulti_az                = true            # dev: false\npostgres_engine_version = \"16.4\"          # dev: \"17.2\"\nenable_waf              = true            # dev: false\ndesired_count           = 6               # dev: 1\nqueue_visibility_secs   = 30              # dev: 120\ndeletion_protection     = true            # dev: false"
+      },
+      "options": [
+        "instance_class is much larger in prod",
+        "Postgres is 16.4 in prod but 17.2 in dev",
+        "multi_az is on only in prod",
+        "The WAF is enabled only in prod",
+        "SQS visibility timeout is 30s in prod but 120s in dev",
+        "desired_count is 6 in prod but 1 in dev"
+      ],
+      "answers": [
+        1,
+        3,
+        4
+      ],
+      "explanation": "Size, redundancy and replica count are scale settings. They should differ, and the app behaves the same either way. Engine version, WAF rules and visibility timeout change behaviour. Query plans differ, legitimate requests get blocked, and messages get redelivered while a handler is still working on them. If these only exist in prod, prod is the first place they get tested. Keep behaviour identical across environments and let only scale and cost vary."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "On Monday qa was applied and passed testing. On Tuesday a colleague merged a change to the module's health-check grace period. On Wednesday CI runs a fresh `terraform init` and `apply` for prod with the same image_tag. What happens?",
+      "code": {
+        "file": "envs/prod/main.tf",
+        "lang": "hcl",
+        "source": "# envs/qa/main.tf is identical apart from env = \"qa\"\nmodule \"orders_api\" {\n  source = \"git::https://github.com/example-org/tf-modules.git//ecs-service?ref=main\"\n\n  env           = \"prod\"\n  image_tag     = var.image_tag\n  desired_count = 6\n}"
+      },
+      "options": [
+        "Prod gets Monday's module, because qa's .terraform.lock.hcl recorded the version that was tested",
+        "Prod gets Tuesday's untested change. It appears in the plan, but it never went through qa",
+        "Init fails, because the module source changed after qa last initialised",
+        "Nothing changes in the module until someone bumps a version number in prod's tfvars"
+      ],
+      "answer": 1,
+      "explanation": "`ref=main` is a moving target. A fresh init pulls whatever `main` points to now, so prod quietly gets ahead of qa. Pin a tag (`?ref=v2.4.0`) and promote by changing that pin in each environment, in order.",
+      "tempting": "The lock file sounds like the fix, but .terraform.lock.hcl pins providers only. It records nothing about module sources. Modules are pinned by the ref in `source`, or by `version` for registry modules."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Design the Terraform layout for dev, qa, prod and per-PR preview environments. Draw a Mermaid flowchart with two paths. First, how a module change reaches prod: versioning, per-env plans, approval gate. Second, the lifecycle of a PR environment: create, seed, teardown, plus orphan cleanup for anything that slips through. Label where state lives and which AWS account each environment runs in.",
+    "starter": "flowchart TD\n  subgraph Promotion\n    A[Module PR merged] --> B[Tag release vX.Y.Z]\n    B --> D[dev: pin vX.Y.Z]\n    %% plan review, apply, tests, qa, prod gate...\n  end\n\n  subgraph Preview[\"Per-PR environment\"]\n    P1[PR opened] --> P2[?]\n    %% create, seed, teardown, orphan sweeper...\n  end",
+    "rubric": [
+      "Each long-lived env has its own root config, its own state backend and its own AWS account or role (4)",
+      "The same pinned module version and the same built artefact are promoted dev → qa → prod, never rebuilt (3)",
+      "Plan reviewed in each environment; prod has an approval gate and applies the saved, approved plan (3)",
+      "PR env created on open with a unique workspace or state key, tagged with PR number, owner and expiry (3)",
+      "Seed step uses synthetic or anonymised data, never a copy of prod (2)",
+      "Teardown runs on every PR close, merged or not, and destroys resources before removing state (2)",
+      "Orphan cleanup: a scheduled sweeper removes stacks past their TTL or tied to closed PRs, backed by a budget alert (3)"
+    ],
+    "max": 20
+  }
+}

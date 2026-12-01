@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Captive Concierge",
+    "taunt": "I took one guest's butler at check-in. Now he serves every guest, forever, and remembers nothing new."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "In production under load, checkout throws 'A second operation was started on this context instance before a previous operation completed'. Price changes made in the admin screen only appear after a redeploy. What's the right fix?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddDbContext<ShopDbContext>(o => o.UseNpgsql(connString));\nbuilder.Services.AddSingleton<IPriceCatalogue, PriceCatalogue>();\n\npublic sealed class PriceCatalogue(ShopDbContext db) : IPriceCatalogue\n{\n    public async Task<decimal> GetPriceAsync(string sku, CancellationToken ct)\n    {\n        var product = await db.Products.SingleAsync(p => p.Sku == sku, ct);\n        return product.UnitPrice;\n    }\n}"
+      },
+      "options": [
+        "Switch to AddDbContextPool so concurrent requests get pooled contexts",
+        "Wrap the query in a SemaphoreSlim and add AsNoTracking() to stop stale reads",
+        "Register PriceCatalogue as scoped so each request gets its own catalogue and DbContext",
+        "Register ShopDbContext as a singleton too, so both lifetimes match"
+      ],
+      "answer": 2,
+      "explanation": "The singleton is built once, and it grabs one DbContext at that moment. That context now serves every request on every thread. DbContext isn't thread-safe, which explains the concurrency error. It also tracks every entity it has loaded and hands back the old copy, which explains the stale prices. Making the catalogue scoped means it lives exactly as long as the request, just like the context it depends on. (A long-lived service holding a short-lived one is called a captive dependency.) If you genuinely need a cache that lives across requests, keep it in a singleton that uses IMemoryCache and IServiceScopeFactory, not a held DbContext.",
+      "tempting": "The lock plus AsNoTracking does make both symptoms go away. But it pushes every price lookup in the app through one context and one connection, one call at a time. You've swapped an error for a bottleneck, and the captive dependency is still there."
+    },
+    {
+      "type": "spot",
+      "prompt": "On a developer machine the app fails at startup with: 'Cannot consume scoped service AppDbContext from singleton IHostedService'. Click the line that causes it.",
+      "code": {
+        "file": "OutboxPublisher.cs",
+        "lang": "cs",
+        "source": "public sealed class OutboxPublisher(AppDbContext db, IMessageBus bus) : BackgroundService\n{\n    protected override async Task ExecuteAsync(CancellationToken ct)\n    {\n        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));\n        while (await timer.WaitForNextTickAsync(ct))\n        {\n            var pending = await db.OutboxMessages.Where(m => m.SentAt == null).ToListAsync(ct);\n            foreach (var m in pending) { await bus.PublishAsync(m, ct); m.SentAt = DateTime.UtcNow; }\n            await db.SaveChangesAsync(ct);\n        }\n    }\n}"
+      },
+      "answerLine": 1,
+      "explanation": "Hosted services are registered as singletons. Asking for AppDbContext in the constructor means one scoped context gets locked inside the worker for the whole life of the process. In Development, the host turns on scope validation (ValidateScopes and ValidateOnBuild), so it refuses to start. In Production those checks are off by default. There the worker would run, but its change tracker would grow on every tick and it would read stale rows. The query on line 8 is just where the damage would show up. The cause is the constructor on line 1. Fix it by injecting IServiceScopeFactory and creating a scope on each tick."
+    },
+    {
+      "type": "order",
+      "prompt": "You're rewriting the outbox worker to use IServiceScopeFactory correctly. Put one tick of its loop in the order it should happen.",
+      "items": [
+        "Wait for the PeriodicTimer tick, honouring the cancellation token",
+        "Create an async scope from the injected IServiceScopeFactory",
+        "Resolve AppDbContext and IMessageBus from scope.ServiceProvider",
+        "Load unsent outbox rows and publish each message",
+        "Mark the rows as sent and call SaveChangesAsync",
+        "Dispose the scope, which disposes the DbContext it created"
+      ],
+      "explanation": "The scope is the guest's stay: you open it, get a fresh butler (DbContext) for that stay, do the work, and check out. Creating the scope inside the loop gives each tick a clean change tracker and a connection it returns to the pool. You must resolve from scope.ServiceProvider, not the root provider. Otherwise you're back to one long-lived context. The scope's disposal (await using) is what releases the DbContext. The container disposes what it created, so you never call db.Dispose() yourself."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each component in a multi-tenant bookings API to how you'd register or consume it.",
+      "pairs": [
+        {
+          "left": "Tenant context built from the current request's Auth0 token claims",
+          "right": "Scoped"
+        },
+        {
+          "left": "Thread-safe in-memory exchange-rate cache refreshed every 10 minutes",
+          "right": "Singleton"
+        },
+        {
+          "left": "Singleton webhook signer that must pick up a rotated secret without a restart",
+          "right": "IOptionsMonitor<T>"
+        },
+        {
+          "left": "Stateless request validator with no fields and no dependencies",
+          "right": "Transient"
+        }
+      ],
+      "explanation": "Tenant context depends on who is calling, so it must live for one request: scoped. The rate cache is shared and thread-safe, and its whole value is that it lives across requests: singleton. The signer is a singleton, so it can't take IOptionsSnapshot<T>, which is scoped and would make the signer a captive. IOptions<T> reads the value once and never refreshes it. IOptionsMonitor<T> is a singleton that always returns the latest value. The stateless validator could honestly be anything. Transient is the default that's cheap and can't go wrong. Singleton would also be fine. The thing to avoid is reaching for scoped 'just in case'."
+    },
+    {
+      "type": "multi",
+      "prompt": "Reviewing a pull request's service registrations. Which of these create a captive dependency (a longer-lived service holding a shorter-lived one)? Select all that apply.",
+      "options": [
+        "IBookingRepository, which takes AppDbContext, registered with AddSingleton",
+        "A controller that injects IServiceProvider and calls GetRequiredService<T>() in each action",
+        "A singleton InvoiceMailer that takes IOptionsSnapshot<SmtpSettings> in its constructor",
+        "A transient RoomAllocator that depends on AppDbContext, injected into a singleton scheduler",
+        "A scoped CheckoutService that depends on a singleton IClock",
+        "A singleton ReportScheduler that injects IServiceScopeFactory and opens a scope per run"
+      ],
+      "answers": [
+        0,
+        2,
+        3
+      ],
+      "explanation": "Ask one question for each: does something long-lived hold onto something short-lived? The singleton repository holds the scoped context. IOptionsSnapshot<T> is scoped, so the singleton mailer captures one snapshot and never sees updates. The third case is sneaky. A transient service injected into a singleton lives as long as that singleton. So the transient allocator holds its DbContext forever too. A scoped service depending on a singleton is fine, because short-lived holding long-lived is safe. The scope factory is exactly the right tool. The controller pulling everything from IServiceProvider isn't captive, because the controller is per-request. It is a different smell, though: a service locator. It hides the controller's real dependencies and moves wiring errors from startup to runtime."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "This SQS-triggered Lambda stays warm for hours. Memory climbs on every batch until the function is killed for running out of memory. IReceiptRenderer is registered as transient and implements IDisposable. What should change?",
+      "code": {
+        "file": "Function.cs",
+        "lang": "cs",
+        "source": "public class Function\n{\n    private static readonly ServiceProvider Provider = Startup.BuildServices();\n\n    public async Task HandleAsync(SQSEvent evt, ILambdaContext ctx)\n    {\n        foreach (var record in evt.Records)\n        {\n            var renderer = Provider.GetRequiredService<IReceiptRenderer>();\n            await renderer.RenderAndUploadAsync(record.Body);\n        }\n    }\n}"
+      },
+      "options": [
+        "Add renderer.Dispose() after the upload so the resources are released",
+        "Open a scope per invocation with CreateAsyncScope and resolve the renderer from it",
+        "Register IReceiptRenderer as a singleton so only one instance is ever created",
+        "Raise the function's memory and lower batch size so containers recycle sooner"
+      ],
+      "answer": 1,
+      "explanation": "The container disposes what it creates, but only when the scope that created it ends. These renderers are resolved from the root provider, and the root scope lives as long as the Lambda container does. So the root keeps a reference to every disposable transient it hands out, waiting for a shutdown that never comes. Creating a scope per invocation gives each batch its own disposal list, and the scope empties it when it ends. Resolving in the handler is acceptable here. The handler is the composition root, the one place where wiring belongs. The service locator smell would be passing Provider deeper into your own classes.",
+      "tempting": "Calling Dispose() yourself does free the renderer's own resources. But the root provider still holds a reference to the object in its disposal list, so it can't be garbage-collected and memory still grows. You've also taken on cleanup for something the container believes it owns."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "This worker host for a hotel system has two lifetime bugs: a hidden captive dependency and a hosted service that uses DbContext directly. Fix both so the code is correct and would start in Development with scope validation on. For each bug, add a short comment explaining the runtime symptom. Cover two cases: what happens in Development (validation on) and what happens in Production (validation off by default). HotelDbContext, Room, IRoomRepository and RoomRepository are defined elsewhere. RoomRepository takes HotelDbContext in its constructor.",
+    "starter": "using Microsoft.EntityFrameworkCore;\nusing Microsoft.Extensions.DependencyInjection;\nusing Microsoft.Extensions.Hosting;\nusing Microsoft.Extensions.Logging;\n\nvar builder = Host.CreateApplicationBuilder(args);\n\nbuilder.Services.AddDbContext<HotelDbContext>(o =>\n    o.UseNpgsql(builder.Configuration.GetConnectionString(\"Hotel\")));\nbuilder.Services.AddScoped<IRoomRepository, RoomRepository>();\nbuilder.Services.AddSingleton<IAvailabilityService, AvailabilityService>();\nbuilder.Services.AddHostedService<HousekeepingWorker>();\n\nawait builder.Build().RunAsync();\n\npublic interface IAvailabilityService\n{\n    Task<int> FreeRoomsAsync(DateOnly night, CancellationToken ct);\n}\n\npublic sealed class AvailabilityService(IRoomRepository rooms) : IAvailabilityService\n{\n    public Task<int> FreeRoomsAsync(DateOnly night, CancellationToken ct) =>\n        rooms.CountFreeAsync(night, ct);\n}\n\npublic sealed class HousekeepingWorker(HotelDbContext db, ILogger<HousekeepingWorker> log)\n    : BackgroundService\n{\n    protected override async Task ExecuteAsync(CancellationToken ct)\n    {\n        while (!ct.IsCancellationRequested)\n        {\n            var dirty = await db.Rooms.Where(r => r.NeedsCleaning).ToListAsync(ct);\n            foreach (var room in dirty) room.ScheduleCleaning();\n            await db.SaveChangesAsync(ct);\n            log.LogInformation(\"Scheduled {Count} rooms\", dirty.Count);\n            await Task.Delay(TimeSpan.FromMinutes(1), ct);\n        }\n    }\n}",
+    "rubric": [
+      "Identifies that the singleton AvailabilityService captures the scoped IRoomRepository, and through it HotelDbContext (3)",
+      "Fixes it by registering AvailabilityService as scoped (or by removing the held scoped state), not by making DbContext a singleton (3)",
+      "Explains the symptoms: Development fails at Build() with 'Cannot consume scoped service... from singleton'; Production shares one DbContext across threads, causing concurrent-operation errors and stale tracked data (4)",
+      "Rewrites HousekeepingWorker to inject IServiceScopeFactory and, on each iteration, create a scope with await using and resolve HotelDbContext from scope.ServiceProvider (4)",
+      "Explains the worker's symptom: hosted services are singletons, so one context lives forever, its change tracker grows without limit, and re-queried rooms return stale tracked copies (3)",
+      "Never resolves scoped services from the root provider, lets the scope dispose the DbContext instead of calling Dispose() by hand, and keeps cancellation handling intact (3)"
+    ],
+    "max": 20
+  }
+}

@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Gridlock Hydra",
+    "taunt": "Go on, start another ticket. Every head you open is one more car on my motorway, and none of you are getting home tonight."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "This is your team's six-week snapshot. Product wants average cycle time down from about 3 weeks to about 1.5, with the same people. What do you propose?",
+      "code": {
+        "file": "flow_snapshot.sql",
+        "lang": "sql",
+        "source": "-- weekly flow snapshot, last six weeks\nSELECT\n  AVG(wip_on_monday)      AS avg_wip,        -- 24.0\n  AVG(finished_that_week) AS avg_throughput  -- 8.0 per week\nFROM weekly_flow\nWHERE week_start >= date('now', '-42 days');"
+      },
+      "options": [
+        "Push throughput to 16 a week by having everyone run two tickets in parallel",
+        "Ask for tighter estimates so each ticket is sized more accurately",
+        "Cap work in progress at about 12 and finish things before pulling new ones",
+        "Track each engineer's utilisation so nobody sits idle while tickets wait"
+      ],
+      "answer": 2,
+      "explanation": "Average cycle time is average WIP divided by average throughput: 24 ÷ 8 = 3 weeks. If the same people keep finishing about 8 a week, the lever you control is WIP. Hold it near 12 and the average drops to about 1.5 weeks. Nobody has to type faster. (That's Little's Law.)",
+      "tempting": "Utilisation sounds like efficiency, but keeping everyone 100% busy is how WIP balloons. When someone's idle, they pull a new ticket instead of reviewing or unblocking one, and every queue gets longer. Running two tickets each fails for the same reason: it doubles WIP, and switching between tasks usually lowers throughput too."
+    },
+    {
+      "type": "spot",
+      "prompt": "The team dashboard says average cycle time is 19 days. Nobody can remember a ticket taking more than a week once someone actually picked it up. Click the line that causes it.",
+      "code": {
+        "file": "cycle_time_dashboard.sql",
+        "lang": "sql",
+        "source": "-- dashboard: cycle time per finished ticket, last 30 days\nSELECT\n  t.id,\n  t.status,\n  ROUND(julianday(t.done_at) - julianday(t.created_at), 1) AS cycle_days\nFROM tickets AS t\nWHERE t.status = 'done'\n  AND t.done_at >= date('now', '-30 days')\nORDER BY cycle_days DESC;"
+      },
+      "answerLine": 5,
+      "explanation": "This query measures from created_at, so it counts the weeks a ticket sat in the backlog before anyone touched it. That's lead time: the wait as the requester feels it. Cycle time runs from started_at to done_at: how long the team takes once work begins. Both numbers are useful, but they answer different questions. Labelling lead time as cycle time sends you hunting for slow engineers when the real problem is backlog size or prioritisation."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A teammate adds an expedite class of service, so a payments outage can skip the queue. Six weeks later, half the board is tagged expedite and normal features barely move. What's the right review comment?",
+      "code": {
+        "file": "Board/PullPolicy.cs",
+        "lang": "cs",
+        "source": "public sealed class PullPolicy(IBoardRepository board)\n{\n    private const int StandardWipLimit = 5;\n\n    public async Task<bool> CanStartAsync(Ticket ticket, CancellationToken ct)\n    {\n        if (ticket.ClassOfService == ClassOfService.Expedite)\n            return true;\n\n        var inFlight = await board.CountInFlightAsync(ticket.TeamId, ct);\n        return inFlight < StandardWipLimit;\n    }\n}"
+      },
+      "options": [
+        "Raise StandardWipLimit to 8, so expedite work stops crowding out standard tickets",
+        "Give expedite its own limit of one, and write down who may tag a ticket as expedite",
+        "Remove the bypass: expedite tickets should wait for a free slot like everything else",
+        "Wrap the count and the start in a transaction, so two devs can't both take the last slot"
+      ],
+      "answer": 1,
+      "explanation": "An expedite lane is meant to be rare, which is why it's allowed to jump the queue. With no cap and no rule about who can use it, expedite becomes the way to get anything done. The WIP limit stops meaning anything. One expedite item at a time, plus an explicit policy on who can raise one, keeps the fast lane fast. Every other ticket still respects the limit.",
+      "tempting": "The race condition is real. But at worst you end up one ticket over the limit now and then. The thing actually wrecking flow is that expedite has no limit at all. Raising the standard limit just adds more cars to the same jam."
+    },
+    {
+      "type": "multi",
+      "prompt": "Pull requests on your team routinely wait two or three days for review, and the board is full of 'nearly done' tickets. Which changes will shorten cycle time? Select all that apply.",
+      "options": [
+        "Count 'In review' against the team's WIP limit, so a full review column blocks new starts",
+        "Make it the norm to review a waiting PR before pulling a new ticket",
+        "Split work into smaller PRs that take minutes to review, not an afternoon",
+        "Add a separate QA sign-off step after code review, so fewer bugs bounce back",
+        "Track each engineer's utilisation, so nobody waits around while PRs sit",
+        "Show each card's age on the board, so the oldest in-flight work is obvious at stand-up"
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        5
+      ],
+      "explanation": "Most cycle time is waiting, not working. A ticket can take two hours to code and then sit three days in a review queue. Counting review against the limit, and reviewing before starting, both attack that queue directly. Smaller PRs get picked up and approved faster. Showing card age makes old waiting work visible, so it gets swarmed. A new QA step adds another handoff and another queue. Chasing utilisation pushes people to start new work rather than finish what's waiting."
+    },
+    {
+      "type": "match",
+      "prompt": "You're reading the team's cumulative flow diagram: one stacked band per column, built up over time. Match each shape to what you'd tell the team.",
+      "pairs": [
+        {
+          "left": "The 'In review' band keeps getting wider while the 'Done' line climbs slowly",
+          "right": "Review is the bottleneck: work arrives faster than it leaves, so swarm reviews"
+        },
+        {
+          "left": "Every band rises in parallel at a steady slope, with no band widening",
+          "right": "Flow is stable: starts match finishes, so cycle time should be predictable"
+        },
+        {
+          "left": "The 'Done' line goes flat for two weeks while 'In progress' keeps growing",
+          "right": "Nothing is finishing: find the blocker, and stop starting new work until it clears"
+        },
+        {
+          "left": "The 'Backlog' band at the top grows steeply, but the bands below hold steady",
+          "right": "Demand is outrunning capacity: prioritise and say no, rather than start more"
+        }
+      ],
+      "explanation": "On a cumulative flow diagram, the vertical thickness of a band is roughly the WIP in that column. Its horizontal width is roughly how long items spend there. A band that keeps widening is a queue building up. When every band rises in parallel, arrivals match departures. When the Done line goes flat, nothing is being delivered, however busy people look. A growing backlog is a prioritisation problem. Starting more of it only moves the jam downstream."
+    },
+    {
+      "type": "order",
+      "prompt": "Your team starts lots of tickets but finishes few. Put these steps in the order you'd introduce Kanban.",
+      "items": [
+        "Put every in-flight item on the board, including PRs in review and tickets waiting for QA",
+        "Record current WIP, weekly throughput and cycle time as a baseline",
+        "Set a WIP limit per column, slightly below today's actual WIP",
+        "Write down the policies: when a card may move, who reviews, and what counts as expedite",
+        "Review the flow metrics weekly and adjust the limits based on what the data shows"
+      ],
+      "explanation": "You can't limit what you can't see, so make everything visible first, including hidden queues like review. Take a baseline before changing anything, otherwise you can't tell whether the limits helped. Set limits a little below current WIP, so they bite without freezing the team. Make the rules explicit, so the limits are applied the same way every day. Then manage flow by looking at the numbers regularly and adjusting."
+    }
+  ],
+  "special": {
+    "kind": "sql",
+    "prompt": "Build a small flow-metrics report. The sandbox's existing tables aren't involved: you'll create your own tickets table. Run the starter to create and fill it (40 rows across todo/doing/review/done), or adjust it if you like. Use a fixed 'as of' date of '2026-11-23' instead of 'now', so the results are repeatable. Then write four queries: (1) weekly throughput, meaning done tickets per week based on done_at; (2) average cycle time in days, from started_at to done_at; (3) 85th-percentile cycle time. SQLite has no PERCENTILE_CONT, so rank the done tickets with a window function and pick the row at about 85% of the count; (4) current WIP age: every started but unfinished ticket with its age in days, oldest first. Finally, sanity-check with Little's Law. Multiply average daily throughput over the last four weeks by average cycle time, compare the result with today's WIP count, and add a comment explaining any gap.",
+    "starter": "CREATE TABLE tickets (\n  id         INTEGER PRIMARY KEY,\n  created_at TEXT NOT NULL,\n  started_at TEXT,\n  done_at    TEXT,\n  status     TEXT NOT NULL CHECK (status IN ('todo', 'doing', 'review', 'done'))\n);\n\nINSERT INTO tickets (id, created_at, started_at, done_at, status)\nWITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)\nSELECT\n  i,\n  datetime('2026-09-01', '+' || (i * 2) || ' days'),\n  CASE WHEN i <= 34 THEN datetime('2026-09-01', '+' || (i * 2 + i % 3) || ' days') END,\n  CASE WHEN i <= 28 THEN datetime('2026-09-01', '+' || (i * 2 + i % 3 + i % 9 + 1) || ' days') END,\n  CASE WHEN i <= 28 THEN 'done' WHEN i <= 31 THEN 'review' WHEN i <= 34 THEN 'doing' ELSE 'todo' END\nFROM n;\n\n-- As-of date for every query: '2026-11-23'\n\n-- 1. Weekly throughput\n\n-- 2. Average cycle time (days)\n\n-- 3. 85th-percentile cycle time\n\n-- 4. Current WIP age, oldest first\n\n-- 5. Little's Law check: avg daily throughput x avg cycle time vs current WIP\n",
+    "rubric": [
+      "Creates the tickets table and has about 40 rows covering todo, doing, review and done (2)",
+      "Weekly throughput groups done tickets by week of done_at (e.g. strftime('%Y-%W', done_at)) and ignores unfinished ones (3)",
+      "Average cycle time uses julianday(done_at) - julianday(started_at), not created_at, and only done tickets (3)",
+      "85th percentile uses a window function (ROW_NUMBER with a COUNT) to pick the right ranked row, with no hard-coded value (4)",
+      "WIP age lists tickets with started_at set and done_at null, aged against the fixed as-of date, oldest first (4)",
+      "Little's Law check uses one consistent window, compares throughput × cycle time with actual WIP, and explains any gap in a comment (e.g. the system isn't stable, or old items are skewing it) (4)"
+    ],
+    "max": 20
+  }
+}

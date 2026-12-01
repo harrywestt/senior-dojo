@@ -1,0 +1,127 @@
+{
+  "monster": {
+    "name": "The Duplicate Hydra",
+    "taunt": "Fix the author's name in one place and I'll keep the old spelling alive in three others."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "The 'books by author' report for author 12 also lists books by authors 112 and 120. Here is the schema and the query. What do you ask for in review?",
+      "code": {
+        "file": "migrations/0007_books.sql",
+        "lang": "sql",
+        "source": "CREATE TABLE books (\n  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  title       text NOT NULL,\n  author_ids  text NOT NULL  -- e.g. '3,12,40'\n);\n\n-- report: books by author\nSELECT id, title\nFROM books\nWHERE author_ids LIKE '%' || @authorId || '%';"
+      },
+      "options": [
+        "Pad the list with commas and match on ',12,' so partial numbers no longer match",
+        "Change author_ids to int[] and add a GIN index so the database matches whole ids",
+        "Add a book_authors junction table with FKs to both sides and PRIMARY KEY (book_id, author_id)",
+        "Store the authors as a jsonb array and query it with the @> containment operator"
+      ],
+      "answer": 2,
+      "explanation": "A comma-separated list packs many facts into one cell. That breaks first normal form (one value per cell), and the LIKE bug is only the first symptom. With a junction table, each book-author pair is one row. FKs stop ids that point at nothing. The composite primary key stops the same pair being added twice. You also get a natural place for per-pair data such as author order or role (editor, translator), and an ordinary index serves 'books by author'.",
+      "tempting": "int[] with GIN does fix the matching, so it feels finished. But an array can't hold foreign keys: delete author 12 and every book still lists them. It also gives you nowhere to put per-pair data like author order."
+    },
+    {
+      "type": "spot",
+      "prompt": "Tenant B tries to catalogue a book that Tenant A already holds, and the insert fails with 'duplicate key value violates unique constraint'. Click the line that causes it.",
+      "code": {
+        "file": "migrations/0012_catalogue.sql",
+        "lang": "sql",
+        "source": "CREATE TABLE books (\n  tenant_id  uuid  NOT NULL REFERENCES tenants (id),\n  id         uuid  NOT NULL DEFAULT uuidv7(),\n  isbn       text  NOT NULL UNIQUE,\n  title      text  NOT NULL,\n  copies     int   NOT NULL CHECK (copies >= 0),\n  PRIMARY KEY (tenant_id, id)\n);\nCREATE TABLE loans (\n  tenant_id  uuid  NOT NULL,\n  book_id    uuid  NOT NULL,\n  FOREIGN KEY (tenant_id, book_id) REFERENCES books (tenant_id, id)\n);"
+      },
+      "answerLine": 4,
+      "explanation": "UNIQUE on isbn alone means only one copy of each ISBN can exist across the whole system, so the first tenant to add a book blocks everyone else. In a multi-tenant table, a business rule like 'no duplicate ISBNs' almost always means 'no duplicates within this tenant'. Write it as UNIQUE (tenant_id, isbn). The rest of the schema gets this right: the primary key includes tenant_id, and the loans FK uses both columns, so a loan can't point at another tenant's book."
+    },
+    {
+      "type": "multi",
+      "prompt": "Product wants 'comments on anything': books, loans and members. A colleague proposes this table. Which problems will actually reach production? Select all that apply.",
+      "code": {
+        "file": "migrations/0015_comments.sql",
+        "lang": "sql",
+        "source": "CREATE TABLE comments (\n  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  tenant_id    uuid        NOT NULL,\n  entity_type  text        NOT NULL,  -- 'book' | 'loan' | 'member'\n  entity_id    uuid        NOT NULL,\n  body         text        NOT NULL,\n  created_at   timestamptz NOT NULL DEFAULT now()\n);"
+      },
+      "options": [
+        "Deleting a book leaves its comments behind, and nothing in the database prevents it",
+        "A value like 'Book' or 'books' in entity_type is accepted without complaint",
+        "A comment can reference an entity_id that never existed",
+        "Postgres can't index (entity_type, entity_id), so every lookup scans the table",
+        "A comment can point at a book that belongs to a different tenant",
+        "A bigint identity key will run out long before a uuid would"
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "explanation": "This is a polymorphic foreign key: one id column whose meaning depends on another column. A foreign key must point at one specific table, so you can't declare one here. That means no cascade or restrict on delete, no existence check, and no tenant check. A missing CHECK on entity_type lets typos through as well. Indexing is fine: a composite index on (entity_type, entity_id) works normally. And bigint gives you about 9.2 quintillion values, so it won't run out. Alternatives that keep integrity: a nullable FK for each target (book_id, loan_id, member_id) with a CHECK that exactly one is set; separate comment tables per target; or a shared 'commentable' parent table that each target references."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each modelling situation to the key or structure you'd choose.",
+      "pairs": [
+        {
+          "left": "A book has many authors, and an author writes many books",
+          "right": "Junction table with a composite primary key (book_id, author_id)"
+        },
+        {
+          "left": "Loan ids appear in public URLs and are created by several services",
+          "right": "UUIDv7 surrogate key"
+        },
+        {
+          "left": "High-volume audit rows, only ever joined inside one database",
+          "right": "bigint identity surrogate key"
+        },
+        {
+          "left": "A small loan-status lookup ('on_loan', 'returned', 'lost') that rarely changes",
+          "right": "Natural key: the status code text itself"
+        }
+      ],
+      "explanation": "Many-to-many relationships need a table of their own, with one row per pair. Choose a UUIDv7 when ids must be generated outside the database or must not be guessable or countable in URLs. Version 7 starts with a timestamp, so new ids sort roughly in time order and inserts don't scatter writes across the index the way random v4 ids do. When nothing leaves the database, bigint identity is smaller (8 bytes against 16) and faster to join. A tiny, stable lookup table can use its code as the key. The value already means something to a human reading the data, and you save a join."
+    },
+    {
+      "type": "order",
+      "prompt": "The catalogue page counts active loans per book on every view, and it's slow. You've decided to add a denormalised loan_count column. Put these steps in the order you should do them.",
+      "items": [
+        "Confirm the slow read with a query plan and real row counts",
+        "Add loan_count to books with a default of 0",
+        "Deploy the write path that updates loan_count in the same transaction as each loan or return",
+        "Backfill loan_count from a COUNT(*) over active loans, in batches",
+        "Switch the catalogue page to read loan_count",
+        "Schedule a reconciliation check that flags drift between loan_count and the loans table"
+      ],
+      "explanation": "Denormalising means storing a second copy of a fact, and that copy can drift. Measure first: a missing index may be the whole problem. The write path must be live before the backfill. Otherwise, loans made between the backfill and the deploy are never counted. Reads switch over only once the number is trustworthy. The loans table stays the source of truth, and the reconciliation job is how you find out when the copy drifts (a missed code path, a manual fix in psql, a bulk import)."
+    },
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "Each tenant needs settings: loan period in days, max loans per member, theme colour and welcome text. A nightly job finds overdue loans across all tenants using the loan period. How do you store them?",
+      "options": [
+        "One jsonb settings column on tenants, so adding a new setting never needs a migration",
+        "A tenant_settings key-value table (tenant_id, key, value text) for every setting",
+        "Typed columns for every setting, including theme colour and welcome text",
+        "Columns with CHECKs for loan period and max loans; a jsonb column for display-only preferences"
+      ],
+      "answer": 3,
+      "explanation": "A useful rule: if the database must enforce it, join on it, filter on it or do arithmetic with it, make it a typed column. That gives you NOT NULL, CHECK (loan_period_days BETWEEN 1 AND 90), and a plain integer the overdue query can add to a date. Settings that the UI just passes through, and that change shape often, are a good fit for jsonb. The database never needs to understand them.",
+      "tempting": "Putting everything in jsonb feels flexible. But then the overdue job needs a cast inside its WHERE clause for every row. A misspelt key quietly becomes NULL. And nothing stops someone setting a loan period of -5."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Draw a Mermaid erDiagram for multi-tenant incident management. It must cover: incidents, people, affected products (an incident can affect many products, and a product can appear in many incidents), actions with an owner and a due date, linked risks, and comments on incidents, actions and risks. Mark PK, FK and UK on the attributes. Add notes in %% comments if you need them. Then justify one deliberate denormalisation: what it speeds up, which table is the source of truth, and how drift gets caught.",
+    "starter": "erDiagram\n    TENANT ||--o{ INCIDENT : owns\n    TENANT ||--o{ PERSON : employs\n\n    INCIDENT {\n        uuid tenant_id PK, FK\n        uuid id PK\n        text title\n        text severity\n        timestamptz opened_at\n    }\n    PERSON {\n        uuid tenant_id PK, FK\n        uuid id PK\n        text name\n        text email\n    }\n\n    %% Add products, actions, risks and comments.\n    %% Justify one denormalisation here:\n",
+    "rubric": [
+      "tenant_id on every table and included in uniqueness and foreign keys (3)",
+      "Incident-product M:N modelled as a junction table with a composite key (3)",
+      "Actions: FK to incident, owner FK to person, due date not null, status limited to known values (3)",
+      "Incident-risk links modelled correctly for their cardinality, e.g. a junction table (2)",
+      "Comments on several targets without a polymorphic FK: one nullable FK per target with an exactly-one CHECK, or separate tables (4)",
+      "Key choices stated and sensible: surrogate UUIDv7 or identity, natural key where it fits (2)",
+      "One denormalisation justified, naming its source of truth and how drift is detected (3)"
+    ],
+    "max": 20
+  }
+}

@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Opening-Night Gatecrasher",
+    "taunt": "Previews are for cowards. Push it to every seat at once and let the critics sort it out!"
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "You're rewriting invoice proration for a B2B SaaS. A bug would send wrong invoices to whole companies. Product wants it live for 5% of customers first. What do you ship?",
+      "options": [
+        "Canary: route 5% of load-balancer traffic to the new version for an hour, then promote",
+        "Release flag keyed on tenant ID for 5% of tenants; watch their errors and invoice totals, then widen",
+        "Blue/green: stand up the new stack, run smoke tests, then switch all traffic over",
+        "Run it against a staging copy of prod data for a week, then release to everyone"
+      ],
+      "answer": 1,
+      "explanation": "The risk here is business logic, and the unit of risk is the customer. A release flag keyed on tenant ID keeps each tenant on one calculation the whole time. You choose exactly who is in the 5%, and you can turn it off in seconds without a deploy. Widen to 25%, then 100%, while you compare invoice totals against the old path.",
+      "tempting": "A canary sends 5% of requests, not 5% of customers. Every tenant gets some requests on each version, so one company can receive invoices from two different calculations. Canaries are the right tool for runtime or infrastructure risk, not per-customer behaviour."
+    },
+    {
+      "type": "spot",
+      "prompt": "A merge to main deployed straight to production. Nobody approved it, and it used the QA account's role. Click the line that causes it.",
+      "code": {
+        "file": ".github/workflows/deploy.yml",
+        "lang": "yaml",
+        "source": "deploy-prod:\n  needs: deploy-qa\n  runs-on: ubuntu-latest\n  environment: qa\n  permissions:\n    id-token: write\n    contents: read\n  steps:\n    - uses: actions/checkout@v4\n    - uses: aws-actions/configure-aws-credentials@v4\n      with:\n        role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}\n        aws-region: eu-west-2\n    - run: ./deploy.sh prod"
+      },
+      "answerLine": 4,
+      "explanation": "In GitHub Actions, the environment a job names decides two things: which protection rules apply (such as required reviewers) and which environment-scoped vars and secrets it reads. This job was copied from deploy-qa and still says 'qa'. So it skipped the production approval gate, and vars.DEPLOY_ROLE_ARN resolved to the QA role. The OIDC setup itself is fine. The fix is 'environment: production', with required reviewers set on that environment. Also scope the prod role's trust policy to the production environment claim, so no other job can ever assume it."
+    },
+    {
+      "type": "order",
+      "prompt": "You need to replace the bookings.slot_text column with a proper delivery_window column. Zero downtime, rolling deploys on ECS. Put these in the order they should be done.",
+      "items": [
+        "Migration adds a nullable delivery_window column, leaving slot_text untouched",
+        "Deploy an app version that writes both columns but still reads slot_text",
+        "Backfill delivery_window from slot_text in small batches",
+        "Deploy an app version that reads and writes only delivery_window",
+        "Migration drops slot_text once no running version references it"
+      ],
+      "explanation": "This is expand/contract. You never make a schema change that the currently running code can't survive. First add the new column, which is harmless to old code. Dual-write so new rows land in both columns, backfill the old rows, then switch reads. Only drop the old column when nothing running still uses it. At every step, rolling back one app version is safe, because the schema still suits both the old and the new code."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the release tool you'd reach for.",
+      "pairs": [
+        {
+          "left": "Half-built checkout redesign that the team merges to trunk several times a day",
+          "right": "Release flag (off in prod, deleted at launch)"
+        },
+        {
+          "left": "SMS vendor is degrading; you need to stop calling it without a deploy",
+          "right": "Ops flag / kill switch (long-lived, owned by on-call)"
+        },
+        {
+          "left": "Does showing delivery fees earlier change checkout conversion?",
+          "right": "Experiment flag (sticky per-user variants, metrics attached)"
+        },
+        {
+          "left": "Moving the whole API to a new .NET 10 runtime image, with an instant switch back",
+          "right": "Blue/green deployment"
+        }
+      ],
+      "explanation": "Flags differ by lifespan and owner. Release flags let you merge unfinished work to trunk instead of keeping a long-lived branch, and they should die at launch. Ops flags are permanent levers for incidents. Experiment flags need sticky assignment, so the same user always sees the same variant, plus measurement, and they end when the test concludes. A whole-runtime change isn't a behaviour toggle. Blue/green gives you two full environments and a one-switch rollback."
+    },
+    {
+      "type": "multi",
+      "prompt": "This code has been in production for 18 months. Both flags have sat at 100% for over a year. You're reviewing a PR that touches it. Select all that apply.",
+      "code": {
+        "file": "Pricing/TaxService.cs",
+        "lang": "cs",
+        "source": "public async Task<Quote> PriceAsync(Order order, CancellationToken ct)\n{\n    // TODO: remove after rollout\n    if (await _flags.IsEnabledAsync(\"new-tax-engine\", order.TenantId, ct))\n    {\n        if (await _flags.IsEnabledAsync(\"new-tax-engine-v2-rounding\", order.TenantId, ct))\n            return await _taxV2.PriceAsync(order, RoundingMode.ToEven, ct);\n\n        return await _taxV2.PriceAsync(order, RoundingMode.AwayFromZero, ct);\n    }\n\n    return await _legacyTax.PriceAsync(order, ct);\n}"
+      },
+      "options": [
+        "Delete both flag checks and the dead branches, keeping only the path that is actually live in production",
+        "Before deleting, confirm in the flag platform that no tenant is targeted with an override",
+        "Leave it: flags at 100% cost nothing and keep a safety net",
+        "Add a third flag to migrate gradually off the two nested flags",
+        "Give future release flags an owner and an expiry date, and fail CI when one goes stale",
+        "Turn new-tax-engine into a permanent kill switch so legacy tax stays available"
+      ],
+      "answers": [
+        0,
+        1,
+        4
+      ],
+      "explanation": "This is flag debt. Three code paths exist, but only one runs, and the other two rot without tests. 'At 100%' sometimes hides a per-tenant override, so check targeting before you delete anything. Then collapse the code to the live path and remove the flags from the platform. Prevent a repeat with owners and expiry dates. Keeping the legacy path as a kill switch looks safe, but nobody has exercised it in a year, so flipping it during an incident is a gamble. A third flag just adds more debt."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The pipeline runs `dotnet ef database update` with this migration, then does a 10-minute ECS rolling deploy. The old task version still maps Booking.LegacyStatus. What happens?",
+      "code": {
+        "file": "Migrations/20261123_RemoveLegacyStatus.cs",
+        "lang": "cs",
+        "source": "public partial class RemoveLegacyStatus : Migration\n{\n    protected override void Up(MigrationBuilder mb)\n    {\n        mb.DropColumn(name: \"legacy_status\", table: \"bookings\");\n\n        mb.AddColumn<string>(\n            name: \"status\", table: \"bookings\",\n            nullable: false, defaultValue: \"pending\");\n    }\n}"
+      },
+      "options": [
+        "Nothing visible: ECS drains old tasks first, so no old task ever sees the new schema",
+        "A brief lock while the column drops, then everything carries on normally",
+        "Old tasks fail with 'column does not exist' until replaced; rolling the app back won't restore the data",
+        "Only writes fail; reads still work because EF Core skips mapped columns that are missing"
+      ],
+      "answer": 2,
+      "explanation": "Migrations run before the new tasks are up, so for about ten minutes the old tasks query a column that no longer exists. Every booking query on those tasks errors. Worse, every existing booking now says 'pending', because the old statuses were never copied across. Rolling the app back can't help, because the schema and the data have moved on. You're left with a roll-forward fix or a restore. Expand/contract avoids all of this: add the column, backfill it, switch over, and drop the old one later.",
+      "tempting": "EF Core doesn't skip missing columns. It generates an explicit SELECT list from the model, so even a plain read names legacy_status and Postgres rejects it."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Design a GitHub Actions pipeline for a monorepo with a .NET API (ECS), a Next.js app and Terraform. Draw it as a Mermaid flowchart: PR checks, build, test, scan, artefact, then deploy dev → qa → prod with approvals. In a few sentences, explain where you'd add a canary and where you'd use a feature flag, and where database migrations run.",
+    "starter": "flowchart LR\n  pr[Pull request] --> checks{PR checks}\n  checks --> merge[Merge to main]\n  merge --> build[Build]\n  build --> dev[Deploy dev]\n  dev --> qa[Deploy qa]\n  qa --> prod[Deploy prod]\n  %% Add: path filters per app, lint/test/scan, artefacts,\n  %% OIDC roles, environment approvals, terraform plan/apply,\n  %% migrations, canary and flag points",
+    "rubric": [
+      "PR checks per app via path filters: .NET build/test, Next.js lint/typecheck/test, terraform fmt/validate/plan (3)",
+      "Build once: versioned artefacts (image digest, Next.js build, saved Terraform plan) promoted unchanged through every environment (3)",
+      "Security scanning: dependencies, container image, IaC and secrets, blocking on high severity (2)",
+      "OIDC to AWS with a separate role per environment, trust scoped to repo and environment; no long-lived keys (3)",
+      "dev → qa → prod as GitHub environments, with required reviewers on prod and terraform apply gated on a reviewed plan (3)",
+      "Migrations placed correctly: expand-only before deploy, contract in a later release (2)",
+      "Canary for the API rollout with automatic rollback on alarms; tenant-keyed release flags for risky behaviour, with an owner and expiry (3)",
+      "Names which DORA metrics the design improves (lead time, deploy frequency, change failure rate, time to restore) and how (1)"
+    ],
+    "max": 20
+  }
+}

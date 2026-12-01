@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Timetable Wraith",
+    "taunt": "The 14:52 to Release leaves on time. Scope is fixed, the date is fixed, and the wind is not my problem."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "A team says they 'do CI'. Yet a broken build is usually found days after the commit that broke it, and nobody can remember what changed. Click the line that causes it.",
+      "code": {
+        "file": ".github/workflows/build.yml",
+        "lang": "yaml",
+        "source": "name: build\non:\n  schedule: [{ cron: \"0 2 * * 1\" }]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-dotnet@v4\n        with: { dotnet-version: \"10.0.x\" }\n      - run: dotnet restore\n      - run: dotnet test --configuration Release --no-restore"
+      },
+      "answerLine": 3,
+      "explanation": "The build only runs at 02:00 every Monday. Every commit waits up to a week before anyone learns whether it broke something. By then five other changes sit on top of it. Continuous integration means every push to main, and every PR, gets built and tested within minutes, so the person who broke it still has the change in their head. This is the classic XP practice teams quietly drop while keeping the stand-ups. The fix is to trigger on push and pull_request. Keep the nightly run only for slow suites, if you need one."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "The head of engineering wants this on a dashboard to help decide which team gets the next two hires. You're reviewing the PR. What's the right comment?",
+      "code": {
+        "file": "Reporting/Leaderboard.cs",
+        "lang": "cs",
+        "source": "public sealed record TeamSprint(string Team, int Sprint, int PointsCompleted);\n\npublic static class Leaderboard\n{\n    public static IReadOnlyList<(string Team, double Velocity)> Build(\n        IEnumerable<TeamSprint> sprints) =>\n        sprints\n            .GroupBy(s => s.Team)\n            .Select(g => (g.Key, g.TakeLast(3).Average(s => s.PointsCompleted)))\n            .OrderByDescending(t => t.Item2)\n            .ToList();\n}"
+      },
+      "options": [
+        "Divide points by team headcount first, so bigger teams don't win just by being bigger",
+        "Use the median instead of the average, so one unusual sprint doesn't skew the ranking",
+        "Order each group by Sprint before TakeLast(3), or you won't reliably get the latest three sprints",
+        "Don't ship a ranking: points are each team's private scale. Show cycle time and delivered outcomes instead"
+      ],
+      "answer": 3,
+      "explanation": "A story point means whatever one team agreed it means. Team A's 5 is not Team B's 5. Ranking teams on points compares rulers, not output. And once headcount depends on the number, teams will inflate their estimates. Velocity goes up and nothing ships faster. (That's Goodhart's law: when a measure becomes a target, it stops being a good measure.) Velocity is a planning aid for one team. Lead time, deployment frequency and customer outcomes can be compared without that distortion.",
+      "tempting": "The missing OrderBy is a real bug. GroupBy keeps the input order, so TakeLast depends on how the rows arrived. But fixing it only makes a bad metric more precise. The real problem is what the dashboard will be used for."
+    },
+    {
+      "type": "multi",
+      "prompt": "You've just joined the Bookings team and you're reading their working agreement. Which items are signs of cargo-cult agile: the ritual kept, the purpose lost? Select all that apply.",
+      "code": {
+        "file": "docs/working-agreement.md",
+        "lang": "md",
+        "source": "# Working agreement: Bookings team\n\n- Sprint goal: deliver all 42 committed tickets for the Q1 release (date fixed by sales)\n- Velocity target: 10% higher than last sprint, every sprint\n- Daily stand-up: each person reports yesterday/today/blockers to the manager\n- Retro: same three columns; actions go in Confluence (not revisited)\n- Every PR: one reviewer, merged to main the same day\n- Demo: show the working feature to two real customers each sprint"
+      },
+      "options": [
+        "A velocity target that rises by 10% every sprint",
+        "Stand-up as a status report to the manager",
+        "Retro actions written down and never revisited",
+        "PRs reviewed and merged to main the same day",
+        "Demoing working software to real customers each sprint",
+        "A fixed list of 42 tickets against a fixed date"
+      ],
+      "answers": [
+        0,
+        1,
+        2,
+        5
+      ],
+      "explanation": "A rising velocity target gets you inflated estimates, not more delivery. A stand-up exists so the team can coordinate with each other. Once it's a report upwards, people perform instead of raising blockers. A retro whose actions nobody follows up is a meeting with no result. Fixed scope plus a fixed date is a plan pretending the wind won't blow. The sprints remain, but nothing that is learned can change the plan. Same-day merges and customer demos are the opposite: small batches and real feedback on working software. Those are the manifesto values doing their job."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each team's situation to the approach that best fits what it needs to optimise for.",
+      "pairs": [
+        {
+          "left": "Platform support team: work arrives unpredictably all day, and urgent items keep getting stuck behind half-finished ones",
+          "right": "Kanban: continuous flow, with a cap on how many items are in progress (WIP limits)"
+        },
+        {
+          "left": "Product team keeps gold-plating features; leaders want to decide up front how much time a problem is worth",
+          "right": "Shape Up: a fixed time budget (appetite), a betting table and 6-week cycles"
+        },
+        {
+          "left": "Team releases often, but each change breaks something else and the code is scary to touch",
+          "right": "XP: TDD, pairing, CI, refactoring and small releases"
+        },
+        {
+          "left": "New cross-functional team with shifting priorities; stakeholders need a regular point to inspect and re-plan",
+          "right": "Scrum: fixed-length sprints with planning, review and retro"
+        }
+      ],
+      "explanation": "Each framework optimises for something different. Kanban limits work in progress so items flow and urgent work isn't blocked. Shape Up flips estimation round. Instead of asking how long something takes, leaders set an appetite ('this is worth six weeks') and bet on shaped pitches at a betting table. XP is about the engineering: it makes code safe to change, which no ceremony can do. Scrum gives a fixed rhythm for checking progress and adapting. The framework is a tool for the problem. It is not the goal."
+    },
+    {
+      "type": "order",
+      "prompt": "Your team runs every Scrum ceremony but still ships late. Put these steps in the order you should do them.",
+      "items": [
+        "Pull cycle time for recent items and split it into time actively worked versus time spent waiting",
+        "Find the single biggest wait state, e.g. PRs sitting two days for review",
+        "Agree one experiment with a measurable target, e.g. first review within four working hours",
+        "Run it for two sprints while keeping the rest of the process unchanged",
+        "Compare the numbers at the retro and keep, adjust or drop the change"
+      ],
+      "explanation": "This is empirical process control: make the work visible, inspect it, adapt. You can't fix lateness you haven't located. Most of the time it's waiting, not typing. Pick one bottleneck so you can tell whether your change caused the result. Change one thing for long enough to get a signal. Then decide on evidence, not on how the retro feels. Adding ceremonies or re-estimating harder skips the inspection step completely."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "Six weeks after the team adopted AI coding assistants, PRs opened per week have doubled. Lead time from ticket to production hasn't moved. What do you change?",
+      "options": [
+        "Upgrade to the larger model tier so the code gets written even faster",
+        "Treat review and specification as the bottleneck: tighter acceptance criteria, smaller PRs, automated checks first",
+        "Raise the sprint commitment to match the higher output the team now has",
+        "Let AI-generated PRs that pass the test suite merge without a human reviewer"
+      ],
+      "answer": 1,
+      "explanation": "Writing code was never the only constraint, and AI has made it the cheapest step. Work now piles up in front of the next stage: unclear specs that need rework, large PRs that sit waiting for a reviewer, and integration problems. Speeding up a step that isn't the bottleneck just grows the queue. So spend the effort upstream (clear acceptance criteria) and at review (small PRs, with linters, tests and type checks run before a human looks). That keeps reviewers on design and correctness.",
+      "tempting": "Skipping review looks like it removes the bottleneck. But tests only check what someone thought to test. More code with less human scrutiny means more defects reach production, and fixing them costs more than the review would have."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Diagnose your team's process. A real team or a typical B2B SaaS team you know well will do. List 3 practices that serve the manifesto values and 3 that are rituals, each with one line on why. Then propose one experiment for the next 2 weeks: the problem it targets, the change, a measurable outcome with a baseline and a target, and how you'll decide whether to keep it.",
+    "starter": "## Practices that serve the values\n1. Practice:\n   Value it serves / why:\n2.\n3.\n\n## Rituals (kept, purpose lost)\n1. Ritual:\n   What it was meant to achieve / why it no longer does:\n2.\n3.\n\n## Two-week experiment\nProblem (with evidence):\nChange (one thing only):\nMetric + current baseline:\nTarget after 2 weeks:\nHow we'll measure it:\nKeep / adjust / drop rule:\n",
+    "rubric": [
+      "Each of the 3 serving practices is tied to a specific manifesto value or principle with a concrete reason (4)",
+      "Each of the 3 rituals names the original purpose and explains how the outcome got lost (4)",
+      "At least one cargo-cult sign is identified: velocity as a target, ceremonies without outcomes, or fixed scope with a fixed date (2)",
+      "The experiment changes a single variable and targets a real bottleneck rather than adding a ceremony (4)",
+      "The outcome is measurable, with a baseline, a target and a data source, e.g. PR review wait or cycle time (4)",
+      "Clear keep/adjust/drop rule decided before the experiment runs (2)"
+    ],
+    "max": 20
+  }
+}

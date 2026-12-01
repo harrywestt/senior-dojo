@@ -1,0 +1,126 @@
+{
+  "monster": {
+    "name": "The Borrowed Keycard",
+    "taunt": "Reception gave me a card with your name on it. Surely that opens the vault too?"
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "The Orders API answers every call from this Next.js route handler with 401, and its logs say audience validation failed. Login itself works fine. Click the line that causes it.",
+      "code": {
+        "file": "app/api/orders/route.ts",
+        "lang": "ts",
+        "source": "import { auth0 } from \"@/lib/auth0\";\n\nexport async function GET() {\n  const session = await auth0.getSession();\n  if (!session) return new Response(\"Unauthorised\", { status: 401 });\n\n  const res = await fetch(`${process.env.ORDERS_API_URL}/orders`, {\n    headers: {\n      Authorization: `Bearer ${session.tokenSet.idToken}`,\n    },\n  });\n  return Response.json(await res.json(), { status: res.status });\n}"
+      },
+      "answerLine": 9,
+      "explanation": "Line 9 sends the ID token to the API. Auth0 issues the ID token to your app, not to the API. Its 'aud' field, which names who the token is for, is your app's client ID. The API expects its own identifier there, so it rejects the token. That is the right call. Get an access token issued for the API instead. Request it with the API's audience at login, then call auth0.getAccessToken() and send that. The ID token says who logged in. The access token says what this caller may do at this API."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each client to the OAuth flow you would configure for it in Auth0.",
+      "pairs": [
+        {
+          "left": "React SPA served from a CDN, with no backend of its own",
+          "right": "Authorization Code + PKCE, public client with no secret"
+        },
+        {
+          "left": "Nightly invoicing Lambda that calls the Billing API with no user involved",
+          "right": "Client Credentials"
+        },
+        {
+          "left": "Ops CLI that runs over SSH on a box with no browser",
+          "right": "Device Authorization grant"
+        },
+        {
+          "left": "Next.js app whose server can keep a secret and holds the session",
+          "right": "Authorization Code + PKCE, with a client secret held server-side"
+        }
+      ],
+      "explanation": "A browser-only SPA can't hide a secret, because anyone can read its bundle. So it relies on PKCE alone. A server-side Next.js app can hold a secret, and it should still use PKCE as well. A machine-to-machine job has no user to log in, so it trades its own credentials for a token. That is Client Credentials. A CLI with no browser shows a short code, and the user approves it on their phone or laptop. Implicit and ROPC aren't on the list. Implicit returns tokens in the URL, where they leak. ROPC means 'give the app the user's password'. That throws away MFA and SSO, and it teaches users to type their password into anything."
+    },
+    {
+      "type": "order",
+      "prompt": "Put the steps of an Authorization Code + PKCE login into the order they happen.",
+      "items": [
+        "App creates a random code_verifier and a random state value, and stores both",
+        "Browser is redirected to /authorize with the code_challenge (SHA-256 of the verifier) and the state",
+        "User signs in at Auth0's hosted login page",
+        "Auth0 redirects to the callback URL with a one-time authorisation code and the same state",
+        "App confirms the returned state matches the one it stored",
+        "App posts the code and the original code_verifier to /oauth/token",
+        "Auth0 hashes the verifier, checks it against the challenge, and returns the tokens"
+      ],
+      "explanation": "The state value guards against CSRF. Without it, an attacker could finish a login with their own code inside your session, and you would end up signed in as them. PKCE ties the code to whoever started the login. An attacker who intercepts the code doesn't have the verifier, so the code is useless to them. The real verifier never travels through the browser's address bar. Only its hash does."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review. This SPA's callback handler stores tokens as shown. Elsewhere, the app renders customer-supplied notes with dangerouslySetInnerHTML. Which concerns are valid? Select all that apply.",
+      "code": {
+        "file": "src/auth/callback.ts",
+        "lang": "ts",
+        "source": "export async function handleCallback(code: string, verifier: string) {\n  const res = await fetch(\"https://dojo.eu.auth0.com/oauth/token\", {\n    method: \"POST\",\n    headers: { \"Content-Type\": \"application/json\" },\n    body: JSON.stringify({ grant_type: \"authorization_code\", client_id: CLIENT_ID, code, code_verifier: verifier, redirect_uri: REDIRECT_URI }),\n  });\n  const tokens = await res.json();\n  localStorage.setItem(\"access_token\", tokens.access_token);\n  localStorage.setItem(\"refresh_token\", tokens.refresh_token);\n  localStorage.setItem(\"id_token\", tokens.id_token);\n}"
+      },
+      "options": [
+        "One injected script can read the refresh token and keep minting access tokens from the attacker's machine",
+        "If refresh token rotation is off, a stolen refresh token stays usable for its whole lifetime",
+        "localStorage is attached to every request, so the tokens leak to third-party CDNs",
+        "A backend-for-frontend with HttpOnly session cookies would keep the tokens out of JavaScript's reach",
+        "Switching to sessionStorage closes the XSS exposure",
+        "The ID token is the real problem here; access tokens are safe in localStorage"
+      ],
+      "answers": [
+        0,
+        1,
+        3
+      ],
+      "explanation": "The HTML rendering means XSS is a realistic risk. XSS means an attacker's script runs inside your page. Any script running on the page can read localStorage, and sessionStorage too, so switching between them changes nothing. The refresh token is the worst thing to lose, because it outlives the access token. Rotation helps here. Each refresh gives you a new refresh token, and if anyone reuses an old one, the whole set is revoked. Cookies are what get attached to requests automatically, not localStorage. The robust fix is to keep tokens on a server, the backend-for-frontend, and give the browser only an HttpOnly cookie that scripts can't read."
+    },
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Refresh token rotation with reuse detection is on, and the reuse grace window is 0. Users with two tabs open keep getting logged out after about an hour. What's most likely happening?",
+      "options": [
+        "Rotation only protects against theft across devices, so the two tabs are unrelated to the logouts",
+        "Both tabs refresh at the same moment with the same token; the second looks like reuse, so the token family is revoked",
+        "Auth0 gives both tabs the same new refresh token, and the session cookie overwrites itself",
+        "The access token expiry is shorter than the refresh token expiry, which forces a full re-login"
+      ],
+      "answer": 1,
+      "explanation": "With rotation, every refresh token works once. The access tokens expire, both tabs notice at the same moment, and both send the same refresh token. The first request succeeds. The second presents a token that has already been used. That is exactly what theft looks like, so Auth0 revokes the whole chain of tokens and both tabs lose the session. The fix is to make refreshing single-flight, so only one request happens at a time. You can share it across tabs with a lock or BroadcastChannel. Or move refreshing to a backend-for-frontend. A small reuse grace window is a reasonable safety net.",
+      "tempting": "A short access token alongside a longer refresh token is normal. That pairing is what refresh tokens exist for. It doesn't force a re-login unless the refresh itself fails."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A teammate 'fixed' the 401s from the web app with this change to the Orders API. What's the real risk of merging it?",
+      "code": {
+        "file": "src/Orders.Api/Program.cs",
+        "lang": "cs",
+        "source": "builder.Services\n    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(options =>\n    {\n        options.Authority = \"https://dojo.eu.auth0.com/\";\n        options.TokenValidationParameters = new TokenValidationParameters\n        {\n            ValidateIssuer = true,\n            ValidateAudience = false, // was rejecting tokens from the web app\n            ValidateLifetime = true,\n        };\n    });"
+      },
+      "options": [
+        "None really: the signature, issuer and expiry are still checked, so only genuine tenant tokens get in",
+        "Expired tokens will now be accepted until the signing keys rotate",
+        "The API will make an extra network call to Auth0 on every request",
+        "Any token from the tenant now works here, including ID tokens and tokens issued for other APIs"
+      ],
+      "answer": 3,
+      "explanation": "The audience check is how an API knows a token was issued for it. Turn it off, and a token minted for a low-privilege API on the same tenant opens this one too. So does an ID token copied out of the browser. You're back to a key card that opens every door in the hotel. Put ValidateAudience back, set Audience to the API identifier, and fix the client so it requests an access token for that audience.",
+      "tempting": "A valid signature and issuer prove the tenant issued the token. They don't prove the token is meant for your API. Audience is the check that does that."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Draw a Mermaid sequenceDiagram of Authorization Code + PKCE for the Next.js app with Auth0, including code_verifier/challenge and where tokens end up. Show the user, browser, Next.js server, Auth0 and the Orders API. Show where the verifier and state are created and checked, which call goes browser-to-server and which goes server-to-server, and which token the API finally receives.",
+    "starter": "sequenceDiagram\n  actor User\n  participant Browser\n  participant Next as Next.js server\n  participant Auth0\n  participant API as Orders API\n\n  User->>Browser: Clicks \"Log in\"\n  Browser->>Next: GET /auth/login\n  %% Your steps here: verifier, challenge, state, code, token exchange, session, API call",
+    "rubric": [
+      "code_verifier generated on the Next.js server; only its S256 code_challenge travels to /authorize (4)",
+      "state generated, sent to /authorize and checked on the callback before the code is used (3)",
+      "code exchanged at /oauth/token in a server-to-server call with the verifier, and Auth0 compares it to the challenge (4)",
+      "tokens stay on the Next.js server or in an encrypted HttpOnly session cookie; browser JavaScript never sees them (4)",
+      "Orders API receives an access token issued for its audience; ID token used only by Next.js to know who the user is (3)",
+      "refresh token rotation shown or noted when the access token expires (2)"
+    ],
+    "max": 20
+  }
+}

@@ -1,0 +1,117 @@
+{
+  "oneLiner": "Logging in proves who you are; authorisation asks, on every request, whether you may touch this particular row, and tenant isolation makes sure one forgotten check doesn't leak another customer's data.",
+  "onTheJob": [
+    {
+      "title": "Change the ID, read someone else's invoice",
+      "story": "A customer emails support: they changed /invoices/1042 to /invoices/1043 and saw another company's invoice. The endpoint only checks that the caller has the “billing” role. You now have a breach conversation to have, and every endpoint with an ID in its route to audit."
+    },
+    {
+      "title": "The nightly job that knows no tenant",
+      "story": "The reminder Lambda reads bookings off SQS and sends emails. It has no request and no token, so it has no tenant context. For months it quietly processed every customer's rows together. This week someone added a tenant filter and now it matches nothing, so the reminders have stopped."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**Authentication vs authorisation.**\nAuthentication answers “who are you?”. Authorisation answers “are you allowed to do *this*, to *that*?”. Auth0 does the first. It hands your API a signed token (a JWT) saying who is calling. The second is your code's job, on every request.\n\n**A claim.**\nA claim is one fact inside that token. `sub` is the user's ID. `permissions` is a list like `risks:manage`. You can add your own, such as the caller's tenant. Your API trusts claims because the signature proves Auth0 issued them. It never trusts anything the caller types into the URL or body.\n\n**A tenant.**\nA tenant is one customer company in a shared B2B app. Acme and Globex both use your system, and their rows sit in the same tables. Every row carries a `tenant_id`. Acme must never see a Globex row.\n\n**Role check vs resource check.**\nHere are three users and three risks:\n\n| user | tenant | role / permission |\n|---|---|---|\n| Asha | acme | member |\n| Ben | acme | member + `risks:manage` |\n| Cara | globex | member |\n\n| risk | tenant | owner |\n|---|---|---|\n| 1 | acme | Asha |\n| 2 | acme | Ben |\n| 3 | globex | Cara |\n\nThe rule: *edit a risk if it's in your tenant AND (you own it OR you have `risks:manage`).* Asha sends `PUT /risks/N`:\n\n| Asha edits | role check only (“is she a member?”) | resource check (the rule above) |\n|---|---|---|\n| risk 1 | allowed | allowed, she owns it |\n| risk 2 | allowed | denied, it's Ben's |\n| risk 3 | allowed | denied, it's Globex's |\n\nA role check looks at the person. A resource check looks at the person *and* the actual row they're touching. Role-only gets rows 2 and 3 wrong. And Ben, who has `risks:manage`, can edit risks 1 and 2 but never 3. A permission never crosses a tenant.\n\n**IDOR.**\nAsha changes `/risks/1` to `/risks/3` in the URL and reads Cara's risk. Nothing was hacked. The API just never asked whether risk 3 is hers. That's an IDOR (insecure direct object reference), also called broken object-level authorisation. It's number one on the OWASP API Security Top 10, because it's trivial to write and easy to miss in review."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Three ways to decide.**\n\n- **RBAC** (role-based): a user has roles, roles carry permissions. “Members can edit risks.” Easy to reason about, too blunt to say “only their own”.\n- **ABAC** (attribute-based): a rule over facts about the user, the thing and the situation. “Same tenant, and I'm the owner, and the risk isn't closed.” Flexible, but the rules live in code, so you have to test them.\n- **ReBAC** (relationship-based): access follows links between things. “Asha owns risk 1. Risk 1 sits in the Q3 register. The Audit team can view the Q3 register. Ben is in Audit.” So Ben can view risk 1 and nobody ever listed him against it.\n\nReBAC is what Google's Zanzibar paper describes, the system behind Drive-style sharing. OpenFGA is an open-source system built on the same idea. You store small facts called tuples, then ask “does this user have this relation to that object?”:\n\n| user | relation | object |\n|---|---|---|\n| asha | owner | risk:1 |\n| register:q3 | parent | risk:1 |\n| team:audit#member | viewer | register:q3 |\n| ben | member | team:audit |\n\nA check walks that graph. You write the inheritance once in a model (“a viewer of the parent is a viewer of the child”) instead of in `if` statements everywhere. In practice the three blend. Our rule from the basics is RBAC (`risks:manage`) plus ABAC (tenant, owner).\n\n**ASP.NET Core's vocabulary.**\n\n- A **requirement** is the question: “can edit a risk”.\n- A **handler** is the code that answers it. It calls `Succeed` or does nothing.\n- A **policy** is a named bundle of requirements. All of them must pass.\n\nWhen several handlers serve one requirement, any one succeeding is enough, unless a handler calls `Fail()`, which vetoes the lot. No success at all means denied. That's safe by default.\n\nA policy on the attribute, `[Authorize(Policy = \"...\")]`, runs *before* your action. It sees the user but not the risk, because you haven't loaded it yet. So it can answer role questions, not ownership ones. For those you use **resource-based authorisation**: load the object, then call `IAuthorizationService.AuthorizeAsync(User, risk, requirement)`. The handler receives the `Risk` itself. A small static class of named operations (`RiskOperations.Edit`) keeps the requirements tidy. See the code below.\n\nWhen the check fails on someone else's row, return 404, not 403. A 403 tells an attacker the ID exists.\n\n**Tenant isolation is layers, not one check.** Each layer catches what the one above it misses.\n\n1. **Token claim.** The tenant ID arrives as a custom claim in the Auth0 token, added by an Auth0 Action (a small script that runs at login). It never comes from the URL or body. Those are caller-controlled.\n2. **Tenant context.** A small service created once per request (a *scoped* service), filled in by middleware from the claim. Handlers, EF and jobs all read the tenant from it.\n3. **EF Core global query filter.** A `Where` that EF adds to every query on an entity automatically. Nobody can forget it, because nobody writes it. Raw SQL, Dapper and `IgnoreQueryFilters()` skip it. EF Core 10 lets you *name* filters, so you can switch off soft-delete without also switching off tenancy.\n4. **Postgres row-level security (RLS).** The database itself hides rows that don't match a policy, whatever the app asks for. It's your last wall. If someone writes raw SQL with no tenant condition, Postgres still filters it.\n\nThe handler sits on top of those four and checks the object itself: same tenant, and owner or manager. Its tenant check is redundant with the filter. That's deliberate. It's cheap, and you want two independent checks.\n\n**Fail closed.** In the app, no tenant in context means throw. Never “return everything”. In RLS, an unset tenant setting gives NULL. Comparing to NULL is “don't know”, and a policy throws away anything that isn't a clear yes. So the table shows no rows.\n\n**Background jobs have no request.** An SQS consumer, a Lambda, a Step Functions task: none has an HTTP request or a token, so layers 1 and 2 start empty. Carry the tenant in the message (`tenantId` in the SQS body). The worker opens a fresh scope, sets the tenant context, and only then touches the database. If the field is missing, send the message to the dead-letter queue (the parking queue for messages that keep failing). Never fall back to “all tenants”. A job that genuinely sweeps everyone, like nightly billing, loops over tenant IDs and sets the context for each.\n\n**Pool, bridge, silo.** How much do tenants share?\n\n| model | what's shared | the wall between tenants | cost |\n|---|---|---|---|\n| pool | one database, same tables, a `tenant_id` column | filters + RLS | cheapest, one migration |\n| bridge | one database, one schema per tenant | schema permissions | migrations run N times |\n| silo | a database (or whole stack) per tenant | separate infrastructure | most expensive, N things to run |\n\n(AWS's SaaS guidance uses these words for whole stacks, not only databases. Same idea.)\n\nPool needs all four layers. Silo makes the wall physical, so a missing `WHERE` can't cross tenants. But silo doesn't fix IDOR *inside* a tenant: Asha can still read Ben's risk. The resource check stays, whichever model you pick."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that say “add this”**\n\n- Any route with an ID in it. Each one needs a resource-based check, or a query that can't return foreign rows. Grep for `{id}` in your routes and read each body.\n- The same permission `if` copied across services. Time for named policies and handlers in one place.\n- More than one thing reads the database: the API, Lambdas, reporting, a BI tool. Add RLS. A filter in the API can't protect a path that doesn't go through the API.\n- Product asks for “share this with a team”, “folders inherit access”, “who can see this?”. That's ReBAC territory.\n- Enterprise customers asking for their own database. That's a silo tier.\n\n**The simpler thing that is often enough**\n\nOne role claim, a tenant filter, and an owner check in a handler. That covers most B2B apps for years. OpenFGA is another service to deploy, model, and keep in sync with your data. Don't adopt it for three roles.\n\n**What seniors argue about**\n\n- **RLS or just filters?** RLS is a real safety net. It also costs you: harder debugging, a `set_config` on every transaction, a migrations role that bypasses it, and occasional odd query plans. Many teams start with filters and add RLS to the sensitive tables.\n- **Permissions in the token or looked up?** In the token is fast but stale. Revoke a permission and it holds until the token expires. Keep tokens short-lived, or look up the sensitive permissions.\n- **404 or 403?** 404 hides existence. 403 is friendlier to honest users and to support. For cross-tenant access, most teams pick 404.\n- **Pool or silo?** Cost against blast radius. Pool by default, silo for the customers who pay for it."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A bookings platform for clinics. A pen tester logs in as a receptionist at Clinic A, opens `/bookings/8841`, changes it to `/bookings/8842`, and gets Clinic B's patient name and phone number. The controller had `[Authorize(Roles = \"receptionist\")]` and `db.Bookings.FindAsync(id)`. The role was checked. The owner never was.\n\nThe first fix is on that endpoint: load through a tenant-scoped query, then call the resource-based handler. Cross-tenant IDs now return 404.\n\nBut the pen test reported one endpoint, and the real finding is the pattern. So the team audits every route that takes an ID. Forty-one of them. They find six more with the same hole. Rather than patch six, they put the tenant in a global query filter on every tenant-owned entity. A forgotten `Where` stops being possible.\n\nThen they add RLS to the bookings, patients and invoices tables. The reporting Lambda is the reason. It uses Dapper, which the EF filter never touches. With RLS, it has to set the tenant for its transaction or it sees nothing.\n\nThat Lambda is also where the second bug shows up. The nightly reminder worker reads SQS and sends SMS messages. It ran with no tenant context, back when nothing needed one, so it just processed every clinic together. With the filter on, it fails loudly. The fix is `tenantId` in the message body, one scope per message, and dead-lettering anything without it.\n\nTo keep it fixed, they add one CI test. It spins up two tenants, seeds a booking for each, and calls every route as tenant A with tenant B's IDs. Anything that isn't a 404 fails the build. New routes are covered automatically, because the test walks the route table instead of listing endpoints by hand."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Checking the role but not the resource.** `[Authorize(Roles = ...)]` says “you may use this kind of endpoint”, not “this row is yours”. Every endpoint with an ID needs the second check.\n- **Jobs with no tenant context.** SQS consumers, Lambdas and Step Functions tasks carry no token. Put `tenantId` in the message, set the context per message, and fail closed when it's missing.\n- **Taking the tenant from the request.** A `tenantId` in the route, header or body is caller input. Read it from the verified token only.\n- **`IgnoreQueryFilters()` as a quick fix.** One call and the wall is gone. Review every use. With EF Core 10 named filters, ignore only the one you mean.\n- **Raw SQL and Dapper skip EF filters.** That's the gap RLS closes.\n- **Believing GUIDs fix IDOR.** Unguessable IDs make the hole harder to find. They don't make it checked. IDs leak through logs, emails and shared links.\n- **RLS that's quietly bypassed.** Superusers and roles with `BYPASSRLS` skip policies, and so does the table owner unless you use `FORCE ROW LEVEL SECURITY`. Connect the app as a plain role.\n- **Session-level tenant settings on pooled connections.** `set_config(..., false)` outlives the request and leaks to the next caller on that connection. Use the transaction-local form (`true`).\n- **Caches without the tenant in the key.** `risk:3` cached for Acme gets served to Globex.\n- **403 on foreign rows.** It confirms the ID exists. Return 404.\n- **`sub` renamed by the framework.** ASP.NET Core can remap inbound claims, so `FindFirstValue(\"sub\")` returns null and every owner check silently fails. Set `MapInboundClaims = false` and test the handler with a real token shape."
+    }
+  ],
+  "code": [
+    {
+      "file": "RisksController.cs",
+      "lang": "cs",
+      "caption": "before: a role check, then straight to the row",
+      "source": "[HttpPut(\"{id:guid}\")]\n[Authorize(Roles = \"member\")]\npublic async Task<IActionResult> Update(Guid id, UpdateRisk dto)\n{\n    var risk = await db.Risks.SingleOrDefaultAsync(r => r.Id == id);\n    if (risk is null) return NotFound();\n\n    risk.Title = dto.Title;\n    await db.SaveChangesAsync();\n    return NoContent();\n}",
+      "bad": [
+        2,
+        5
+      ],
+      "good": []
+    },
+    {
+      "file": "RisksController.cs",
+      "lang": "cs",
+      "caption": "after: load, ask the resource-based question, deny as “not found”",
+      "source": "[HttpPut(\"{id:guid}\")]\n[Authorize]\npublic async Task<IActionResult> Update(Guid id, UpdateRisk dto)\n{\n    var risk = await db.Risks.SingleOrDefaultAsync(r => r.Id == id);\n    if (risk is null) return NotFound();\n\n    var result = await authz.AuthorizeAsync(User, risk, RiskOperations.Edit);\n    if (!result.Succeeded) return NotFound();\n\n    risk.Title = dto.Title;\n    await db.SaveChangesAsync();\n    return NoContent();\n}",
+      "bad": [],
+      "good": [
+        8,
+        9
+      ]
+    },
+    {
+      "file": "RiskEditHandler.cs",
+      "lang": "cs",
+      "caption": "handler: same tenant AND (owner OR risks:manage). Needs MapInboundClaims = false so “sub” stays “sub”",
+      "source": "public sealed class RiskEditHandler(ITenantContext tenant)\n    : AuthorizationHandler<OperationAuthorizationRequirement, Risk>\n{\n    protected override Task HandleRequirementAsync(\n        AuthorizationHandlerContext ctx, OperationAuthorizationRequirement req, Risk risk)\n    {\n        if (req.Name != \"Edit\" || risk.TenantId != tenant.Require())\n            return Task.CompletedTask;   // no Succeed() means denied\n\n        var userId = ctx.User.FindFirstValue(\"sub\");\n        var canManage = ctx.User.HasClaim(\"permissions\", \"risks:manage\");\n        if (risk.OwnerId == userId || canManage) ctx.Succeed(req);\n        return Task.CompletedTask;\n    }\n}",
+      "bad": [],
+      "good": [
+        7,
+        12
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "tenant context: filled from the verified token and nothing else",
+      "source": "app.UseAuthentication();\napp.Use(async (http, next) =>\n{\n    var tenant = http.RequestServices.GetRequiredService<TenantContext>();\n    var claim = http.User.FindFirstValue(\"https://app.example.com/tenant_id\");\n    if (Guid.TryParse(claim, out var id)) tenant.Set(id);\n    await next();\n});\napp.UseAuthorization();",
+      "bad": [],
+      "good": [
+        5,
+        6
+      ]
+    },
+    {
+      "file": "AppDbContext.cs",
+      "lang": "cs",
+      "caption": "EF global filters: every Risk query gets the tenant condition automatically",
+      "source": "public sealed class AppDbContext(DbContextOptions<AppDbContext> options, ITenantContext tenant)\n    : DbContext(options)\n{\n    private Guid TenantId => tenant.Require();   // read per query, throws if unset\n\n    protected override void OnModelCreating(ModelBuilder b)\n    {\n        b.Entity<Risk>().HasQueryFilter(\"Tenant\", r => r.TenantId == TenantId);\n        b.Entity<Risk>().HasQueryFilter(\"SoftDelete\", r => !r.IsDeleted);\n    }\n}",
+      "bad": [],
+      "good": [
+        4,
+        8
+      ]
+    },
+    {
+      "file": "rls.sql",
+      "lang": "sql",
+      "caption": "Postgres RLS: rows are filtered even when the app forgets, and an unset tenant sees nothing",
+      "source": "ALTER TABLE risks ENABLE ROW LEVEL SECURITY;\nALTER TABLE risks FORCE ROW LEVEL SECURITY;   -- applies to the table owner too\n\nCREATE POLICY tenant_isolation ON risks\n    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)\n    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);\n\n-- the app runs this at the start of each transaction (true = transaction-local)\nSELECT set_config('app.tenant_id', '6f1c2d6e-3b1a-4c55-9a52-0d6f7f0c9a11', true);",
+      "bad": [],
+      "good": [
+        2,
+        5,
+        6,
+        9
+      ]
+    },
+    {
+      "file": "RiskAuthorisationTests.cs",
+      "lang": "cs",
+      "caption": "IDOR test: tenant A pokes tenant B's ID and must get 404 with nothing changed",
+      "source": "[Fact]\npublic async Task Editing_another_tenants_risk_is_not_found_and_changes_nothing()\n{\n    var foreign = await seed.RiskAsync(Tenants.Globex, ownerId: \"cara\", title: \"Original\");\n    var client = factory.ClientFor(Tenants.Acme, userId: \"asha\");\n\n    var response = await client.PutAsJsonAsync($\"/risks/{foreign.Id}\", new { Title = \"Changed\" });\n\n    Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);\n    Assert.Equal(\"Original\", await seed.TitleAsync(foreign.Id));\n}",
+      "bad": [],
+      "good": [
+        9,
+        10
+      ]
+    }
+  ],
+  "soundbite": "I'd fix it at the object: load the row through a tenant-scoped query, run a resource-based authorisation check, take the tenant from the token and never from the URL, and back it with Postgres row-level security so one missed check isn't a breach. To stop it coming back, I'd add a CI test that calls every route as tenant A with tenant B's IDs and fails on anything but a 404, and make background jobs carry and set a tenant or refuse to run."
+}

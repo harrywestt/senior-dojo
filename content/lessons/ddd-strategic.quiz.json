@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Rogue Ambassador",
+    "taunt": "One word, one meaning, one model for every country. Who needs translators at the border?"
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Identity added a \"Suspended\" status for accounts locked after failed logins. The next morning, Billing had skipped invoicing 300 customers. Which fix stops this kind of incident happening again?",
+      "code": {
+        "file": "Shared/Account.cs",
+        "lang": "cs",
+        "source": "// Referenced by Identity, Billing and Support\npublic class Account\n{\n    public Guid Id { get; set; }\n    public string Email { get; set; } = \"\";\n    public string Status { get; set; } = \"Active\"; // Identity: may this user log in?\n    public decimal Balance { get; set; }           // Billing\n    public string? Tier { get; set; }              // Support SLA tier\n}\n\n// Billing/InvoiceRunner.cs\nvar due = accounts.Where(a => a.Status == \"Active\" && a.Balance > 0);"
+      },
+      "options": [
+        "Add \"Suspended\" to Billing's filter and add a unit test covering every status value",
+        "Make Status an enum in the shared library, so any new value breaks the build for all teams",
+        "Give each context its own model (Identity's login account, Billing's billing account) linked by id",
+        "Make one team own the shared Account class and require their review on every change"
+      ],
+      "answer": 2,
+      "explanation": "\"Status\" means \"may this person log in?\" to Identity. To Billing it means \"should we invoice them?\". These are two different questions that happen to share a word and a column. When each context owns its own model, Identity can lock logins without changing who Billing invoices. If Billing needs to react, it listens for an event like AccountLocked and decides what that means for billing. That is a bounded context: a boundary inside which each word has exactly one meaning.",
+      "tempting": "Patching the filter fixes today's bug. But the next new status will break Billing again, because two meanings still share one field. You have treated the symptom and left the coupling in place."
+    },
+    {
+      "type": "multi",
+      "prompt": "A pull request titled \"Single source of truth for Customer\" adds this class and maps it in three DbContexts. Which review comments are worth raising? Select all that apply.",
+      "code": {
+        "file": "Shared.Domain/Customer.cs",
+        "lang": "cs",
+        "source": "public class Customer\n{\n    public Guid Id { get; init; }\n    public string LegalName { get; set; } = \"\";    // Billing\n    public string DisplayName { get; set; } = \"\";  // Ordering\n    public string? VatNumber { get; set; }         // Billing\n    public string? DeliveryNotes { get; set; }     // Ordering\n    public int OpenTickets { get; set; }           // Support\n    public CustomerStatus Status { get; set; }     // everyone\n}\n// DbSet<Customer> registered in OrderingDb, BillingDb and SupportDb"
+      },
+      "options": [
+        "Any change to this class now needs all three teams to agree before anyone can ship",
+        "One Status field forces a single meaning onto something each team understands differently",
+        "Split it into CustomerBilling and CustomerOrdering tables by column, and the problem goes away",
+        "Three DbContexts mapping one table means one team's migration can break the other two",
+        "It's worth it: a single model avoids storing customer data twice",
+        "VatNumber should be non-nullable, because every customer has one"
+      ],
+      "answers": [
+        0,
+        1,
+        3
+      ],
+      "explanation": "This is the \"one canonical model for the company\" trap. It looks tidy, but it welds three teams together. Every change needs everyone's agreement. Shared words like Status get forced into one meaning. Shared tables mean one team's migration can break another team's code. Splitting by column is the second pitfall: it draws boundaries around tables instead of around language. Duplicating some data across contexts is normal and cheap. Coupling every team to every other team is not. The VatNumber point is wrong on the facts (many customers have no VAT number) and beside the point anyway."
+    },
+    {
+      "type": "spot",
+      "prompt": "The EHR vendor (the hospital's electronic health record system) renamed fields in its v3 API. The Appointment aggregate and 14 of its tests had to change. Click the line where the vendor's model leaks into your domain.",
+      "code": {
+        "file": "Scheduling/BookAppointmentHandler.cs",
+        "lang": "cs",
+        "source": "public sealed class BookAppointmentHandler(IEhrClient ehr, SchedulingDb db)\n{\n    public async Task Handle(BookAppointment cmd, CancellationToken ct)\n    {\n        EhrPatientDto patient = await ehr.GetPatientAsync(cmd.Mrn, ct);\n        var slot = await db.Slots.SingleAsync(s => s.Id == cmd.SlotId, ct);\n\n        var appt = Appointment.Book(slot, patient, cmd.Reason);\n        db.Appointments.Add(appt);\n        await db.SaveChangesAsync(ct);\n    }\n}"
+      },
+      "answerLine": 8,
+      "explanation": "Fetching the vendor DTO on line 5 is fine. The damage happens on line 8, where the raw EhrPatientDto goes straight into your Appointment aggregate. From that point, the vendor's naming and structure are part of your domain, so every change they make becomes a change you have to make. The fix is a thin translator at the edge, e.g. an EhrPatientTranslator that turns EhrPatientDto into Scheduling's own Patient value. Then only that translator changes when the vendor does. (That translator is an anti-corruption layer.)"
+    },
+    {
+      "type": "order",
+      "prompt": "You're running an event storming workshop to find the boundaries in a growing bookings product. Put these steps in the order you'd do them.",
+      "items": [
+        "Get domain experts and engineers in one room with a long empty wall",
+        "Stick up domain events in past tense (\"Booking Confirmed\") and sort them along a timeline",
+        "Add the commands, people and policies that cause each event",
+        "Mark hotspots where people argue, disagree or use one word in two ways",
+        "Group events into clusters where the language and the people involved change",
+        "Name each cluster as a candidate context and sketch how they talk to each other"
+      ],
+      "explanation": "Start with what happens, not with structure. Domain events come first because everyone can agree on facts like \"Payment Taken\". Causes come next. The arguments are the useful part: when people fight over what \"booking\" means, that's usually a boundary. You only draw contexts once the clusters are visible. Drawing boxes first just reproduces your current database. (This exercise is event storming, used here for discovery.)"
+    },
+    {
+      "type": "match",
+      "prompt": "Match each integration situation to the context-map relationship you'd choose.",
+      "pairs": [
+        {
+          "left": "A big payments provider's API is fixed, you have no leverage, and its model is good enough to use as-is",
+          "right": "Conformist"
+        },
+        {
+          "left": "A legacy CRM's model is a mess, and you won't let its terms into your Booking code",
+          "right": "Anti-corruption layer"
+        },
+        {
+          "left": "Ten internal teams need patient data, so you publish one versioned API and event schema for all of them",
+          "right": "Open host service with a published language"
+        },
+        {
+          "left": "Ordering needs a new field from Inventory, and Inventory plans it into their sprint with an agreed contract",
+          "right": "Customer–supplier"
+        }
+      ],
+      "explanation": "Read these by power and by what the other side's model is like. No leverage and an acceptable model: just adopt it (conformist). It costs the least. No leverage and a bad model: put a translator in front of it (anti-corruption layer). Many consumers: give them one well-documented, versioned interface instead of a custom feed each (open host service, using a published language). Two internal teams where the downstream one's needs actually shape the upstream team's backlog: customer–supplier. Upstream means the side whose model flows out; downstream means the side that consumes it."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "You're building a hospital appointments product with four senior engineers. Clinics choose you because you fit appointments around rotas, rooms and equipment better than anyone else. Where do they go?",
+      "options": [
+        "Build an in-house notification service with SMS templates, retries and delivery tracking",
+        "Write custom login and MFA so patient identity is fully under your control",
+        "Build reporting first, because every stakeholder is asking for dashboards",
+        "Put them on scheduling; buy auth and notifications off the shelf; keep billing simple and solid"
+      ],
+      "answer": 3,
+      "explanation": "Scheduling is why customers pay you, so it gets your best people and your richest model. Billing matters but doesn't set you apart, so it should be correct and boring. Auth and notifications are problems every company has, and Auth0 or an SMS provider already solves them well. (These are core, supporting and generic subdomains.) Senior time spent rebuilding generic parts is time taken away from the one thing competitors can't copy.",
+      "tempting": "Reporting feels urgent because people ask for it loudly. But dashboards read from the other contexts. If you build them first, they freeze a model of scheduling you haven't worked out yet."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Draw a Mermaid context map for a hospital appointments product with six contexts: Scheduling, Patients, Clinicians, Billing, Notifications and Reporting. On each node, add a short note saying what \"patient\" or \"appointment\" means in that context. Label every edge with its relationship type and direction (U = upstream, D = downstream). Use at least these: customer–supplier, anti-corruption layer (ACL), conformist, shared kernel and open host service. Add a one-line %% comment on any choice that isn't obvious.",
+    "starter": "flowchart LR\n  %% Label edges like:  A -- \"customer-supplier (U→D)\" --> B\n  %% Arrows point from upstream (U) to downstream (D)\n  Scheduling[\"Scheduling<br/>appointment = a booked slot\"]\n  Patients[\"Patients<br/>patient = ?\"]\n  Clinicians[\"Clinicians<br/>?\"]\n  Billing[\"Billing<br/>?\"]\n  Notifications[\"Notifications<br/>?\"]\n  Reporting[\"Reporting<br/>?\"]\n\n  Patients -- \"? (U→D)\" --> Scheduling",
+    "rubric": [
+      "Six contexts, each with a note showing how a shared word means something different inside it (4)",
+      "Every edge is labelled with a relationship type and an upstream/downstream direction (4)",
+      "An ACL sits where a context consumes a model it shouldn't adopt, e.g. Billing translating appointments into chargeable items (3)",
+      "Conformist is used on purpose where the downstream side has no leverage and the upstream model is acceptable, e.g. Reporting (3)",
+      "Open host service sits on a context many others read from, e.g. Patients, with a versioned contract (3)",
+      "Any shared kernel is small and justified (e.g. a ClinicianId or time-slot type), or deliberately avoided with a stated reason (3)"
+    ],
+    "max": 20
+  }
+}

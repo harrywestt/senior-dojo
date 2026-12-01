@@ -1,0 +1,968 @@
+<style>
+  html, body { margin:0; background:#0a0a12; }
+  .cv { background:#0a0a12; padding: 24px; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; color:#e9ebf3; display:flex; flex-direction:column; gap: 20px; }
+  .cv h2 { margin: 0 0 4px; font: 800 13px "Segoe UI"; letter-spacing: 3px; text-transform: uppercase; color:#9fb6d9; }
+  .cv .sub { color:#9aa3bd; font-size: 13px; margin-bottom: 12px; }
+  .panel { background: rgba(15,17,30,.9); border: 1px solid rgba(255,255,255,.1); border-radius: 12px; padding: 18px 20px; }
+  .grid { display:grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(350px, 1fr)); }
+  .grid.min { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+  .stagecard { background: radial-gradient(ellipse at 50% 85%, rgba(255,154,90,.10), transparent 60%), linear-gradient(#171a2c, #0f1120); border-radius: 10px; padding: 10px 14px 10px; text-align:center; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+  .stagecard { min-width: 0; }
+  .stagecard img { image-rendering: pixelated; display:block; margin: 0 auto 6px; max-width: 100%; height: auto; }
+  .stagecard b { display:block; font-size: 13px; } .stagecard span { font-size: 11px; color:#9aa3bd; }
+</style>
+<div class="cv">
+  <div class="panel"><h2>Bosses · one per world</h2><div class="sub">Style C shadow silhouette. Each boss idles, then plays its signature attack every few seconds.</div><div class="grid" id="bosses"></div></div>
+  <div class="panel"><h2>Minions · one per world</h2><div class="sub">Smaller creatures for the normal stages.</div><div class="grid min" id="minions"></div></div>
+</div>
+<script>
+// ---------------- pixel pipeline (from characters-v2-sketch.html) ----------------
+const hex = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+const OUT = hex('#07060d');
+const SHADOW = { ramp: ['#07070d', '#0f0f1a', '#191928', '#262638'], rim: '#ff9a5a', keep: ['#e0a030', '#ffe08a', '#9a5a10', '#c46a10', '#ffb347', '#fff0b0', '#c79f4a', '#f0d27a', '#7a5a1a', '#8fe3df', '#2c8a7e', '#ffffff', '#b9fff8', '#d9516a', '#f28aa0', '#8e2a45', '#c2463f', '#e6f4ff'] };
+function pixelize(w, h, draw, palette, thick = true, shade = null) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  draw(ctx);
+  const img = ctx.getImageData(0, 0, w, h), d = img.data, P = palette.map(hex);
+  const solid = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const a = d[i * 4 + 3];
+    if (a < 120) { d[i * 4 + 3] = 0; continue; }
+    let best = 0, bd = 1e9; for (let k = 0; k < P.length; k++) { const dr = d[i * 4] - P[k][0], dg = d[i * 4 + 1] - P[k][1], db = d[i * 4 + 2] - P[k][2]; const dist = dr * dr * .3 + dg * dg * .59 + db * db * .11; if (dist < bd) { bd = dist; best = k; } }
+    d[i * 4] = P[best][0]; d[i * 4 + 1] = P[best][1]; d[i * 4 + 2] = P[best][2]; d[i * 4 + 3] = 255; solid[i] = 1;
+  }
+  if (shade) {
+    const keep = new Set(shade.keep), R = shade.ramp.map(hex), RIM = hex(shade.rim);
+    const key = i => '#' + [d[i * 4], d[i * 4 + 1], d[i * 4 + 2]].map(v => v.toString(16).padStart(2, '0')).join('');
+    const kept = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) { if (!solid[i]) continue; if (keep.has(key(i))) { kept[i] = 1; continue; } const lum = d[i * 4] * .3 + d[i * 4 + 1] * .59 + d[i * 4 + 2] * .11; const c = R[lum > 170 ? 3 : lum > 110 ? 2 : lum > 60 ? 1 : 0]; d[i * 4] = c[0]; d[i * 4 + 1] = c[1]; d[i * 4 + 2] = c[2]; }
+    for (let y = 1; y < h; y++) for (let x = 1; x < w; x++) { const i = y * w + x; if (solid[i] && !kept[i] && (!solid[i - 1] || !solid[i - w])) { d[i * 4] = RIM[0]; d[i * 4 + 1] = RIM[1]; d[i * 4 + 2] = RIM[2]; } }
+  }
+  const mark = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x; if (solid[i]) continue; if ((x > 0 && solid[i - 1]) || (x < w - 1 && solid[i + 1]) || (y > 0 && solid[i - w]) || (y < h - 1 && solid[i + w])) mark[i] = 1; }
+  if (thick) for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x; if (solid[i] || mark[i]) continue; if ((x > 0 && mark[i - 1] === 1) || (y < h - 1 && mark[i + w] === 1)) mark[i] = 2; }
+  for (let i = 0; i < w * h; i++) if (mark[i]) { d[i * 4] = OUT[0]; d[i * 4 + 1] = OUT[1]; d[i * 4 + 2] = OUT[2]; d[i * 4 + 3] = 255; }
+  ctx.putImageData(img, 0, 0);
+  return c.toDataURL();
+}
+function shapeShaded(ctx, path, [shade, base, light], hl = true) {
+  ctx.fillStyle = shade; ctx.fill(path);
+  ctx.save(); ctx.clip(path); ctx.translate(-1.1, -1.1); ctx.fillStyle = base; ctx.fill(path); ctx.restore();
+  if (hl && light) { ctx.save(); ctx.clip(path); ctx.strokeStyle = light; ctx.lineWidth = 1; ctx.translate(.6, .6); ctx.stroke(path); ctx.restore(); }
+}
+const ellipse = (cx, cy, rx, ry, rot = 0) => { const p = new Path2D(); p.ellipse(cx, cy, rx, ry, rot, 0, Math.PI * 2); return p; };
+function limb(ctx, pts, w, [shade, base, light]) {
+  const line = (col, width, ox = 0, oy = 0) => { ctx.strokeStyle = col; ctx.lineWidth = width; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x + ox, y + oy) : ctx.moveTo(x + ox, y + oy)); ctx.stroke(); };
+  line(shade, w); line(base, w - 1.3, -.55, -.55); if (light) line(light, 1, -1.1, -1.2);
+}
+const rot = (x, y, a) => [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1]];
+
+// ---------------- shared helpers for this sketch ----------------
+const TAU = Math.PI * 2;
+const DK = ['#101018', '#1e1e2e', '#4a4a62'], MD = ['#1e1e2e', '#4a4a62', '#80809c'], LT = ['#4a4a62', '#80809c', '#bcbcd4'];
+const BASEP = [...DK, ...MD, ...LT, '#0b0b12', '#2e2e44', '#bcbcd4', '#e0e0f0'];
+const FIRE = ['#c46a10', '#ff7a1a', '#ffd23a', '#fff0b0'], GREEN = ['#2f7a2a', '#7bd24a', '#c8ff8a'], TEAL = ['#2c8a7e', '#8fe3df', '#b9fff8'], PURP = ['#5a2aaa', '#9a5aff', '#d9b0ff'], RED = ['#c2463f', '#ff5a3a', '#ffd0b0'], AMB = ['#c46a10', '#ffb347', '#fff0b0'], YEL = ['#c79a1a', '#ffe45a', '#ffffff'], ICEK = ['#a8d6f2', '#e6f4ff', '#b9fff8'], SANDK = ['#c79f4a', '#e8c36a', '#fff0b0'];
+const lerp = (a, b, t) => a + (b - a) * t, lerp2 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t)];
+const ease = t => t * t * (3 - 2 * t);
+const poly = pts => { const p = new Path2D(); pts.forEach(([x, y], i) => i ? p.lineTo(x, y) : p.moveTo(x, y)); p.closePath(); return p; };
+const sh = (ctx, pts, r, hl = true) => shapeShaded(ctx, poly(pts), r, hl);
+const el = (ctx, x, y, rx, ry, r, a = 0, hl = true) => shapeShaded(ctx, ellipse(x, y, rx, ry, a), r, hl);
+const bez = (a, b, c, d, n = 12) => Array.from({ length: n + 1 }, (_, i) => { const t = i / n, u = 1 - t; return [u * u * u * a[0] + 3 * u * u * t * b[0] + 3 * u * t * t * c[0] + t * t * t * d[0], u * u * u * a[1] + 3 * u * u * t * b[1] + 3 * u * t * t * c[1] + t * t * t * d[1]]; });
+function taper(ctx, pts, w0, w1, [s, b, l]) {
+  const n = pts.length - 1, W = i => Math.max(1, w0 + (w1 - w0) * i / Math.max(1, n - 1));
+  const pass = (col, dw, ox, oy, fixed) => { ctx.strokeStyle = col; ctx.lineCap = 'round'; for (let i = 0; i < n; i++) { ctx.lineWidth = fixed || Math.max(.9, W(i) + dw); ctx.beginPath(); ctx.moveTo(pts[i][0] + ox, pts[i][1] + oy); ctx.lineTo(pts[i + 1][0] + ox, pts[i + 1][1] + oy); ctx.stroke(); } };
+  pass(s, 0, 0, 0); pass(b, -1.3, -.5, -.5); if (l && w0 > 3) pass(l, 0, -1, -1.1, 1);
+}
+const eyeG = (ctx, x, y, w, h, [c, e, core], slant = 0) => { ctx.fillStyle = c; ctx.fillRect(x - .6, y - .6, w + 1.2, h + 1.2); ctx.fillStyle = e; ctx.fillRect(x, y, w, h); ctx.fillStyle = core; ctx.fillRect(x + w * .25, y + h * .2, Math.max(1, w * .5), Math.max(1, h * .5)); };
+const orb = (ctx, x, y, r, [c, e, core]) => { ctx.fillStyle = c; ctx.fill(ellipse(x, y, r + 1, r + 1)); ctx.fillStyle = e; ctx.fill(ellipse(x, y, r, r)); ctx.fillStyle = core; ctx.fill(ellipse(x - r * .2, y - r * .2, r * .5, r * .5)); };
+const spike = (ctx, x, y, dx, dy, w, r) => { const nx = -dy, ny = dx, l = Math.hypot(nx, ny) || 1; sh(ctx, [[x + nx / l * w, y + ny / l * w], [x + dx, y + dy], [x - nx / l * w, y - ny / l * w]], r, false); };
+function batWing(ctx, S, wrist, tips, mem, bone, sag = 3) {
+  const m = new Path2D(); m.moveTo(...S); m.lineTo(...wrist); tips.forEach((t, i) => { const pr = i ? tips[i - 1] : wrist; m.quadraticCurveTo((pr[0] + t[0]) / 2 + (S[0] - t[0]) * .12, (pr[1] + t[1]) / 2 + sag, t[0], t[1]); }); m.lineTo(S[0] + (tips[tips.length - 1][0] - S[0]) * .25, S[1] + 8); m.closePath();
+  shapeShaded(ctx, m, mem, false);
+  tips.forEach(t => taper(ctx, [wrist, t], 2.4, 1.2, bone)); taper(ctx, [S, wrist], 4.4, 3, bone);
+}
+function head3(ctx, x, y, a, s, open, R, V = {}) { // dragon-like head facing left in local space
+  ctx.save(); ctx.translate(x, y); ctx.rotate(a); ctx.scale(s, s);
+  if (V.frill) for (let k = 0; k < 4; k++) spike(ctx, 5, -3 + k * 2.4, 11 + k * 1, -7 + k * 4.5, 1.6, V.frillR || LT);
+  sh(ctx, [[5, 3], [-13, 3 + open], [-12, 5.5 + open], [5, 7.5]], R);
+  sh(ctx, [[7, -5], [0, -8], [-9, -4], [-16, -.5], [-15, 2.5], [-3, 3.2], [7, 4]], R);
+  ctx.fillStyle = '#e0e0f0'; for (let k = 0; k < 4; k++) ctx.fillRect(-13 + k * 3.2, 2.6, .9, 1.6 + open * .2);
+  if (V.horn) { taper(ctx, [[3, -6], [9, -12], [15, -13]], 3.2, 1.2, LT); }
+  eyeG(ctx, -5.5, -3.8, 3.4, 1.6, V.eye || RED);
+  ctx.restore();
+}
+
+// ---------------- the Bog King (frog) — copied verbatim from the approved sketch ----------------
+const GOLD = ['#7a5a1a', '#c79f4a', '#f0d27a'];
+const FROG = { skin: ['#244a22', '#4f8a3a', '#7cb85a'], belly: ['#a89a58', '#d8d08a', '#f2ecc0'], cape: ['#1e1230', '#432a6a', '#6a4a9c'], gold: GOLD, eye: ['#c46a10', '#ffb347', '#fff0b0'], mouth: '#3a0f17', tongue: ['#8e2a45', '#d9516a', '#f28aa0'] };
+const frogPalette = [...FROG.skin, ...FROG.belly, ...FROG.cape, ...GOLD, ...FROG.eye, FROG.mouth, ...FROG.tongue, '#0d0f17', '#ffffff', '#8fe3df', '#2c8a7e'];
+function drawFrog(ctx, { f, attack }) {
+  const p = f * Math.PI * 2, breath = (Math.sin(p) + 1) / 2;
+  const cx = 40, by = 64;
+  const cape = new Path2D(); cape.moveTo(22, 30); cape.quadraticCurveTo(40, 22, 58, 30); cape.lineTo(66, by - 2); cape.quadraticCurveTo(40, by + 2, 14, by - 2); cape.closePath(); shapeShaded(ctx, cape, FROG.cape);
+  ctx.fillStyle = GOLD[1]; ctx.fillRect(15, by - 4, 50, 1.4);
+  shapeShaded(ctx, ellipse(cx - 18, by - 10, 11, 9), FROG.skin); shapeShaded(ctx, ellipse(cx + 18, by - 10, 11, 9), FROG.skin);
+  shapeShaded(ctx, ellipse(cx, by - 22, 23, 19 - breath * .6), FROG.skin);
+  shapeShaded(ctx, ellipse(cx, by - 16, 15, 11), FROG.belly);
+  shapeShaded(ctx, ellipse(cx, by - 27, 9 + breath * 2.5, 4.5 + breath * 2.2), FROG.belly);
+  shapeShaded(ctx, ellipse(cx, by - 35, 21, 11), FROG.skin);
+  [[-12, -40], [9, -42], [15, -30], [-17, -26], [3, -46], [-6, -22]].forEach(([dx, dy]) => { ctx.fillStyle = FROG.skin[0]; ctx.fill(ellipse(cx + dx, by + dy, 1.2, .9)); ctx.fillStyle = FROG.skin[2]; ctx.fillRect(cx + dx - .8, by + dy - 1, .8, .6); });
+  const blink = f > .86 && f < .96;
+  for (const s of [-1, 1]) {
+    const ex = cx + s * 12, ey = by - 45;
+    shapeShaded(ctx, ellipse(ex, ey, 6.4, 6), FROG.skin);
+    ctx.fillStyle = FROG.eye[1]; ctx.fill(ellipse(ex, ey + .6, 4.4, 4.2));
+    ctx.fillStyle = FROG.eye[0]; ctx.fill(ellipse(ex + .8, ey + 1.6, 3.2, 3));
+    ctx.fillStyle = '#0d0f17'; ctx.fillRect(ex - .6, ey - 2.6, 1.4, 6.2);
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(ex - 2.4, ey - 1.8, 1.2, 1.2);
+    const lid = new Path2D(); lid.moveTo(ex - 6.6, ey - (s < 0 ? 5 : 1.5)); lid.lineTo(ex + 6.6, ey - (s < 0 ? 1.5 : 5)); lid.lineTo(ex + 6.6, ey - 7); lid.lineTo(ex - 6.6, ey - 7); lid.closePath();
+    ctx.save(); ctx.clip(ellipse(ex, ey, 6.4, 6)); ctx.fillStyle = FROG.skin[1]; ctx.fill(lid); if (blink) { ctx.fillStyle = FROG.skin[1]; ctx.fill(ellipse(ex, ey, 6.4, 6)); } ctx.restore();
+    ctx.strokeStyle = FROG.skin[0]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(ex - 6, ey - (s < 0 ? 4.6 : 1.3)); ctx.lineTo(ex + 6, ey - (s < 0 ? 1.3 : 4.6)); ctx.stroke();
+  }
+  const crown = new Path2D(); crown.moveTo(cx - 7, by - 49); crown.lineTo(cx - 7, by - 55); crown.lineTo(cx - 4, by - 52); crown.lineTo(cx, by - 58); crown.lineTo(cx + 4, by - 52); crown.lineTo(cx + 7, by - 55); crown.lineTo(cx + 7, by - 49); crown.closePath();
+  shapeShaded(ctx, crown, GOLD); ctx.fillStyle = '#c2463f'; ctx.fillRect(cx - .8, by - 53, 1.8, 1.8); ctx.fillStyle = '#8fe3df'; ctx.fillRect(cx - 5, by - 51.5, 1.4, 1.4); ctx.fillRect(cx + 3.8, by - 51.5, 1.4, 1.4);
+  ctx.strokeStyle = FROG.mouth; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(cx - 19, by - 31); ctx.quadraticCurveTo(cx, by - 28 + (attack ? 3 : 0), cx + 19, by - 31); ctx.stroke();
+  ctx.fillStyle = FROG.skin[0]; ctx.fillRect(cx - 3, by - 38, 1.2, 1); ctx.fillRect(cx + 2, by - 38, 1.2, 1);
+  if (attack) { const len = Math.sin(f * Math.PI) * 34; limb(ctx, [[cx - 4, by - 29], [cx - 4 - len, by - 27 - Math.sin(f * 9) * 2]], 3.2, FROG.tongue); ctx.fillStyle = FROG.tongue[2]; ctx.fill(ellipse(cx - 6 - len, by - 27, 2.6, 2.2)); }
+  limb(ctx, [[cx + 24, by - 4], [cx + 28, by - 40]], 2, GOLD);
+  ctx.fillStyle = '#2c8a7e'; ctx.fill(ellipse(cx + 28.4, by - 43, 3.4, 3.4)); ctx.fillStyle = '#8fe3df'; ctx.fill(ellipse(cx + 27.4, by - 44, 1.6, 1.6));
+  shapeShaded(ctx, ellipse(cx - 14, by - 8, 4.4, 2.8), FROG.skin); shapeShaded(ctx, ellipse(cx + 24, by - 20, 3.6, 3), FROG.skin);
+}
+
+// ---------------- W2 Root Treant ----------------
+function drawTreant(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p);
+  const H0 = [14 + sw * 1.2, 74 + sw], H1 = [26, 14], H2 = [6, 84];
+  let H = H0; if (attack) H = f < .4 ? lerp2(H0, H1, ease(f / .4)) : f < .52 ? lerp2(H1, H2, (f - .4) / .12) : lerp2(H2, H0, ease((f - .52) / .48));
+  const S = [46, 58], E = [(S[0] + H[0]) / 2 - 8, (S[1] + H[1]) / 2 + 4];
+  // back arm: heavy branch raised on the right, twig fingers
+  taper(ctx, bez([66, 52], [78, 48], [86, 36], [84 + sw, 20]), 10, 3.4, DK);
+  for (const [dx, dy] of [[-6, -9], [0, -11], [6, -8]]) taper(ctx, [[84 + sw, 22], [84 + sw + dx, 22 + dy]], 2.6, 1.2, DK);
+  // roots
+  [[-28, -42], [-12, -22], [14, 24], [28, 44]].forEach(([a, b], i) => taper(ctx, bez([50 + a * .5, 78], [50 + a, 89], [50 + b * .8, 93 - (i % 2) * 2], [50 + b, 89 + (i % 2)]), 9 - (i % 2) * 2, 2, MD));
+  // trunk
+  sh(ctx, [[36, 88], [31, 66], [35, 48], [44, 34], [60, 28], [72, 38], [74, 62], [68, 88]], MD);
+  ctx.strokeStyle = DK[0]; ctx.lineWidth = 1; [[50, 40, 50, 62], [58, 40, 60, 70], [66, 44, 68, 74], [38, 66, 40, 84], [50, 72, 52, 86]].forEach(([a, b, c, d]) => { ctx.beginPath(); ctx.moveTo(a, b); ctx.quadraticCurveTo(a + 2, (b + d) / 2, c, d); ctx.stroke(); });
+  ctx.strokeStyle = LT[1]; [[55, 50, 56, 58], [64, 52, 65, 62]].forEach(([a, b, c, d]) => { ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke(); });
+  // canopy: high and to the right, so the face stays separate from it
+  const leaf = (x, y, rx, ry) => { el(ctx, x + sw * 1.1, y, rx, ry, MD, 0, false); ctx.fillStyle = LT[0]; for (let k = 0; k < 4; k++) ctx.fillRect(x + sw * 1.1 - rx * .6 + k * rx * .4, y - ry * .5 + (k % 2) * ry * .6, 2, 1.4); };
+  leaf(62, 18, 14, 9); leaf(78, 24, 10, 8); leaf(50, 12, 9, 7); leaf(68, 8, 9, 6); leaf(82, 12, 7, 5); leaf(56, 28, 8, 5);
+  for (let k = 0; k < 7; k++) { const x = 46 + k * 6 + sw * 1.1, y = 8 + (k % 3) * 3 + (k > 4 ? 8 : 0); spike(ctx, x, y, (k - 3) * 1.4, -6 - (k % 3) * 2, 2, MD); }
+  // head: its own mass jutting out of the trunk, with brow, hooked nose, antlers
+  taper(ctx, bez([26, 34], [18, 26], [14, 16], [18, 6]), 5.4, 1.4, MD); taper(ctx, [[16, 20], [9, 17]], 2.6, 1.2, MD);
+  taper(ctx, bez([38, 32], [42, 24], [40, 14], [44, 8]), 4.6, 1.4, MD); taper(ctx, [[41, 18], [47, 15]], 2.4, 1.2, MD);
+  el(ctx, 30, 44, 14, 13, MD); sh(ctx, [[17, 40], [30, 31], [44, 36], [42, 52], [24, 56], [16, 48]], MD, false);
+  taper(ctx, [[15, 38], [29, 38], [43, 34]], 5.4, 4.4, DK);
+  taper(ctx, bez([22, 46], [14, 50], [11, 56], [16, 60]), 4.4, 1.6, MD);
+  sh(ctx, [[22, 54], [36, 51], [38, 58], [26, 61]], DK, false); ctx.fillStyle = LT[2]; for (let k = 0; k < 3; k++) ctx.fillRect(25 + k * 4, 52.6 + k * -.4, 1.2, 3);
+  eyeG(ctx, 19, 41, 5.4, 3, GREEN); eyeG(ctx, 30, 40, 5, 3, GREEN);
+  // front arm: thick, with a big gnarled hand
+  taper(ctx, [S, E, H], 13, 9, MD);
+  for (const [dx, dy] of [[-7, 3], [-4, 7], [1, 8], [6, 4]]) taper(ctx, [H, [H[0] + dx, H[1] + dy + 3]], 4, 1.6, MD);
+  el(ctx, H[0], H[1], 6.4, 5.6, MD);
+  for (let k = 0; k < 5; k++) { const t = (f * 2 + k * .21) % 1; ctx.fillStyle = GREEN[1]; ctx.fillRect(30 + k * 11 + Math.sin(k * 3 + p) * 3, 78 - t * 64, 1.4, 1.4); }
+  if (attack && f > .5 && f < .95) { const t = (f - .5) / .45; for (let k = 0; k < 7; k++) { const bx = 2 + k * 3.4, h = Math.max(0, Math.sin(Math.min(1, t * 1.6 - k * .09) * Math.PI)) * (24 - k * 1.8); if (h < 1) continue; sh(ctx, [[bx - 2, 91], [bx + .5, 91 - h], [bx + 2, 91]], [GREEN[0], GREEN[1], GREEN[2]], false); } }
+}
+
+// ---------------- W3 Cave Beetle ----------------
+function drawBeetle(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), ox = 16, gy = 62;
+  ctx.save(); ctx.translate(ox, 0);
+  const bob = sw * .5;
+  // legs
+  [[50, 0], [62, 1.6], [74, 3.2]].forEach(([x, ph], i) => { const w = Math.sin(p * 1 + ph) * 1.6; taper(ctx, [[x, 46 + bob], [x - 9 + w, 38 + bob], [x - 14 + w * 2, gy]], 4.2, 2, DK); taper(ctx, [[x + 3, 46], [x - 3, 42 + bob], [x - 7 + w, gy - 1]], 4, 2, i % 2 ? DK : MD); });
+  taper(ctx, [[40, 46 + bob], [31, 36 + bob + sw], [20, 46]], 4.4, 2, MD); taper(ctx, [[20, 46], [14, 52], [16, 56]], 2.4, 1.2, LT);
+  // abdomen + elytra
+  el(ctx, 66, 36 + bob, 27, 23, MD);
+  sh(ctx, [[40, 50], [44, 38], [58, 30], [78, 32], [90, 44], [88, 54], [52, 56]], MD, false);
+  sh(ctx, [[32, 44], [38, 20], [56, 6], [80, 10], [94, 30], [90, 50], [52, 52]], MD);
+  ctx.strokeStyle = DK[0]; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(60, 8); ctx.quadraticCurveTo(74, 30, 66, 52); ctx.stroke();
+  ctx.strokeStyle = LT[1]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(44, 20); ctx.quadraticCurveTo(54, 12, 62, 11); ctx.stroke(); ctx.beginPath(); ctx.moveTo(74, 12); ctx.quadraticCurveTo(86, 18, 89, 32); ctx.stroke();
+  // spiked ridges
+  for (let k = 0; k < 4; k++) spike(ctx, 46 + k * 9, 14 - Math.sin(k * .9) * 3 + 2 - k * .2, 1, -9, 2.4, LT);
+  // pronotum shield, head
+  sh(ctx, [[22, 42], [24, 22], [38, 16], [48, 30], [44, 48]], MD);
+  sh(ctx, [[12, 48], [10, 40], [22, 36], [28, 42], [26, 50], [18, 52]], MD);
+  // horn
+  taper(ctx, bez([14, 38], [8, 28], [2, 16], [10, 2]), 8.6, 1.8, LT); taper(ctx, bez([8, 20], [10, 14], [16, 12], [20, 14]), 3, 1.2, LT); taper(ctx, bez([18, 36], [14, 30], [14, 24], [19, 18]), 3.2, 1.2, LT);
+  // mandibles
+  const open = attack ? Math.sin(Math.min(1, f * 1.4) * Math.PI) * 5 : 0;
+  taper(ctx, bez([12, 49], [5, 50 + open], [0, 54 + open], [4, 59 + open * 1.6]), 5.4, 1.5, LT); taper(ctx, bez([15, 52], [9, 54], [6, 58], [9, 61]), 3.4, 1.4, DK);
+  eyeG(ctx, 14, 42, 4, 2.6, AMB);
+  taper(ctx, bez([20, 38], [20, 28], [14, 26], [8 - sw, 24]), 1.8, 1, DK);
+  ctx.restore();
+  // acid spit
+  if (attack && f > .25) { const t = (f - .25) / .75; for (let k = 0; k < 6; k++) { const x = 20 - t * 22 - k * 2.2, y = 56 + t * 8 + Math.sin(k * 2) * 1.5 + k * .5 * t; if (x < 0) continue; orb(ctx, x, y, 2.4 - k * .25, GREEN); } }
+}
+
+// ---------------- W4 Stone Golem ----------------
+function drawGolem(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), glow = (sw + 1) / 2;
+  const H0 = [13, 72 + sw * .6], H1 = [18, 14], H2 = [8, 84];
+  let H = H0; if (attack) H = f < .42 ? lerp2(H0, H1, ease(f / .42)) : f < .54 ? lerp2(H1, H2, (f - .42) / .12) : lerp2(H2, H0, ease((f - .54) / .46));
+  // far arm (right)
+  taper(ctx, [[72, 38], [82, 56], [84, 74]], 12, 9, DK); sh(ctx, [[78, 72], [90, 72], [92, 86], [79, 86]], DK);
+  // legs
+  sh(ctx, [[30, 62], [46, 62], [48, 86], [28, 88]], MD); sh(ctx, [[52, 62], [68, 62], [70, 88], [50, 86]], DK);
+  // torso slabs
+  sh(ctx, [[26, 32], [70, 30], [80, 50], [68, 68], [32, 68], [20, 50]], MD);
+  sh(ctx, [[34, 44], [60, 42], [64, 56], [52, 66], [38, 62]], MD);
+  ctx.strokeStyle = DK[0]; ctx.lineWidth = 1.2; [[34, 44, 40, 62], [60, 42, 52, 66], [26, 36, 34, 44], [70, 34, 60, 42]].forEach(([a, b, c, d]) => { ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke(); });
+  // glowing core + cracks
+  ctx.strokeStyle = FIRE[1]; ctx.lineWidth = 1; [[47, 52, 41, 46], [47, 52, 55, 47], [47, 52, 44, 62], [47, 52, 56, 60], [41, 46, 36, 44]].forEach(([a, b, c, d]) => { ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke(); });
+  orb(ctx, 47, 52, 3 + glow * 1.4, FIRE);
+  // head
+  sh(ctx, [[38, 12], [54, 11], [58, 22], [54, 31], [40, 31], [35, 22]], MD); sh(ctx, [[34, 16], [42, 14], [41, 20], [33, 22]], LT, false);
+  ctx.fillStyle = DK[0]; ctx.fillRect(34, 20, 14, 2);
+  eyeG(ctx, 36, 21, 4, 2.4, AMB); eyeG(ctx, 44, 21, 4, 2.4, AMB);
+  // shoulders: boulders
+  sh(ctx, [[14, 36], [24, 26], [36, 30], [34, 46], [20, 48]], MD); sh(ctx, [[62, 30], [74, 26], [84, 36], [80, 48], [64, 44]], MD);
+  for (const [x, y] of [[22, 30], [76, 32]]) { ctx.fillStyle = DK[0]; ctx.fillRect(x - 2, y, 5, 1.3); ctx.fillStyle = FIRE[1]; ctx.fillRect(x - 2, y + 1.3, 3, 1); }
+  // near arm
+  const S = [22, 40], E = [(S[0] + H[0]) / 2 - 8, (S[1] + H[1]) / 2];
+  taper(ctx, [S, E, H], 12, 9, MD); sh(ctx, [[H[0] - 8, H[1] - 6], [H[0] + 8, H[1] - 6], [H[0] + 10, H[1] + 8], [H[0] - 9, H[1] + 9]], MD);
+  ctx.fillStyle = FIRE[1]; ctx.fillRect(H[0] - 5, H[1] - 2, 9, 1);
+  // slam: shock crack + debris
+  if (attack && f > .5 && f < .95) { const t = (f - .5) / .45; ctx.strokeStyle = FIRE[2]; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(8, 89); let x = 8; for (let k = 0; k < 6; k++) { x -= 1; ctx.lineTo(Math.max(0, 8 - t * 8 - k * 0), 89); break; } ctx.stroke(); ctx.strokeStyle = FIRE[1]; ctx.lineWidth = 1.4; ctx.beginPath(); ctx.moveTo(14, 89); ctx.lineTo(14 + t * 24, 89 - Math.sin(t * 6) * 1); ctx.stroke(); for (let k = 0; k < 9; k++) { const a = -Math.PI / 2 + (k - 4) * .35; ctx.fillStyle = k % 2 ? FIRE[2] : FIRE[1]; ctx.fillRect(10 + Math.cos(a) * t * 22, 84 + Math.sin(a) * t * 30 + t * t * 20, 2, 2); } }
+}
+
+// ---------------- W5 Gargoyle ----------------
+// wing built from separate membrane panels between ribs, so air shows between them
+function ribWing(ctx, S, W, tips, mem, bone) {
+  const shrink = (pts, k) => { const c = pts.reduce((q, p) => [q[0] + p[0] / pts.length, q[1] + p[1] / pts.length], [0, 0]); return pts.map(p => [c[0] + (p[0] - c[0]) * k, c[1] + (p[1] - c[1]) * k]); };
+  const rs = [...tips];
+  for (let i = 0; i < rs.length - 1; i++) { const m = lerp2(rs[i], rs[i + 1], .5), sc = lerp2(m, W, .22); sh(ctx, shrink([W, rs[i], sc, rs[i + 1]], .8), mem, false); }
+  const last = rs[rs.length - 1]; sh(ctx, shrink([W, last, lerp2(last, S, .5), S], .8), mem, false);
+  rs.forEach(t => taper(ctx, [W, t], 2.6, 1.2, bone)); taper(ctx, [S, W], 5, 3.2, bone);
+}
+function drawGargoyle(ctx, { f, attack }) {
+  const p = f * TAU, b = Math.sin(p), at = attack ? Math.sin(Math.min(1, f * 1.25) * Math.PI) : 0, bob = b * .6;
+  // plinth: wide slab, top edge exposed so the rim lights it
+  sh(ctx, [[2, 79], [94, 79], [95, 91], [1, 91]], MD); ctx.fillStyle = DK[0]; ctx.fillRect(2, 83, 92, 1);
+  ctx.strokeStyle = DK[0]; ctx.lineWidth = 1; [14, 34, 60, 80].forEach(x => { ctx.beginPath(); ctx.moveTo(x, 84); ctx.lineTo(x - 1, 90); ctx.stroke(); });
+  ctx.fillStyle = AMB[0]; [[20, 86], [47, 87], [74, 86]].forEach(([x, y]) => { ctx.fillRect(x, y, 3, 1); ctx.fillRect(x + 1, y - 1, 1, 3); });
+  // tail
+  taper(ctx, bez([60, 76], [76, 80], [88, 74], [86 + b, 62]), 5, 1.6, DK); spike(ctx, 86 + b, 62, -2, -7, 3, MD);
+  // wings, half-open on both sides, with panels and ribs separated
+  const flare = at * 7, fl = Math.sin(p) * 1.6;
+  for (const sd of [-1, 1]) {
+    const X = dx => 50 + sd * dx;
+    ribWing(ctx, [X(11), 42 + bob], [X(33 + flare * .6), 13 + fl], [[X(44 + flare), 6 + fl], [X(46 + flare), 22 + fl * .6], [X(43 + flare * .8), 38], [X(36 + flare * .5), 50]], sd < 0 ? MD : [DK[0], DK[0], DK[1]], DK);
+  }
+  // legs: knees up and out, feet on the ledge
+  for (const sd of [-1, 1]) {
+    const X = dx => 50 + sd * dx;
+    taper(ctx, [[X(10), 68], [X(27), 56], [X(24), 77]], 10, 6.4, sd < 0 ? MD : DK);
+    sh(ctx, [[X(30), 78.4], [X(18), 78.4], [X(16), 80], [X(32), 80]], sd < 0 ? MD : DK, false);
+    [0, 1, 2].forEach(k => spike(ctx, X(30 - k * 5), 79, sd * -1, 4, 1, LT));
+    ctx.strokeStyle = AMB[1]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(X(24), 55); ctx.lineTo(X(27), 60); ctx.lineTo(X(24), 63); ctx.stroke();
+  }
+  // torso
+  sh(ctx, [[39, 40 + bob], [61, 40 + bob], [65, 54], [61, 70], [39, 70], [35, 54]], MD);
+  ctx.strokeStyle = DK[0]; ctx.lineWidth = 1; for (let k = 0; k < 3; k++) { ctx.beginPath(); ctx.moveTo(42, 49 + k * 5); ctx.lineTo(58, 49 + k * 5); ctx.stroke(); }
+  ctx.strokeStyle = LT[1]; ctx.beginPath(); ctx.moveTo(50, 42); ctx.lineTo(50, 66); ctx.stroke();
+  const rg = (Math.sin(p * 2) + 1) / 2; ctx.fillStyle = AMB[0]; ctx.fillRect(47, 50, 6, 6); ctx.fillStyle = AMB[1]; ctx.fillRect(48, 51, 4, 4); ctx.fillStyle = rg > .5 ? AMB[2] : AMB[1]; ctx.fillRect(49, 52, 2, 2);
+  ctx.strokeStyle = AMB[1]; ctx.beginPath(); ctx.moveTo(52, 56); ctx.lineTo(56, 61); ctx.lineTo(54, 66); ctx.stroke();
+  // arms: elbows out, claws gripping the front of the ledge
+  for (const sd of [-1, 1]) {
+    const X = dx => 50 + sd * dx;
+    taper(ctx, [[X(11), 44 + bob], [X(17), 60], [X(14), 77]], 8, 6, sd < 0 ? MD : DK);
+    sh(ctx, [[X(19), 77.4], [X(8), 77.4], [X(8), 79.4], [X(19), 79.4]], sd < 0 ? MD : DK, false);
+    [0, 1, 2, 3].forEach(k => spike(ctx, X(18 - k * 3.4), 78.6, sd * -.6, 5, 1, LT));
+  }
+  // head: jutting jaw, big pointed ears, curled horns
+  const hx = 48 - at * 4, hy = 29 + bob + at * 3, op = 1 + at * 6;
+  for (const sd of [-1, 1]) { const X = dx => hx + 2 + sd * dx; taper(ctx, bez([X(4), hy - 7], [X(6), hy - 26], [X(24), hy - 26], [X(24), hy - 14]), 5.4, 1.2, LT); sh(ctx, [[X(6), hy - 1], [X(31), hy - 21], [X(29), hy - 6], [X(8), hy + 4]], sd < 0 ? MD : DK); }
+  sh(ctx, [[hx - 10, hy - 2], [hx - 4, hy - 10], [hx + 8, hy - 10], [hx + 14, hy - 2], [hx + 12, hy + 7], [hx - 8, hy + 7]], MD);
+  taper(ctx, [[hx - 10, hy - 3], [hx, hy - 5], [hx + 13, hy - 3]], 3.6, 3.2, DK);
+  sh(ctx, [[hx - 12, hy + 5], [hx - 3, hy + 4 + op], [hx + 12, hy + 4 + op], [hx + 10, hy + 9 + op], [hx - 14, hy + 9 + op]], DK);
+  ctx.fillStyle = LT[2]; [-9, -5, 3, 7].forEach((x, k) => ctx.fillRect(hx + x, hy + 4 + op - 1 + 0, 1, 2.6 + (k % 2)));
+  [-9, 8].forEach(x => spike(ctx, hx + x, hy + 5, 0, -3, .9, LT));
+  eyeG(ctx, hx - 7, hy - 1.2, 4.6, 2.4, rg > .4 ? RED : [RED[0], RED[0], RED[1]]); eyeG(ctx, hx + 3, hy - 1.2, 4.6, 2.4, RED);
+  if (attack && f > .25 && f < .85) { const t = (f - .25) / .6; for (let k = 0; k < 3; k++) { const r = 6 + t * 24 + k * 7; if (r > 36) continue; ctx.strokeStyle = k % 2 ? RED[0] : RED[1]; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(hx - 14, hy + 7, r, Math.PI - .8, Math.PI + .8); ctx.stroke(); } }
+}
+
+// ---------------- W6 Black Knight ----------------
+function drawKnight(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), fl = Math.sin(p * 2);
+  ctx.save(); ctx.translate(0, 4);
+  const S = [47, 30];
+  // sword path
+  let a = -.45 + sw * .03, hand = [34, 48];
+  if (attack) { if (f < .35) { const t = ease(f / .35); a = lerp(-.45, 1.0, t); hand = lerp2([34, 48], [50, 38], t); } else if (f < .55) { const t = (f - .35) / .2; a = lerp(1.0, -2.1, t * t); hand = lerp2([50, 38], [28, 54], t); } else { const t = ease((f - .55) / .45); a = lerp(-2.1, -.45, t); hand = lerp2([28, 54], [34, 48], t); } }
+  // cape
+  sh(ctx, [[50, 28], [64, 30], [88 + fl * 2, 84], [76, 90], [62 + fl, 86], [48, 80]], DK);
+  taper(ctx, [[60, 34], [72 + fl, 62], [80 + fl * 2, 84]], 2, 1, MD);
+  // legs
+  taper(ctx, [[52, 58], [57, 72], [60, 86]], 8, 6, DK); sh(ctx, [[54, 84], [68, 84], [68, 90], [52, 90]], DK);
+  taper(ctx, [[44, 58], [38, 72], [34, 86]], 8.5, 6.5, MD); sh(ctx, [[28, 84], [42, 84], [43, 90], [24, 90]], MD);
+  el(ctx, 40, 72, 4, 3.4, LT, 0, false);
+  // torso + tassets
+  sh(ctx, [[36, 56], [58, 56], [63, 72], [32, 72]], MD);
+  sh(ctx, [[36, 28], [58, 28], [62, 44], [57, 60], [40, 60], [34, 44]], MD);
+  ctx.strokeStyle = LT[1]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(48, 31); ctx.lineTo(47, 58); ctx.stroke(); ctx.strokeStyle = DK[0]; ctx.beginPath(); ctx.moveTo(38, 52); ctx.lineTo(58, 52); ctx.stroke();
+  ctx.fillStyle = RED[0]; ctx.fillRect(46, 46, 3, 3); ctx.fillStyle = RED[1]; ctx.fillRect(46.5, 46.5, 1.6, 1.6);
+  // head
+  sh(ctx, [[39, 8], [53, 8], [56, 22], [52, 30], [40, 30], [37, 20]], MD);
+  ctx.fillStyle = DK[0]; ctx.fillRect(37, 16, 13, 4); eyeG(ctx, 37.5, 16.6, 8, 2, RED);
+  ctx.fillStyle = LT[1]; ctx.fillRect(38, 21, 12, 1); for (let k = 0; k < 4; k++) ctx.fillRect(39 + k * 3, 23, 1, 4);
+  taper(ctx, bez([41, 10], [32, 10], [28, 4], [30, -2]), 4, 1.4, LT); taper(ctx, bez([52, 9], [60, 8], [64, 2], [62, -4]), 4, 1.4, LT);
+  taper(ctx, bez([54, 12], [66, 12], [76, 18 + fl * 2], [84, 12 + fl * 3]), 4, 1.4, RED.map(c => c));
+  // pauldrons
+  sh(ctx, [[28, 30], [40, 24], [48, 32], [44, 42], [30, 42]], MD); spike(ctx, 31, 29, -4, -9, 3, LT); spike(ctx, 38, 26, -1, -10, 2.4, LT);
+  sh(ctx, [[54, 28], [66, 26], [70, 38], [58, 42]], DK); spike(ctx, 66, 28, 6, -8, 2.6, MD);
+  // arms
+  taper(ctx, [[42, 36], [38, 46], hand], 7, 5.4, MD); taper(ctx, [[58, 36], [52, 46], hand], 6, 5, DK);
+  // sword
+  const d = [Math.sin(a), -Math.cos(a)], n = [-d[1], d[0]], L = 52, tip = [hand[0] + d[0] * L, hand[1] + d[1] * L];
+  taper(ctx, [[hand[0] - d[0] * 7, hand[1] - d[1] * 7], hand], 3, 3, DK);
+  sh(ctx, [[hand[0] + d[0] * 3 + n[0] * 3, hand[1] + d[1] * 3 + n[1] * 3], [tip[0], tip[1]], [hand[0] + d[0] * 3 - n[0] * 3, hand[1] + d[1] * 3 - n[1] * 3]], LT, false);
+  ctx.strokeStyle = LT[2]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(hand[0] + d[0] * 5, hand[1] + d[1] * 5); ctx.lineTo(hand[0] + d[0] * (L - 3) + n[0] * -.5, hand[1] + d[1] * (L - 3)); ctx.stroke();
+  taper(ctx, [[hand[0] + d[0] * 3 + n[0] * 8, hand[1] + d[1] * 3 + n[1] * 8], [hand[0] + d[0] * 3 - n[0] * 8, hand[1] + d[1] * 3 - n[1] * 8]], 3, 3, GOLD);
+  el(ctx, hand[0], hand[1], 3.2, 3, MD);
+  if (attack && f > .38 && f < .72) { const t = (f - .38) / .34; ctx.save(); ctx.lineCap = 'round'; for (const [col, wd, off] of [[RED[1], 4.4, 0], ['#ffffff', 1.6, 1.4]]) { ctx.strokeStyle = col; ctx.lineWidth = wd; ctx.beginPath(); ctx.arc(S[0] + 4, S[1] + 6, L - 4 - off, -Math.PI / 2 - 1.1 + 1.0, -Math.PI / 2 - 1.1 + 1.0 + t * 3.2 - 1.0 * 0); ctx.stroke(); } ctx.restore(); }
+  ctx.restore();
+}
+
+// ---------------- W7 Storm Harpy (storm hawk) ----------------
+function hawkWing(ctx, S, ang, sc, memR, boneR) {
+  ctx.save(); ctx.translate(...S); ctx.rotate(ang); ctx.scale(sc, sc);
+  const E = [7, -14], W = [16, -30];
+  const feather = (from, th, L, w) => { const tip = [from[0] + Math.cos(th) * L, from[1] + Math.sin(th) * L]; taper(ctx, [from, lerp2(from, tip, .5), tip], w, 1.2, memR); taper(ctx, [from, tip], 1.2, .9, boneR); };
+  // secondaries along the forearm, trailing back
+  for (let k = 0; k < 5; k++) { const from = lerp2(S && [0, 0], E, k / 4); feather([from[0] + 2, from[1] + 2], .75 - k * .08, 17 - k * 1.2, 5); }
+  // primaries fanned from the wrist, with air between them
+  const th = [-1.55, -1.27, -.99, -.71, -.43, -.15, .13];
+  th.forEach((t, k) => feather([W[0] - 1 + k * .4, W[1] + 1 + k * .6], t, 33 - Math.abs(k - 2) * 2.4, 5.2));
+  // coverts + arm
+  [[3, -5], [6, -10], [10, -17], [13, -24]].forEach(([x, y], k) => el(ctx, x + 1.5, y + 2, 5.2 - k * .4, 3.4, memR, .8, false));
+  taper(ctx, [[0, 0], E, W], 5.4, 3.6, boneR);
+  ctx.restore();
+}
+function drawHarpy(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), fl = Math.sin(p * (attack ? 1.5 : 1));
+  ctx.save(); ctx.translate(0, 22);
+  const by = 50 + sw * 1.5;
+  // far wing
+  hawkWing(ctx, [58, by - 8], -.1 - fl * .5, .78, [DK[0], DK[1], DK[2]], DK);
+  // tail feathers
+  [-.15, 0, .15, .3].forEach((a, k) => taper(ctx, [[68, by + 6], add([68, by + 6], rot(22 - k, 0, a + .35 + sw * .04))], 5 - k * .4, 3, k % 2 ? DK : MD));
+  // legs + talons (dangle)
+  taper(ctx, [[54, by + 12], [48, by + 22], [40, by + 28 + sw]], 4.5, 3, DK); [[-5, 4], [-2, 6], [2, 5]].forEach(([dx, dy]) => taper(ctx, [[40, by + 28 + sw], [40 + dx - 2, by + 28 + sw + dy]], 2.4, 1, LT));
+  taper(ctx, [[60, by + 12], [56, by + 24], [50, by + 30 + sw]], 4.5, 3, MD); [[-5, 4], [-2, 6], [2, 5]].forEach(([dx, dy]) => taper(ctx, [[50, by + 30 + sw], [50 + dx - 2, by + 30 + sw + dy]], 2.4, 1, LT));
+  // body, chest ruff
+  el(ctx, 58, by, 16, 12, MD, .5);
+  for (let k = 0; k < 5; k++) spike(ctx, 46 + k * 1.6, by + 2 + k * 3, -6, 2, 1.8, LT);
+  // neck + head
+  taper(ctx, [[48, by - 4], [42, by - 12], [38, by - 18]], 10, 7, MD);
+  const hx = 32, hy = by - 22;
+  sh(ctx, [[hx + 8, hy - 6], [hx, hy - 8], [hx - 6, hy - 4], [hx - 7, hy + 4], [hx + 4, hy + 8], [hx + 10, hy + 3]], MD);
+  const open = attack ? Math.sin(f * Math.PI) * 3 : 0;
+  sh(ctx, [[hx - 5, hy - 3], [hx - 17, hy + 1 + open * .3], [hx - 18, hy + 5 + open], [hx - 14, hy + 3 + open], [hx - 5, hy + 3]], LT, false);
+  sh(ctx, [[hx - 12, hy + 3 + open], [hx - 5, hy + 3], [hx - 4, hy + 6 + open], [hx - 11, hy + 6 + open]], DK, false);
+  [0, 1, 2, 3].forEach(k => spike(ctx, hx + 5 + k * 3, hy - 6, 6 + k, -6 - k * 1.5, 1.6, LT));
+  eyeG(ctx, hx - 5, hy - 4, 4, 2, YEL);
+  taper(ctx, [[hx - 5, hy - 5], [hx - 1, hy - 7], [hx + 6, hy - 4]], 2, 2, DK);
+  // near wing
+  hawkWing(ctx, [60, by - 6], -.35 + fl * .6, .92, MD, MD);
+  // crackle
+  const arcs = (x, y, n, sp) => { ctx.strokeStyle = YEL[1]; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(x, y); let cx = x, cy = y; for (let k = 0; k < n; k++) { cx += sp[0] + Math.sin(k * 5.1 + f * 40) * 3; cy += sp[1] + Math.cos(k * 3.7 + f * 40) * 3; ctx.lineTo(cx, cy); } ctx.stroke(); };
+  if (!attack && (f * 10 | 0) % 3 === 0) { arcs(78, by - 30, 3, [3, -2]); arcs(76, by - 8, 2, [4, 1]); }
+  if (attack && f > .25 && f < .8) { const t = (f - .25) / .55, L = Math.floor(t * 12 + 2); ctx.lineCap = 'round'; for (let k = 0; k < 2; k++) { ctx.strokeStyle = k ? '#ffffff' : YEL[1]; ctx.lineWidth = k ? 1 : 2.4; ctx.beginPath(); let cx = hx - 17, cy = hy + 3; ctx.moveTo(cx, cy); for (let j = 0; j < L; j++) { cx -= 3; cy += (Math.sin(j * 3.1 + Math.floor(f * 14) * 2.3) * 4) + 1; ctx.lineTo(Math.max(0, cx), cy); } ctx.stroke(); } }
+  ctx.restore();
+}
+
+// small elliptical pool + ripple ring under a water creature (transparent around it)
+function pool(ctx, cx, cy, rx, ry, p, crest) {
+  ctx.save(); ctx.strokeStyle = crest[0]; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+  for (let k = 0; k < 2; k++) { const q = ((p / TAU) + k * .5) % 1; ctx.globalAlpha = 1; ctx.beginPath(); ctx.ellipse(cx, cy + 1, rx + 1 + q * 5, ry + .5 + q * 2, 0, 0, TAU); ctx.stroke(); }
+  ctx.setLineDash([]); ctx.restore();
+  shapeShaded(ctx, ellipse(cx, cy, rx, ry), DK, false);
+  ctx.strokeStyle = crest[0]; ctx.lineWidth = 1; ctx.beginPath(); ctx.ellipse(cx, cy, rx - 2, ry - 1.4, 0, Math.PI * .1, Math.PI * .9); ctx.stroke();
+  ctx.fillStyle = crest[1]; for (let k = 0; k < 6; k++) { const a = (k / 6 + p / TAU * .6) % 1 * TAU, x = cx + Math.cos(a) * (rx - 3), y = cy + Math.sin(a) * (ry - 1.6); if (Math.sin(a) > -.2) ctx.fillRect(x, y, 2, 1); }
+  ctx.fillStyle = crest[0]; ctx.fillRect(cx - rx * .3, cy + 1, 4, 1); ctx.fillRect(cx + rx * .25, cy - 1, 3, 1);
+}
+
+// ---------------- hydras (W8 water, W16 arcane) ----------------
+function drawHydra(ctx, { f, attack }, V) {
+  const p = f * TAU, wl = 72, n = V.n;
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, 110, wl + 4); ctx.clip();
+  // tail behind
+  taper(ctx, bez([76, 64], [92, 66], [100, 56], [98 + Math.sin(p) * 2, 42]), 12, 3, DK); spike(ctx, 98 + Math.sin(p) * 2, 42, 1, -9, 3, MD);
+  el(ctx, 56, 70, 28, 14, MD);
+  const order = [...Array(n).keys()].reverse();
+  order.forEach(i => {
+    const t = n === 1 ? .5 : i / (n - 1), mid = (n - 1) / 2, spit = attack && i === Math.round(mid);
+    const sx = 44 + t * 30, sy = wl - 4, ps = i * 1.7;
+    let hx = (n === 3 ? 16 : 8) + t * (n === 3 ? 64 : 84) + Math.sin(p + ps) * 3, hy = 22 + Math.abs(t - .5) * 26 + Math.cos(p + ps * .8) * 2 + (n >= 4 && i % 2 ? -10 : 4);
+    if (spit) { const k = Math.sin(Math.min(1, f * 1.2) * Math.PI); hx -= k * 7; hy += k * 4; }
+    const nk = V.mech ? bez([sx, sy], [sx + (hx - sx) * .25, sy - 34], [hx + 12, hy + 24], [hx + 5, hy + 3], 16) : bez([sx, sy], [sx - 16, sy - 30], [hx + 14 + (i - mid) * 3, hy + 26], [hx + 5, hy + 3], 16);
+    taper(ctx, nk, V.n >= 4 ? 8 : 9.5, V.n >= 4 ? 5 : 6, i % 2 ? MD : MD);
+    nk.forEach((q, k) => { if (V.mech && k % 5 === 2 && k < 14) { ctx.fillStyle = LT[1]; ctx.fillRect(q[0] - 3, q[1] - .5, 6, 1.2); ctx.fillStyle = V.glow[1]; ctx.fillRect(q[0] - .8, q[1] - .5, 1.6, 1.2); } if (!V.mech && k % 4 === 2) spike(ctx, q[0] + 4, q[1], 4, -2, 1.5, LT); });
+    const op = spit ? Math.sin(Math.min(1, f * 1.3) * Math.PI) * 5 : (Math.sin(p + ps) + 1) * .7;
+    head3(ctx, hx, hy, .2 + Math.sin(p + ps) * .05 + (spit ? .15 : 0), n >= 4 ? 1 : 1.15, op, V.mech ? LT : MD, { frill: !V.mech, frillR: MD, eye: V.glow, horn: V.mech });
+    if (V.mech) { ctx.fillStyle = V.glow[1]; ctx.fillRect(hx + 1, hy - 6, 1.6, 1.6); }
+    if (spit) V.fx(ctx, f, hx - 17, hy + 3);
+  });
+  ctx.restore();
+  pool(ctx, 56, 77, 50, 8, p, V.crest);
+
+}
+const HYDRA_WATER = { n: 3, glow: AMB, mech: false, crest: [TEAL[0], TEAL[1]], fx: (ctx, f, x, y) => { const t = Math.max(0, (f - .2) / .8); for (let k = 0; k < 24; k++) { const tt = t * 1.4 - k * .035; if (tt < 0 || tt > 1.2) continue; const px = x - tt * 52, py = y + tt * 8 + tt * tt * 26 + Math.sin(k) * 1.4; ctx.fillStyle = k % 3 ? TEAL[1] : TEAL[2]; ctx.fillRect(px, py, 2.2, 2.2); if (k % 4 === 0) { ctx.fillStyle = TEAL[0]; ctx.fillRect(px + 2, py + 2, 1.4, 1.4); } } } };
+const HYDRA_ARCANE = { n: 4, glow: PURP, mech: true, crest: [PURP[0], PURP[1]], fx: (ctx, f, x, y) => { const t = Math.max(0, (f - .2) / .5); const L = Math.min(1, t) * x; if (L < 2) return; ctx.fillStyle = PURP[0]; ctx.fillRect(x - L, y - 2.4, L, 5); ctx.fillStyle = PURP[1]; ctx.fillRect(x - L, y - 1.4, L, 3); ctx.fillStyle = PURP[2]; ctx.fillRect(x - L, y - .5, L, 1.2); orb(ctx, x, y, 3.4, PURP); } };
+
+// ---------------- wyrms (W9 sand, W12 frost, W13 magma, W18 void) ----------------
+const WY = {
+  frost: { ICE: ['#16263f', '#2f5680', '#5f97c8', '#a8d6f2'], HORN: ['#7a7262', '#cfc6b0', '#f2ecdc'], MEM: ['#122036', '#22406a', '#3d6a9c'], eye: [TEAL[0], '#b9fff8', '#ffffff'], plate: '#e6f4ff', br: ['#e6f4ff', '#b9fff8', '#ffffff'], wing: 1 },
+  sand: { ICE: ['#2a2218', '#6a5a3a', '#a8946a', '#d8c496'], HORN: ['#4a4030', '#8a7a58', '#c8b88a'], MEM: ['#201a12', '#463a28', '#6a5a3a'], eye: AMB, plate: '#e8c36a', br: ['#e8c36a', '#c79f4a', '#fff0b0'], wing: .7, spines: true, frill: true },
+  magma: { ICE: ['#1a1210', '#4a3028', '#7a5a4a', '#b09080'], HORN: ['#2a2220', '#6a5a52', '#a08a80'], MEM: ['#140c0a', '#30201a', '#503a30'], eye: FIRE, plate: '#ff7a1a', br: ['#ff7a1a', '#ffd23a', '#fff0b0'], wing: 1, cracks: true, spines: true },
+  void: { ICE: ['#100b1c', '#2a1d48', '#4a2f7a', '#8a6ac0'], HORN: ['#1c1230', '#4a3a70', '#8a7ac0'], MEM: ['#0c0814', '#1c1230', '#2e2050'], eye: ['#5a2aaa', '#d9b0ff', '#ffffff'], plate: '#9a5aff', br: ['#9a5aff', '#d9b0ff', '#ffffff'], wing: 1.2, spines: true, frill: true, big: true, cracks: true },
+};
+function drawWyrm(ctx, { f, attack }, V) {
+  const { ICE, HORN, MEM } = V, p = f * TAU, flap = Math.sin(p), breath = attack, ws = V.wing;
+  ctx.save(); if (V.big) { ctx.translate(-2, 14); ctx.scale(1.1, 1.1); } else ctx.translate(0, 8);
+  const body = [60, 58 + flap * 1.2];
+  const wing = (side, depth) => {
+    const shoulder = [body[0] + side * 6, body[1] - 12];
+    const a = -.35 - flap * .55;
+    const elbow = add(shoulder, rot(side * 22 * ws, -8 * ws, side * a));
+    const tips = [[side * 26, -16], [side * 30, -2], [side * 24, 10], [side * 14, 16]].map(v => add(elbow, rot(v[0] * ws, v[1] * ws, side * a * .7)));
+    const mem = new Path2D(); mem.moveTo(...shoulder); mem.lineTo(...elbow); tips.forEach((t, i) => { const mid = i ? [(tips[i - 1][0] + t[0]) / 2 + side * 2, (tips[i - 1][1] + t[1]) / 2 + 3] : t; i ? mem.quadraticCurveTo(...mid, ...t) : mem.lineTo(...t); }); mem.lineTo(body[0] + side * 4, body[1] + 2); mem.closePath();
+    shapeShaded(ctx, mem, depth ? [MEM[0], MEM[0], MEM[1]] : MEM);
+    limb(ctx, [shoulder, elbow], 3.4, depth ? [ICE[0], ICE[0], ICE[1]] : ICE);
+    tips.forEach(t => limb(ctx, [elbow, t], 1.6, depth ? [ICE[0], ICE[1], null] : [ICE[0], ICE[2], null]));
+    if (V.cracks) tips.forEach(t => { ctx.strokeStyle = V.br[0]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(...lerp2(elbow, t, .25)); ctx.lineTo(...lerp2(elbow, t, depth ? .6 : .95)); ctx.stroke(); });
+  };
+  wing(1, true);
+  const tail = []; for (let i = 0; i <= 12; i++) tail.push([body[0] + 10 + i * 2.6, body[1] + 8 - Math.sin(i / 3 + p) * 4 - i * .3]);
+  for (let i = 0; i < tail.length - 1; i++) limb(ctx, [tail[i], tail[i + 1]], 7 - i * .5, ICE);
+  if (V.spines) tail.forEach((t, i) => { if (i % 2 === 0 && i < 11) spike(ctx, t[0], t[1] - 3 + i * .1, 1, -(6 - i * .35), 1.7, ICE); });
+  limb(ctx, [[body[0] + 6, body[1] + 6], [body[0] + 10, body[1] + 14], [body[0] + 6, body[1] + 18]], 5, ICE);
+  const bw = V.big ? 17 : 15, bh = V.big ? 14 : 12;
+  shapeShaded(ctx, ellipse(body[0], body[1], bw, bh), ICE);
+  for (let k = 0; k < 4; k++) { ctx.fillStyle = k % 2 ? ICE[3] : V.plate; ctx.fill(ellipse(body[0] - 6 + k * 1.2, body[1] - 4 + k * 3.4, 6 - k * .5, 1.5)); }
+  if (V.cracks) { ctx.strokeStyle = V.br[0]; ctx.lineWidth = 1; [[8, -6, 2, 0, 6, 6], [-4, 4, 2, 9, -2, 12]].forEach(([a, b, c, d, e, g]) => { ctx.beginPath(); ctx.moveTo(body[0] + a, body[1] + b); ctx.lineTo(body[0] + c, body[1] + d); ctx.lineTo(body[0] + e, body[1] + g); ctx.stroke(); }); }
+  limb(ctx, [[body[0] - 6, body[1] + 6], [body[0] - 9, body[1] + 14], [body[0] - 13, body[1] + 17]], 5, ICE);
+  const sway = Math.sin(p + .8) * 1.6;
+  const neck = [[body[0] - 8, body[1] - 6], [body[0] - 14, body[1] - 16], [body[0] - 12 + sway, body[1] - 26], [body[0] - 20 + sway, body[1] - 33]];
+  limb(ctx, neck, V.big ? 9 : 8, ICE);
+  if (V.spines) neck.forEach(([x, y], i) => { spike(ctx, x + 3, y - 2, 5, -6, 1.8, ICE); });
+  else for (let k = 0; k < 4; k++) { const [x, y] = neck[k]; const sp = new Path2D(); sp.moveTo(x + 3, y - 1); sp.lineTo(x + 7, y - 4); sp.lineTo(x + 4, y + 2); sp.closePath(); ctx.fillStyle = ICE[3]; ctx.fill(sp); }
+  const hd = [body[0] - 24 + sway, body[1] - 36];
+  const open = breath ? Math.sin(f * Math.PI) * 4 : .6;
+  if (V.frill) { [0, 1, 2, 3].forEach(k => spike(ctx, hd[0] + 6, hd[1] - 3 + k * 2, 9 + k, -8 + k * 5, 1.8, ICE)); }
+  const jaw = new Path2D(); jaw.moveTo(hd[0] + 4, hd[1] + 2); jaw.lineTo(hd[0] - 12, hd[1] + 3 + open); jaw.lineTo(hd[0] - 11, hd[1] + 5 + open); jaw.lineTo(hd[0] + 5, hd[1] + 6); jaw.closePath(); shapeShaded(ctx, jaw, ICE);
+  const skull = new Path2D(); skull.moveTo(hd[0] + 7, hd[1] - 4); skull.quadraticCurveTo(hd[0], hd[1] - 7.5, hd[0] - 8, hd[1] - 3); skull.lineTo(hd[0] - 14, hd[1] + 1); skull.lineTo(hd[0] - 12, hd[1] + 3); skull.lineTo(hd[0] + 6, hd[1] + 3); skull.closePath(); shapeShaded(ctx, skull, ICE);
+  ctx.fillStyle = '#e0e0f0'; for (let k = 0; k < 4; k++) ctx.fillRect(hd[0] - 10 + k * 3, hd[1] + 2.4, .9, 1.3);
+  limb(ctx, [[hd[0] + 3, hd[1] - 5], [hd[0] + 10, hd[1] - 10], [hd[0] + 15, hd[1] - 9]], 2.4, HORN);
+  limb(ctx, [[hd[0] + 5, hd[1] - 3], [hd[0] + 12, hd[1] - 5], [hd[0] + 16, hd[1] - 3]], 1.9, HORN);
+  if (V.big) { limb(ctx, [[hd[0] + 1, hd[1] - 6], [hd[0] + 2, hd[1] - 13], [hd[0] + 8, hd[1] - 18]], 2.2, HORN); limb(ctx, [[hd[0] - 4, hd[1] - 5], [hd[0] - 6, hd[1] - 11], [hd[0] - 3, hd[1] - 16]], 1.8, HORN); }
+  ctx.fillStyle = V.eye[1]; ctx.fillRect(hd[0] - 3.4, hd[1] - 3.4, 3.6, 1.7); ctx.fillStyle = V.eye[2]; ctx.fillRect(hd[0] - 2.4, hd[1] - 3.1, 1.2, 1.1); ctx.fillStyle = V.eye[0]; ctx.fillRect(hd[0] - 3.4, hd[1] - 1.7, 3.6, .8);
+  if (V.big) { ctx.fillStyle = V.eye[1]; ctx.fillRect(hd[0] + 1.6, hd[1] - 2.8, 1.6, 1.2); ctx.fillRect(hd[0] + 4, hd[1] - 2, 1.4, 1); }
+  wing(-1, false);
+  if (breath && f > .3) {
+    const mx = hd[0] - 13, my = hd[1] + 4;
+    if (V.big) { const r = Math.min(1, (f - .3) * 3) * 4.5; orb(ctx, mx - 3, my + 1, r, V.br.length ? [V.br[0], V.br[1], V.br[2]] : PURP); }
+    for (let k = 0; k < 26; k++) { const d = (f - .3) * 60 * (k / 26 + .3); const a = 2.9 + (Math.sin(k * 7.3) * .25); ctx.fillStyle = V.br[k % 3]; const sz = V.cracks ? 2 : 1.6; ctx.fillRect(mx + Math.cos(a) * d, my + Math.sin(a) * d + Math.sin(k) * 2, sz, sz); }
+  }
+  ctx.restore();
+}
+
+// ---------------- W10 Forge Ogre ----------------
+const sg0 = k => (k % 2 ? 1 : -1);
+function drawOgre(ctx, { f, attack }) {
+  ctx.save(); ctx.translate(-8, 0);
+  const p = f * TAU, sw = Math.sin(p);
+  let a = .45 + sw * .03;
+  if (attack) { if (f < .4) a = lerp(.45, .8, ease(f / .4)); else if (f < .52) a = lerp(.8, -2.1, ((f - .4) / .12)); else a = lerp(-2.1, .45, ease((f - .52) / .48)); }
+  const d = [Math.sin(a), -Math.cos(a)], n = [-d[1], d[0]];
+  const slamming = attack && f > .4 && f < .56;
+  const hand = [slamming ? 52 : 66 + d[0] * 3, slamming ? 46 : 36 + d[1] * 2 + 8];
+  // hammer (behind the body, held by the far arm)
+  const L = 38, tip = [hand[0] + d[0] * L, hand[1] + d[1] * L];
+  taper(ctx, [[hand[0] - d[0] * 8, hand[1] - d[1] * 8], tip], 4, 4, DK);
+  const HW = 14, HD = 10, P = (u, v) => [tip[0] + n[0] * u + d[0] * v, tip[1] + n[1] * u + d[1] * v];
+  sh(ctx, [P(HW, -HD), P(HW, HD), P(-HW, HD), P(-HW, -HD)], LT);
+  sh(ctx, [P(HW - 3, -HD + 2), P(HW - 3, HD - 2), P(-HW + 3, HD - 2), P(-HW + 3, -HD + 2)], MD, false);
+  // hot, glowing end faces of the hammer head
+  for (const sg of [1, -1]) { const a1 = P(sg * HW, -HD + 1), a2 = P(sg * HW, HD - 1); ctx.strokeStyle = FIRE[0]; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(...a1); ctx.lineTo(...a2); ctx.stroke(); ctx.strokeStyle = FIRE[1]; ctx.lineWidth = 2.4; ctx.stroke(); ctx.strokeStyle = FIRE[2]; ctx.lineWidth = 1; ctx.stroke(); }
+  ctx.fillStyle = FIRE[1]; for (let k = 0; k < 3; k++) { const q = P(sg0(k) * (HW + 2 + k), 0); ctx.fillRect(q[0], q[1] - Math.sin(p * 2 + k) * 2, 1.4, 1.4); }
+  // far arm
+  taper(ctx, [[60, 42], [70, 50], hand], 10, 7, DK);
+  // legs
+  taper(ctx, [[58, 64], [62, 78], [60, 88]], 14, 10, DK); sh(ctx, [[52, 86], [70, 86], [72, 91], [50, 91]], DK);
+  taper(ctx, [[42, 64], [38, 78], [36, 88]], 15, 11, MD); sh(ctx, [[26, 85], [44, 85], [46, 91], [22, 91]], MD);
+  // hunched torso with a furnace belly
+  sh(ctx, [[30, 34], [48, 28], [66, 34], [72, 52], [64, 70], [38, 72], [30, 56]], MD);
+  el(ctx, 52, 56, 18, 17, MD, 0, false);
+  sh(ctx, [[38, 58], [66, 58], [66, 64], [38, 64]], DK, false);
+  sh(ctx, [[42, 62], [58, 62], [58, 74], [42, 74]], DK, false);
+  const gl = (Math.sin(p * 2) + 1) / 2; ctx.fillStyle = FIRE[0]; ctx.fillRect(44, 64, 12, 8); ctx.fillStyle = FIRE[1]; ctx.fillRect(44, 66 - gl, 12, 6); ctx.fillStyle = FIRE[2]; ctx.fillRect(47, 67, 6, 3 + gl); ctx.fillStyle = DK[0]; [47.5, 51.5].forEach(x => ctx.fillRect(x, 64, 1, 9));
+  ctx.fillStyle = LT[1]; [40, 46, 52, 58, 64].forEach(x => ctx.fillRect(x, 59, 2, 1.6));
+  // shoulder hump (back) + spikes
+  el(ctx, 58, 34, 14, 10, MD); spike(ctx, 54, 26, 0, -9, 2.4, LT); spike(ctx, 62, 27, 3, -9, 2.4, LT); spike(ctx, 68, 32, 6, -7, 2.2, LT);
+  // head: heavy brow, jutting jaw, tusks, horns
+  el(ctx, 32, 30, 12, 10, MD); sh(ctx, [[18, 26], [30, 20], [42, 26], [40, 36], [22, 38]], MD);
+  sh(ctx, [[17, 34], [30, 35], [30, 42], [20, 42]], MD);
+  taper(ctx, [[18, 27], [30, 29], [42, 25]], 4, 3.4, DK);
+  spike(ctx, 19, 38, -1, -9, 2.4, LT); spike(ctx, 27, 39, 1, -8, 2.2, LT);
+  taper(ctx, bez([30, 20], [24, 12], [18, 8], [20, 0]), 5.4, 1.4, LT); taper(ctx, bez([40, 22], [48, 14], [52, 8], [48, 0]), 5.4, 1.4, LT);
+  eyeG(ctx, 21, 30, 4, 2.4, AMB); eyeG(ctx, 29, 29, 4, 2.4, AMB);
+  // near arm: hangs down, great fist forward
+  const fist = [18 + sw, 78 + (slamming ? 0 : 0)];
+  taper(ctx, [[34, 44], [22, 58], fist], 13, 10, MD); el(ctx, fist[0], fist[1] + 1, 8, 7, MD);
+  [0, 1, 2].forEach(k => { ctx.fillStyle = DK[0]; ctx.fillRect(fist[0] - 6 + k * 4, fist[1] - 3, 1, 4); });
+  for (let k = 0; k < 5; k++) { const t = (f * 2 + k * .2) % 1; ctx.fillStyle = k % 2 ? FIRE[1] : FIRE[2]; ctx.fillRect(48 + Math.sin(k * 2 + p) * 8, 58 - t * 40, 1.4, 1.4); }
+  if (attack && f > .5 && f < .95) { const t = (f - .5) / .45; for (let k = 0; k < 14; k++) { const ang = Math.PI + (k / 13) * Math.PI * .9 - .1; const r = t * (12 + (k % 4) * 6); ctx.fillStyle = [FIRE[1], FIRE[2], FIRE[3]][k % 3]; ctx.fillRect(14 + Math.cos(ang) * r - t * 4, 88 + Math.sin(ang) * r * 1.3 + t * t * 8, 2.4, 2.4); } ctx.fillStyle = FIRE[1]; ctx.fillRect(Math.max(0, 14 - t * 14), 89, t * 22, 2); ctx.fillStyle = FIRE[2]; ctx.fillRect(Math.max(0, 14 - t * 14), 89, t * 22, 1); }
+  ctx.restore();
+}
+
+// ---------------- W11 Shadow Demon ----------------
+function drawShadowDemon(ctx, { f, attack }) {
+  ctx.save(); ctx.translate(0, 6);
+  const p = f * TAU, sw = Math.sin(p), bob = sw * 2, fl = Math.sin(p * 2);
+  // tattered wings
+  batWing(ctx, [60, 40 + bob], [78, 6 + bob], [[96, 10 + bob], [98, 30 + bob], [92 + fl * 2, 52 + bob], [78, 62 + bob]], [DK[0], DK[0], DK[1]], DK, 6);
+  batWing(ctx, [56, 42 + bob], [44, 4 + bob + fl], [[56, 0 + bob], [66, 14 + bob], [66, 34 + bob]], [DK[0], DK[0], DK[1]], DK, 5);
+  // smoke tail wisps
+  for (let k = 0; k < 6; k++) { const ph = p + k * 1.1, bx = 40 + k * 4; taper(ctx, bez([bx, 64 + bob], [bx - 6 + Math.sin(ph) * 6, 74], [bx + 6 + Math.cos(ph) * 7, 82], [bx + 2 + Math.sin(ph + 1) * 9, 90]), 11 - k * .8, 1.2, k % 2 ? DK : MD); }
+  // torso
+  sh(ctx, [[34, 38 + bob], [56, 38 + bob], [60, 52 + bob], [52, 68 + bob], [42, 68 + bob], [34, 54 + bob]], MD);
+  ctx.strokeStyle = DK[0]; ctx.lineWidth = 1; for (let k = 0; k < 4; k++) { ctx.beginPath(); ctx.moveTo(42, 46 + k * 4.4 + bob); ctx.lineTo(54, 46 + k * 4.4 + bob); ctx.stroke(); }
+  ctx.fillStyle = PURP[1]; ctx.fillRect(47, 44 + bob, 1.6, 14); ctx.fillStyle = PURP[2]; ctx.fillRect(47.3, 48 + bob, .9, 6);
+  // far arm
+  taper(ctx, [[54, 42 + bob], [64, 54 + bob], [60, 66 + bob]], 7, 4, DK);
+  // head
+  const hx = 40, hy = 26 + bob;
+  sh(ctx, [[hx + 9, hy - 8], [hx, hy - 12], [hx - 9, hy - 6], [hx - 12, hy + 2], [hx - 6, hy + 10], [hx + 6, hy + 11], [hx + 10, hy + 2]], MD);
+  sh(ctx, [[hx - 12, hy + 2], [hx - 6, hy + 1], [hx - 3, hy + 6], [hx - 6, hy + 10]], DK, false);
+  for (let k = 0; k < 3; k++) { ctx.fillStyle = LT[2]; ctx.fillRect(hx - 9 + k * 3, hy + 6 + (k % 2), .9, 2.4); }
+  taper(ctx, bez([hx + 4, hy - 10], [hx + 8, hy - 24], [hx + 22, hy - 26], [hx + 28, hy - 14]), 5, 1.2, LT); taper(ctx, bez([hx - 4, hy - 10], [hx - 8, hy - 24], [hx - 20, hy - 22], [hx - 22, hy - 10]), 5, 1.2, LT);
+  taper(ctx, bez([hx + 8, hy - 4], [hx + 18, hy - 8], [hx + 22, hy - 4], [hx + 20, hy + 6]), 3.4, 1.2, DK);
+  eyeG(ctx, hx - 9, hy - 2.4, 4.6, 2.6, PURP); eyeG(ctx, hx - 2.5, hy - 3.6, 4, 2.4, PURP);
+  // near arm and claws
+  const reach = attack ? Math.sin(Math.min(1, f * 1.5) * Math.PI) : 0;
+  const hand = [14 - reach * 12 + sw * 1.2, 62 - reach * 14 + bob];
+  taper(ctx, bez([38, 44 + bob], [28, 46 + bob], [22 - reach * 6, 60 - reach * 8], hand), 8, 4, MD);
+  [[-9, -5], [-10, 0], [-8, 5], [-4, 8]].forEach(([dx, dy], k) => taper(ctx, [hand, [hand[0] + dx * .6, hand[1] + dy * .6], [hand[0] + dx * 1.2, hand[1] + dy * 1.4]], 3, 1, LT));
+  if (attack && f > .3 && f < .9) { const t = (f - .3) / .6; for (let k = 0; k < 3; k++) { const x = hand[0] - 8 - t * 36 + k * 2 - k * 3, y = hand[1] + Math.sin(t * 8 + k) * 3 + k * 2; if (x < 1) continue; orb(ctx, x, y, 3.6 - k * .7, PURP); } }
+  else if (!attack && (f * 10 | 0) % 4 === 0) orb(ctx, hand[0] - 7, hand[1], 1.6, PURP);
+  ctx.restore();
+}
+
+// ---------------- W14 Lich ----------------
+function drawLich(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), bob = sw * 1.8, fl = Math.sin(p * 2);
+  const hx = 44, hy = 24 + bob;
+  // cape
+  sh(ctx, [[54, 30 + bob], [68, 40 + bob], [76 + fl * 2, 88], [58, 92], [46, 84]], DK);
+  // robe
+  const hem = []; for (let k = 0; k <= 8; k++) hem.push([16 + k * 8.5, 86 + (k % 2 ? 6 : 0) + Math.sin(p + k) * 1.4]);
+  sh(ctx, [[34, 34 + bob], [56, 34 + bob], [64, 58], ...hem.slice().reverse().filter(h => h[0] < 80), [26, 58]], MD);
+  sh(ctx, [[40, 40 + bob], [54, 40 + bob], [58, 60], [38, 60]], DK, false);
+  // ribcage
+  for (let k = 0; k < 4; k++) { ctx.strokeStyle = LT[2]; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(48, 40 + k * 4.2 + bob); ctx.quadraticCurveTo(53, 41 + k * 4.2 + bob, 55, 43 + k * 4.2 + bob); ctx.stroke(); ctx.beginPath(); ctx.moveTo(48, 40 + k * 4.2 + bob); ctx.quadraticCurveTo(43, 41 + k * 4.2 + bob, 41, 43 + k * 4.2 + bob); ctx.stroke(); }
+  ctx.fillStyle = LT[1]; ctx.fillRect(47.4, 39 + bob, 1.4, 17);
+  ctx.fillStyle = GREEN[1]; ctx.fillRect(46.6, 52 + bob, 3, 3); ctx.fillStyle = GREEN[2]; ctx.fillRect(47.4, 52.8 + bob, 1.4, 1.4);
+  // belt skulls
+  ctx.fillStyle = GOLD[1]; ctx.fillRect(34, 60, 26, 2);
+  // pauldrons with spikes
+  sh(ctx, [[28, 40 + bob], [34, 30 + bob], [44, 34 + bob], [42, 44 + bob]], MD); spike(ctx, 31, 32 + bob, -4, -9, 2.6, LT); spike(ctx, 36, 29 + bob, -1, -10, 2.2, LT);
+  sh(ctx, [[54, 32 + bob], [66, 32 + bob], [68, 44 + bob], [56, 44 + bob]], DK); spike(ctx, 65, 33 + bob, 5, -8, 2.2, MD);
+  // head: skull, jaw, crown
+  el(ctx, hx, hy, 10, 11, LT, 0, true);
+  sh(ctx, [[hx - 8, hy + 5], [hx + 5, hy + 5], [hx + 4, hy + 12], [hx - 6, hy + 12]], LT, false);
+  ctx.fillStyle = DK[0]; ctx.fillRect(hx - 8, hy + 8, 11, 1); [-6, -3, 0, 3].forEach(x => ctx.fillRect(hx + x, hy + 8, .8, 3));
+  sh(ctx, [[hx - 9, hy + 1], [hx - 2, hy + 2], [hx - 3, hy + 6], [hx - 9, hy + 5]], DK, false);
+  ctx.fillStyle = DK[0]; ctx.fillRect(hx - 2, hy + 5, 2, 3);
+  eyeG(ctx, hx - 8, hy - 3.4, 4.6, 3, GREEN); eyeG(ctx, hx - 2, hy - 3.8, 4, 3, GREEN);
+  for (let k = 0; k < 5; k++) { const h = [5, 9, 6, 10, 5][k]; sh(ctx, [[hx - 9 + k * 4.4, hy - 9], [hx - 7 + k * 4.4, hy - 9 - h], [hx - 5 + k * 4.4, hy - 9]], [GOLD[0], GOLD[1], GOLD[2]], false); }
+  ctx.fillStyle = GOLD[1]; ctx.fillRect(hx - 10, hy - 10, 20, 2.4); ctx.fillStyle = RED[1]; ctx.fillRect(hx - 1, hy - 10, 2, 2);
+  // staff
+  const charge = attack ? Math.min(1, f * 2.2) : 0;
+  const sxp = 19, hand = [sxp + 4, 50 + bob];
+  taper(ctx, [[sxp, 18], [sxp, 94]], 3, 3, DK); taper(ctx, [[sxp + 1, 20], [sxp + 1, 90]], 2, 2, MD);
+  [[-4, 12], [4, 12], [-3, 17], [3, 17]].forEach(([dx, dy], k) => taper(ctx, [[sxp, 18], [sxp + dx * 1.2, 18 - dy * .5 - 4]], 2, 1, LT));
+  el(ctx, sxp, 16, 4, 4.4, LT); ctx.fillStyle = DK[0]; ctx.fillRect(sxp - 2.4, 15, 1.6, 1.8); ctx.fillRect(sxp + .6, 15, 1.6, 1.8);
+  const oy = 7 - Math.sin(p) * .6; orb(ctx, sxp, oy, 3.4 + charge * 2.4 + (Math.sin(p) + 1) * .4, GREEN);
+  // arms
+  taper(ctx, [[36, 38 + bob], [28, 48 + bob], hand], 6, 4, MD); [[1, -3], [1, 3]].forEach(([dx, dy]) => taper(ctx, [hand, [hand[0] - 2, hand[1] + dy]], 2.4, 1, LT));
+  taper(ctx, [[60, 40 + bob], [66, 52 + bob], [62, 62 + bob + charge * -4]], 6, 4, DK); if (!attack) orb(ctx, 62, 58 + bob, 1.6 + (Math.sin(p + 1) + 1) * .4, GREEN);
+  if (attack && f > .4 && f < .9) { const t = (f - .4) / .5; for (let k = 0; k < 3; k++) { const tt = t - k * .12; if (tt < 0) continue; const x = sxp - 4 - tt * 24, y = oy + 4 + tt * 18 * (k % 2 ? .4 : 1) + k * 3; if (x < 1) continue; orb(ctx, x, y, 3.2, GREEN); ctx.fillStyle = DK[0]; ctx.fillRect(x - 1.4, y - .6, 1, 1); ctx.fillRect(x + .4, y - .6, 1, 1); } }
+}
+
+// ---------------- W15 River Serpent ----------------
+function drawRiver(ctx, { f, attack }) {
+  const p = f * TAU, wl = 70, sw = Math.sin(p);
+  const lunge = attack ? Math.sin(Math.min(1, f * 1.3) * Math.PI) : 0;
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, 110, wl + 3); ctx.clip();
+  // body arches
+  const pts = []; for (let i = 0; i <= 44; i++) { const x = 104 - i * 1.55; pts.push([x, wl + 4 - Math.max(0, Math.sin(i * .36 - p * 1.0)) * (i < 6 ? 6 : 18 - i * .1)]); }
+  const wy = x => wl + Math.sin(x * .22 + p * 2) * 1.4 + Math.sin(x * .1 - p) * 1.2;
+  taper(ctx, pts, 4, 12, MD);
+  pts.forEach((q, i) => { if (i % 3 === 0 && i > 3 && q[1] < wl - 2) spike(ctx, q[0] + 1, q[1] - 4, 1, -6, 2, LT); });
+  // belly stripe highlight
+  // neck
+  const hx = 26 - lunge * 12, hy = 24 + lunge * 8 + sw;
+  const nk = bez([52, wl + 2], [58, wl - 34], [hx + 22, hy + 26], [hx + 4, hy + 4], 18);
+  taper(ctx, nk, 12, 8, MD);
+  nk.forEach((q, i) => { if (i % 3 === 1 && i < 15) spike(ctx, q[0] + 5, q[1] - 1, 6, -3, 2, LT); });
+  head3(ctx, hx, hy, .15 + lunge * .2, 1.5, 1.2 + lunge * 9, MD, { frill: true, frillR: LT, eye: TEAL, horn: true });
+  ctx.restore();
+  pool(ctx, 62, 71, 46, 8, p, [TEAL[0], TEAL[1]]);
+  if (attack && f > .15 && f < .85) { const t = (f - .15) / .7; for (let k = 0; k < 26; k++) { const tt = t * 1.3 - k * .03; if (tt < 0 || tt > 1.1) continue; const mx = hx - 22 - tt * 30, my = hy + 6 - Math.sin(tt * 3) * 6 + tt * tt * 30; if (mx < 0) continue; ctx.fillStyle = k % 3 ? TEAL[1] : TEAL[2]; ctx.fillRect(mx, my, 2.2, 2.2); } }
+  // spray at base
+  if (attack) for (let k = 0; k < 6; k++) { const t = (f * 3 + k * .17) % 1; ctx.fillStyle = TEAL[2]; ctx.fillRect(hx + 14 + k * 5 - 5, wl - t * 10, 1.4, 1.4); }
+}
+
+// ---------------- W17 Archdemon ----------------
+function drawArchdemon(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), fl = Math.sin(p * 1.3);
+  ctx.save(); ctx.translate(0, 2);
+  // wings (huge)
+  const wg = sw * 3;
+  batWing(ctx, [66, 38], [84, 10 + wg], [[98, 14 + wg], [106, 30 + wg], [102, 48], [88, 60], [76, 62]], [DK[0], DK[0], DK[1]], DK, 6);
+  batWing(ctx, [60, 38], [52, 6 + wg * .6], [[62, 4 + wg], [76, 12 + wg], [78, 26 + wg], [72, 42]], [DK[0], DK[0], DK[1]], DK, 5);
+  // tail
+  taper(ctx, bez([66, 66], [86, 72], [100, 84], [106, 70 + sw * 2]), 8, 2, DK); spike(ctx, 106, 70 + sw * 2, 5, -8, 3.4, MD);
+  // legs
+  taper(ctx, [[60, 62], [70, 76], [64, 88]], 12, 8, DK); sh(ctx, [[56, 86], [70, 86], [74, 91], [54, 91]], DK);
+  taper(ctx, [[48, 62], [40, 76], [40, 88]], 13, 8, MD); sh(ctx, [[32, 86], [46, 86], [48, 91], [28, 91]], MD); [0, 1, 2].forEach(k => spike(ctx, 30 + k * 4, 90, -3, 2, 1, LT));
+  // torso: broad chest
+  sh(ctx, [[34, 34], [66, 32], [72, 46], [62, 66], [46, 68], [36, 54]], MD);
+  [0, 1, 2].forEach(k => { ctx.strokeStyle = DK[0]; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(40, 42 + k * 6); ctx.quadraticCurveTo(52, 46 + k * 6, 64, 42 + k * 6); ctx.stroke(); });
+  ctx.strokeStyle = FIRE[1]; ctx.lineWidth = 1; [[50, 36, 52, 48, 48, 60], [58, 40, 56, 50, 60, 58]].forEach(([a, b, c, d, e, g]) => { ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.lineTo(e, g); ctx.stroke(); });
+  // head with ram horns
+  const hx = 44, hy = 22;
+  taper(ctx, bez([hx + 4, hy - 4], [hx + 18, hy - 14], [hx + 24, hy + 4], [hx + 12, hy + 8]), 6, 2, LT); taper(ctx, bez([hx - 2, hy - 6], [hx - 6, hy - 22], [hx - 22, hy - 18], [hx - 24, hy - 6]), 5.4, 1.6, LT);
+  taper(ctx, bez([hx - 4, hy - 8], [hx - 2, hy - 28], [hx + 6, hy - 32], [hx + 12, hy - 26]), 3.6, 1.2, LT);
+  sh(ctx, [[hx + 10, hy - 8], [hx, hy - 12], [hx - 10, hy - 6], [hx - 14, hy + 2], [hx - 8, hy + 12], [hx + 6, hy + 12], [hx + 11, hy + 2]], MD);
+  const op = attack ? 3 : 0.5; sh(ctx, [[hx - 14, hy + 2], [hx - 7, hy + 1], [hx - 5, hy + 7 + op], [hx - 8, hy + 12 + op]], DK, false); ctx.fillStyle = LT[2]; [0, 1, 2].forEach(k => ctx.fillRect(hx - 12 + k * 2.6, hy + 4 + op * .4, .9, 2.4));
+  eyeG(ctx, hx - 10, hy - 3, 5, 2.6, FIRE); eyeG(ctx, hx - 3, hy - 4, 4.4, 2.4, FIRE);
+  // pauldrons
+  sh(ctx, [[26, 38], [34, 26], [46, 32], [44, 46], [30, 48]], MD); spike(ctx, 29, 30, -5, -9, 3, LT); spike(ctx, 36, 26, -2, -11, 2.6, LT);
+  sh(ctx, [[62, 30], [74, 30], [78, 42], [66, 46]], DK); spike(ctx, 73, 30, 5, -9, 2.8, MD);
+  // arms
+  const up = attack ? ease(Math.min(1, f / .35)) * (f < .75 ? 1 : 1 - (f - .75) * 4) : 0;
+  const hand = [lerp(18, 26, up) + sw, lerp(66, 18, up) + sw];
+  taper(ctx, bez([34, 42], [24, 50], [lerp(18, 20, up), lerp(54, 36, up)], hand), 10, 6, MD);
+  [[-6, -4], [-8, 1], [-6, 6], [-2, 8]].forEach(([dx, dy]) => taper(ctx, [hand, [hand[0] + dx * .5, hand[1] + dy * .5], [hand[0] + dx, hand[1] + dy]], 3.2, 1, LT));
+  taper(ctx, [[66, 40], [74, 54], [70, 66]], 9, 6, DK);
+  // flames in the hand
+  const flame = (x, y, s) => { for (let k = 0; k < 3; k++) { const h = (7 + k * 2.4 + Math.sin(p * 3 + k) * 1.6) * s; const ox = (k - 1) * 3 * s; sh(ctx, [[x + ox - 2 * s, y], [x + ox, y - h], [x + ox + 2 * s, y]], [FIRE[0], FIRE[1], FIRE[2]], false); } ctx.fillStyle = FIRE[3]; ctx.fillRect(x - s, y - 2 * s, 2 * s, 2 * s); };
+  flame(hand[0] - 5, hand[1] - 2, up > .3 ? 1.5 : 1);
+  if (attack && f > .4 && f < .9) { const t = (f - .4) / .5; for (let k = 0; k < 6; k++) { const x = 8 + k * 7, h = Math.max(0, Math.sin(Math.min(1, t * 1.8 - k * .1) * Math.PI)) * 34; if (h < 2) continue; sh(ctx, [[x - 4, 92], [x - 1, 92 - h], [x + 1, 92 - h * .7], [x + 4, 92]], [FIRE[0], FIRE[1], FIRE[2]], false); ctx.fillStyle = FIRE[3]; ctx.fillRect(x - 1, 90 - h * .4, 2, h * .4); } }
+  ctx.restore();
+}
+
+// ---------------- BOSS_RIGS ----------------
+const mk = (w, h, draw, extraKeep, extraPal = [], thick = false) => ({ w, h, draw, palette: [...BASEP, ...extraKeep, ...extraPal], keep: extraKeep, thick });
+const wyrmRig = (key, w, h) => { const V = WY[key]; return { w, h, thick: false, draw: (ctx, o) => drawWyrm(ctx, o, V), palette: [...BASEP, ...V.ICE, ...V.HORN, ...V.MEM, V.plate, ...V.br, ...V.eye], keep: [...V.br, ...V.eye, V.plate].filter(c => !V.ICE.includes(c)) }; };
+const BOSS_RIGS = {
+  frog: { w: 80, h: 68, draw: drawFrog, palette: frogPalette, keep: SHADOW.keep, thick: false },
+  treant: mk(96, 92, drawTreant, [...GREEN]),
+  beetle: mk(112, 66, drawBeetle, [...AMB, ...GREEN]),
+  golem: mk(96, 92, drawGolem, [...FIRE, ...AMB]),
+  gargoyle: mk(96, 92, drawGargoyle, [...RED]),
+  knight: mk(96, 96, drawKnight, [...RED, ...GOLD]),
+  harpy: mk(104, 108, drawHarpy, [...YEL]),
+  hydra: mk(110, 90, (c, o) => drawHydra(c, o, HYDRA_WATER), [...AMB, ...TEAL]),
+  sandwyrm: wyrmRig('sand', 110, 92),
+  ogre: mk(100, 92, drawOgre, [...FIRE, ...AMB]),
+  shadowdemon: mk(100, 98, drawShadowDemon, [...PURP]),
+  frostwyrm: wyrmRig('frost', 110, 92),
+  magmadrake: wyrmRig('magma', 110, 92),
+  lich: mk(96, 96, drawLich, [...GREEN, ...GOLD, ...RED]),
+  river: mk(110, 84, drawRiver, [...TEAL]),
+  arcanehydra: mk(110, 90, (c, o) => drawHydra(c, o, HYDRA_ARCANE), [...PURP]),
+  archdemon: mk(110, 94, drawArchdemon, [...FIRE]),
+  voiddragon: wyrmRig('void', 128, 104),
+};
+// bottom-align: sprites sit on the arena ground line, so every rig's lowest pixel is within 1px of the canvas bottom
+const lift = (R, k, dy) => { const d = R[k].draw; R[k].draw = (ctx, o) => { ctx.save(); ctx.translate(0, dy); d(ctx, o); ctx.restore(); }; };
+[['frog', 2], ['beetle', 1], ['golem', 2], ['sandwyrm', 3], ['frostwyrm', 3], ['magmadrake', 3]].forEach(([k, dy]) => lift(BOSS_RIGS, k, dy));
+const WORLD_BOSSES = { 1: 'frog', 2: 'treant', 3: 'beetle', 4: 'golem', 5: 'gargoyle', 6: 'knight', 7: 'harpy', 8: 'hydra', 9: 'sandwyrm', 10: 'ogre', 11: 'shadowdemon', 12: 'frostwyrm', 13: 'magmadrake', 14: 'lich', 15: 'river', 16: 'arcanehydra', 17: 'archdemon', 18: 'voiddragon' };
+const BOSS_NAMES = { frog: 'Bog King', treant: 'Root Treant', beetle: 'Cave Beetle', golem: 'Stone Golem', gargoyle: 'Gargoyle', knight: 'Black Knight', harpy: 'Storm Harpy', hydra: 'Migration Hydra', sandwyrm: 'Sand Wyrm', ogre: 'Forge Ogre', shadowdemon: 'Shadow Demon', frostwyrm: 'Frost Wyrm', magmadrake: 'Magma Drake', lich: 'Lich', river: 'River Serpent', arcanehydra: 'Agent Hydra', archdemon: 'Archdemon', voiddragon: 'Void Dragon' };
+const ATTACK_NAMES = { frog: 'tongue lash', treant: 'root slam + thorns', beetle: 'acid spit', golem: 'fist slam', gargoyle: 'shriek', knight: 'sword sweep', harpy: 'lightning', hydra: 'water jet', sandwyrm: 'sand blast', ogre: 'hammer slam', shadowdemon: 'shadow bolts', frostwyrm: 'frost breath', magmadrake: 'fire breath', lich: 'soul bolts', river: 'lunge + spray', arcanehydra: 'arcane beam', archdemon: 'hellfire pillars', voiddragon: 'void breath' };
+
+// ---------------- MINIONS (40x40) ----------------
+const groundLine = (ctx, y = 38) => { };
+function mTadpole(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), hop = attack ? Math.sin(f * Math.PI) * 6 : 0, ox = attack ? -Math.sin(f * Math.PI) * 4 : 0;
+  ctx.save(); ctx.translate(ox, -hop);
+  taper(ctx, bez([26, 28], [32, 28 + sw * 3], [34, 34 - sw * 3], [38, 30 + sw * 4]), 7, 1.4, MD);
+  el(ctx, 17, 26, 12, 9.5, MD); el(ctx, 13, 28, 7, 5.5, LT, 0, false);
+  el(ctx, 20, 20, 4.4, 4.4, MD); el(ctx, 10, 21, 4, 4, MD);
+  eyeG(ctx, 7.6, 20, 3.4, 2.6, AMB); eyeG(ctx, 17.6, 18.6, 3.2, 2.4, AMB);
+  ctx.fillStyle = '#0b0b12'; ctx.fillRect(4, 29 + (attack ? 1 : 0), 7, 1.1);
+  el(ctx, 12, 35, 4, 2, DK, 0, false); el(ctx, 24, 35, 4, 2, DK, 0, false);
+  ctx.restore();
+}
+function mSapling(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), jump = attack ? Math.abs(Math.sin(f * Math.PI * 2)) * 5 : 0;
+  ctx.save(); ctx.translate(0, -jump);
+  taper(ctx, [[16, 30], [12, 38]], 4, 3, DK); taper(ctx, [[24, 30], [28 + sw, 38]], 4, 3, DK);
+  sh(ctx, [[14, 36], [14, 20], [18, 14], [26, 14], [28, 22], [26, 36]], MD);
+  taper(ctx, [[14, 22], [8, 24], [5, 29 + sw * 2]], 3, 1.6, MD); taper(ctx, [[27, 22], [32, 20], [35, 15 - sw * 2]], 3, 1.6, MD);
+  eyeG(ctx, 15.4, 20.6, 3, 1.8, GREEN); eyeG(ctx, 21, 20, 3, 1.8, GREEN);
+  ctx.fillStyle = '#0b0b12'; ctx.fillRect(17, 26, 5, 1.4);
+  [[12, 11, 7, 5], [22, 8, 8, 6], [28, 13, 5, 4], [17, 6, 5, 4]].forEach(([x, y, rx, ry]) => { el(ctx, x + sw * .7, y, rx, ry, MD, 0, false); });
+  ctx.fillStyle = LT[0]; ctx.fillRect(10, 9, 2, 1.4); ctx.fillRect(21, 5, 2, 1.4);
+  if (attack) for (let k = 0; k < 4; k++) { const t = (f + k * .25) % 1; ctx.fillStyle = GREEN[1]; ctx.fillRect(18 + Math.cos(k * 1.6 + f * 6) * 12, 12 + Math.sin(k * 1.6 + f * 6) * 8 + jump, 2, 1.4); }
+  ctx.restore();
+}
+function mGrub(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p);
+  const segs = [[32, 30], [26, 30], [20, 29.5], [15, 28], [11, 26]];
+  segs.forEach(([x, y], i) => { const r = 5.2 - i * .1 + (i === 1 ? .4 : 0), dy = Math.sin(p - i * .9) * 1.2; el(ctx, x, y + dy - (i === 4 ? 0 : 0), r, r - .4, MD); ctx.strokeStyle = DK[0]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x + 2, y + dy - r + 1); ctx.lineTo(x + 2, y + dy + r - 1); ctx.stroke(); });
+  [32, 26, 20, 15].forEach((x, i) => taper(ctx, [[x, 34], [x - 2, 37 + (i % 2)]], 2.6, 1.4, DK));
+  el(ctx, 9, 24 + sw * .5, 6, 5.4, MD);
+  const open = attack ? 3 : 0;
+  taper(ctx, [[5, 28], [1, 29 + open], [2, 33 + open]], 2.6, 1, LT); taper(ctx, [[9, 29], [6, 32], [7, 35]], 2.2, 1, LT);
+  eyeG(ctx, 6, 21.4, 3, 2, AMB);
+  if (attack && f > .25) { const t = (f - .25) / .75; for (let k = 0; k < 3; k++) { const x = 3 - t * 5 - k * 2; if (x < 0) continue; orb(ctx, x, 31 + t * 4 + k * .6, 1.8 - k * .4, GREEN); } }
+}
+function mPebble(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), hop = attack ? Math.abs(Math.sin(f * Math.PI)) * 7 : 0;
+  ctx.save(); ctx.translate(0, -hop);
+  sh(ctx, [[10, 36], [10, 28], [14, 26], [14, 36]], DK, false); sh(ctx, [[24, 36], [24, 28], [28, 26], [28, 36]], DK, false);
+  sh(ctx, [[8, 28], [11, 14], [20, 9], [30, 13], [32, 24], [28, 32], [14, 33]], MD);
+  sh(ctx, [[12, 14], [20, 10], [24, 16], [14, 20]], LT, false);
+  ctx.strokeStyle = DK[0]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(14, 20); ctx.lineTo(18, 28); ctx.lineTo(26, 30); ctx.stroke();
+  taper(ctx, [[8, 20], [3, 26], [3 + sw, 31]], 5, 4, MD); taper(ctx, [[31, 20], [36, 25], [36, 30 - sw]], 5, 4, DK);
+  ctx.fillStyle = '#0b0b12'; ctx.fillRect(13, 17, 14, 2.4); eyeG(ctx, 14, 17.6, 3.4, 1.8, AMB); eyeG(ctx, 21, 17.6, 3.4, 1.8, AMB);
+  ctx.fillStyle = FIRE[1]; ctx.fillRect(17, 25, 3, 1);
+  ctx.restore();
+  if (attack && f > .5 && f < .9) { const t = (f - .5) / .4; for (let k = 0; k < 6; k++) { ctx.fillStyle = k % 2 ? AMB[1] : AMB[0]; ctx.fillRect(18 + (k - 3) * t * 7, 37 - Math.sin(t * Math.PI) * 4 * (k % 3), 1.8, 1.8); } }
+}
+function mGargoylet(ctx, { f, attack }) {
+  const p = f * TAU, fl = Math.sin(p * 2), jit = attack ? Math.sin(f * 30) * .7 : 0;
+  ctx.save(); ctx.translate(jit, 2);
+  // wings: clear of the head, three distinct fingers
+  batWing(ctx, [24, 22], [32, 5 + fl * 2], [[38, 3 + fl * 2], [39, 14 + fl], [36, 24]], MD, DK, 3);
+  // tail with a spade
+  taper(ctx, bez([24, 32], [34, 36], [38, 30], [35 + fl * .6, 22]), 3.2, 1.2, DK); spike(ctx, 35 + fl * .6, 22, 0, -5, 2.4, LT);
+  // legs
+  taper(ctx, [[19, 32], [15, 36]], 4.4, 3.6, DK); sh(ctx, [[10, 35], [19, 35], [20, 38], [9, 38]], MD, false);
+  taper(ctx, [[25, 32], [27, 36]], 4.4, 3.6, DK); sh(ctx, [[22, 35], [31, 35], [32, 38], [21, 38]], MD, false);
+  // torso, arm on the plinth
+  sh(ctx, [[15, 22], [24, 20], [28, 30], [24, 34], [16, 33]], MD); taper(ctx, [[17, 24], [12, 30], [9, 36]], 4, 3, MD);
+  // head with stone ears + horns
+  sh(ctx, [[22, 14], [16, 9], [8, 11], [4, 16], [8, 21], [20, 21]], MD);
+  sh(ctx, [[5, 17], [14, 17], [13, 21 + (attack ? 3 : 0)], [6, 20 + (attack ? 3 : 0)]], DK, false);
+  taper(ctx, [[19, 10], [22, 2], [27, 0]], 3.4, 1, LT); taper(ctx, [[11, 9], [8, 1], [4, 1]], 3, 1, LT);
+  spike(ctx, 16, 10, -2, -9, 2.2, MD);
+  eyeG(ctx, 7.6, 13.6, 3.4, 2, RED); eyeG(ctx, 13, 13, 3, 1.8, RED);
+  ctx.restore();
+  if (attack && f > .3 && f < .85) { const t = (f - .3) / .55; for (let k = 0; k < 2; k++) { const r = 4 + t * 9 + k * 4; ctx.strokeStyle = RED[k ? 0 : 1]; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(6, 19, r, Math.PI - .8, Math.PI + .8); ctx.stroke(); } }
+}
+function mHelm(ctx, { f, attack }) {
+  const p = f * TAU, bob = Math.sin(p) * 1.6, th = attack ? Math.sin(f * Math.PI) * 9 : 0;
+  ctx.save(); ctx.translate(0, bob);
+  // sword hanging, point left
+  const sx = 24 - th, sy = 30;
+  sh(ctx, [[sx + 2, sy - 1.6], [sx - 15, sy + .2], [sx + 2, sy + 1.8]], LT, false); ctx.fillStyle = GOLD[1]; ctx.fillRect(sx + 2, sy - 3.4, 1.6, 7); ctx.fillStyle = DK[2]; ctx.fillRect(sx + 3.6, sy - .6, 6, 1.8);
+  sh(ctx, [[12, 10], [26, 8], [30, 20], [28, 26], [14, 26], [10, 18]], MD);
+  ctx.fillStyle = DK[0]; ctx.fillRect(9, 16, 13, 3.4); eyeG(ctx, 10, 16.6, 8, 2, RED);
+  ctx.fillStyle = LT[1]; ctx.fillRect(11, 21, 13, 1); [13, 16, 19, 22].forEach(x => ctx.fillRect(x, 22, 1, 3));
+  taper(ctx, bez([14, 10], [8, 8], [6, 4], [8, 0]), 3, 1, LT); taper(ctx, bez([25, 9], [32, 8], [34, 3], [32, -1]), 3, 1, LT);
+  taper(ctx, bez([28, 14], [34, 14], [38, 18 + Math.sin(p * 2) * 2], [39, 14 + Math.sin(p * 2) * 3]), 3, 1, DK);
+  ctx.restore();
+  if (attack && f > .3 && f < .7) { ctx.fillStyle = RED[1]; ctx.fillRect(sx - 14, sy + bob - 1, 4, 2); ctx.fillStyle = '#ffffff'; ctx.fillRect(sx - 14, sy + bob - .4, 4, .8); }
+}
+function mStorm(ctx, { f, attack }) {
+  const p = f * TAU, fl = Math.sin(p * 2);
+  ctx.save(); ctx.translate(0, 6);
+  hawkWing(ctx, [22, 22], -.3 + fl * .5, .4, DK, DK);
+  taper(ctx, [[25, 26], [34, 30]], 4, 2, DK);
+  el(ctx, 20, 24, 8, 6, MD, .4); taper(ctx, [[14, 22], [10, 17]], 5, 4, MD);
+  sh(ctx, [[10, 12], [14, 10], [16, 15], [12, 19], [6, 18]], MD);
+  sh(ctx, [[8, 14], [1, 17], [8, 18]], LT, false); eyeG(ctx, 8.4, 13, 2.6, 1.6, YEL);
+  taper(ctx, [[18, 30], [16, 35]], 2.4, 1.4, LT); taper(ctx, [[22, 30], [21, 36]], 2.4, 1.4, LT);
+  hawkWing(ctx, [23, 21], -.15 - fl * .6, .44, MD, MD);
+  ctx.restore();
+  if (attack && f > .2 && f < .85) { ctx.strokeStyle = YEL[1]; ctx.lineWidth = 1.6; ctx.beginPath(); let x = 2, y = 18; ctx.moveTo(x, y); for (let j = 0; j < 3; j++) { x -= 1; y += Math.sin(j * 3 + Math.floor(f * 14) * 2) * 3 + 1; ctx.lineTo(Math.max(0, x), y); } ctx.stroke(); ctx.fillStyle = YEL[2]; ctx.fillRect(0, y, 2, 2); }
+  else if (!attack && (f * 8 | 0) % 3 === 0) { ctx.fillStyle = YEL[1]; ctx.fillRect(30, 12, 2, 1.4); ctx.fillRect(33, 14, 1.4, 2); }
+}
+function mEel(ctx, { f, attack }) {
+  const p = f * TAU, wl = 31, wy = x => wl + Math.sin(x * .4 + p * 2) * 1;
+  const k = attack ? Math.sin(Math.min(1, f * 1.3) * Math.PI) : 0;
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, 40, wl + 1); ctx.clip();
+  // two humps trailing behind, then the raised neck
+  const pts = []; for (let i = 0; i <= 24; i++) { const x = 39 - i * 0.75; pts.push([x, wl + 3 - Math.max(0, Math.sin(i * .5 - p)) * 8]); }
+  taper(ctx, pts, 5, 8, MD); pts.forEach((q, i) => { if (i % 4 === 2 && q[1] < wl - 1) spike(ctx, q[0] + 1, q[1] - 2, 0, -4, 1.5, LT); });
+  const hx = 10 - k * 3, hy = 11 + k * 3;
+  const nk = bez([24, wl + 2], [26, 24], [14, 26 - k * 2], [hx + 4, hy + 3], 10);
+  taper(ctx, nk, 8, 6, MD); nk.forEach((q, i) => { if (i % 3 === 1 && i < 9) spike(ctx, q[0] + 3, q[1] - 1, 4, -2, 1.4, LT); });
+  head3(ctx, hx, hy, .22, .95, attack ? 2 + k * 5 : .8, MD, { frill: true, frillR: LT, eye: TEAL });
+  ctx.restore();
+  pool(ctx, 24, 31, 16, 4, p, [TEAL[0], TEAL[1]]);
+  if (attack && f > .25 && f < .8) { const t = (f - .25) / .55; for (let j = 0; j < 8; j++) { const tt = t * 1.3 - j * .06; if (tt < 0) continue; ctx.fillStyle = j % 2 ? TEAL[1] : TEAL[2]; ctx.fillRect(hx - 10 - tt * 8, hy + 5 + tt * 10 + tt * tt * 8, 1.8, 1.8); } }
+}
+function mScarab(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p);
+  [[14, 0], [21, 1.6], [28, 3.2]].forEach(([x, ph], i) => { const w = Math.sin(p + ph) * 1.4; taper(ctx, [[x, 28], [x - 5 + w, 24], [x - 8 + w * 1.6, 37]], 3, 1.6, i % 2 ? DK : MD); });
+  el(ctx, 22, 25, 13, 9.5, MD);
+  ctx.strokeStyle = GOLD[1]; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(22, 16); ctx.lineTo(22, 33); ctx.stroke();
+  ctx.fillStyle = AMB[1]; [[16, 20], [28, 20], [14, 26], [30, 26]].forEach(([x, y]) => ctx.fillRect(x, y, 2.4, 2.4)); ctx.fillStyle = AMB[0]; ctx.fillRect(21, 15, 2, 4);
+  sh(ctx, [[8, 26], [10, 18], [16, 16], [18, 26]], MD); sh(ctx, [[3, 28], [3, 24], [9, 22], [10, 28]], MD);
+  taper(ctx, bez([5, 23], [2, 18], [3, 13], [7, 11]), 3, 1, LT);
+  const op = attack ? 2.4 : 0; taper(ctx, [[3, 29], [0, 30 + op], [1, 33 + op]], 2.4, 1, LT);
+  eyeG(ctx, 5, 24, 2.4, 1.6, AMB);
+  if (attack && f > .3) { const t = (f - .3) / .7; for (let k = 0; k < 7; k++) { ctx.fillStyle = k % 2 ? SANDK[1] : SANDK[2]; ctx.fillRect(2 - t * 4 - k, 34 - Math.sin(k * 2.1) * 4 * t - t * 3, 1.6, 1.6); } }
+}
+function mEmber(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p);
+  sh(ctx, [[10, 36], [10, 30], [14, 28], [14, 36]], DK, false); sh(ctx, [[22, 36], [22, 30], [26, 28], [26, 36]], DK, false);
+  el(ctx, 18, 26, 9, 8, MD);
+  ctx.strokeStyle = FIRE[1]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(12, 24); ctx.lineTo(16, 28); ctx.lineTo(22, 26); ctx.lineTo(24, 30); ctx.stroke();
+  [[-6, 12, 5], [-1, 15, 7], [5, 12, 5.4], [10, 10, 3.6]].forEach(([dx, h, w], k) => { const hh = h + Math.sin(p * 3 + k * 1.3) * 2; sh(ctx, [[18 + dx - w / 2, 22], [18 + dx + Math.sin(p * 2 + k) * 1.4, 22 - hh], [18 + dx + w / 2, 22]], [FIRE[0], FIRE[1], FIRE[2]], false); });
+  ctx.fillStyle = FIRE[3]; ctx.fillRect(15, 18, 5, 4);
+  ctx.fillStyle = '#0b0b12'; ctx.fillRect(11, 22, 4.6, 2.2); ctx.fillRect(19, 22, 4.6, 2.2); ctx.fillStyle = FIRE[3]; ctx.fillRect(12, 22.4, 2.6, 1.4); ctx.fillRect(20, 22.4, 2.6, 1.4);
+  taper(ctx, [[10, 28], [5, 30], [4, 34 + sw]], 3, 2, MD); taper(ctx, [[27, 28], [32, 28 - (attack ? 6 : 0)], [34, 30 - (attack ? 6 : 0) + sw]], 3, 2, DK);
+  if (attack && f > .3) { const t = (f - .3) / .7; orb(ctx, 33 - t * 33, 24 - Math.sin(t * Math.PI) * 4, 2.8, FIRE); }
+}
+function mWisp(ctx, { f, attack }) {
+  const p = f * TAU, bob = Math.sin(p) * 2;
+  for (let k = 0; k < 4; k++) taper(ctx, bez([18 + k * 2, 24 + bob], [16 + k * 4 + Math.sin(p + k) * 4, 30], [26 + k * 2 + Math.cos(p + k) * 5, 34], [20 + k * 3 + Math.sin(p + k * 2) * 5, 40]), 7 - k, 1.2, k % 2 ? DK : MD);
+  sh(ctx, [[14, 24 + bob], [12, 14 + bob], [18, 8 + bob], [26, 12 + bob], [26, 24 + bob]], MD);
+  taper(ctx, bez([14, 12 + bob], [10, 6], [12, 2], [16, 1]), 3, 1, DK);
+  eyeG(ctx, 14, 16 + bob, 4, 2.6, PURP); eyeG(ctx, 21, 16 + bob, 3.4, 2.4, PURP);
+  taper(ctx, [[14, 24 + bob], [8, 28 + bob - (attack ? 4 : 0)], [4, 31 + bob - (attack ? 6 : 0)]], 3, 1.2, MD);
+  if (attack && f > .3) { const t = (f - .3) / .7; orb(ctx, 5 - t * 5, 25 + bob - t * 2, 2.6 * (1 - t * .3), PURP); }
+}
+function mWyrmling(ctx, { f, attack }, V) {
+  const p = f * TAU, fl = Math.sin(p * 2), R = V.R;
+  // wing: raised behind the shoulder, three finger bones
+  batWing(ctx, [22, 23], [29, 4 + fl * 2], [[37, 2 + fl * 2], [38, 12 + fl], [34, 20]], V.mem, R, 3);
+  [[37, 2 + fl * 2], [38, 12 + fl], [34, 20]].forEach(t => { ctx.strokeStyle = V.eye[0]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(29, 6 + fl * 2); ctx.lineTo(...lerp2([29, 6 + fl * 2], t, .8)); ctx.stroke(); });
+  // tail with a spade tip
+  taper(ctx, bez([26, 31], [34, 37], [38, 31], [36, 24 + Math.sin(p) * 2]), 5.4, 1.4, R); spike(ctx, 36, 24 + Math.sin(p) * 2, 0, -5, 2.6, LT);
+  // hind leg, body, front leg
+  taper(ctx, [[24, 31], [26, 37]], 5, 3.4, R); sh(ctx, [[22, 36], [30, 36], [31, 38], [22, 38]], R, false);
+  el(ctx, 21, 28, 8.4, 6, R, -.25);
+  taper(ctx, [[15, 31], [13, 37]], 4.6, 3.2, R); sh(ctx, [[9, 36], [16, 36], [17, 38], [9, 38]], R, false);
+  [0, 1, 2].forEach(k => spike(ctx, 19 + k * 4, 22 + k * 1.2, 1, -3.6, 1.3, LT));
+  // neck + head with snout, jaw, horns
+  taper(ctx, bez([16, 26], [12, 22], [13, 17], [11, 13]), 6.4, 4.4, R);
+  const open = attack ? 3 : .6;
+  sh(ctx, [[15, 11], [8, 9], [1, 12], [1, 15], [8, 16], [15, 16]], R);
+  sh(ctx, [[13, 15], [2, 15], [3, 18 + open], [12, 18 + open]], R, false);
+  taper(ctx, [[13, 9], [17, 3], [23, 2]], 3.2, 1, LT); taper(ctx, [[10, 9], [10, 3], [14, 0]], 2.6, 1, LT);
+  eyeG(ctx, 6, 11, 3, 1.6, V.eye);
+  if (attack && f > .3) { const t = (f - .3) / .7; for (let k = 0; k < 10; k++) { const d = t * 20 * (k / 10 + .4); ctx.fillStyle = V.br[k % 3]; ctx.fillRect(2 - d, 16 + Math.sin(k) * 2 + d * .3, 1.8, 1.8); } }
+}
+const WL_FROST = { R: ['#16263f', '#2f5680', '#5f97c8'], mem: ['#122036', '#22406a', '#3d6a9c'], eye: TEAL, br: ['#e6f4ff', '#b9fff8', '#ffffff'] };
+const WL_MAGMA = { R: ['#1a1210', '#4a3028', '#7a5a4a'], mem: ['#140c0a', '#30201a', '#503a30'], eye: FIRE, br: ['#ff7a1a', '#ffd23a', '#fff0b0'] };
+function mSkull(ctx, { f, attack }) {
+  const p = f * TAU, bob = Math.sin(p) * 2, jaw = attack ? Math.sin(f * Math.PI * 3) * 3 + 2 : 0;
+  for (let k = 0; k < 4; k++) sh(ctx, [[14 + k * 3, 6 + bob], [16 + k * 3, -1 + bob - Math.sin(p * 2 + k) * 2], [18 + k * 3, 6 + bob]], [GREEN[0], GREEN[1], GREEN[2]], false);
+  el(ctx, 20, 17 + bob, 11, 10, LT);
+  sh(ctx, [[12, 22 + bob], [28, 22 + bob], [26, 30 + bob + jaw], [14, 30 + bob + jaw]], LT, false);
+  ctx.fillStyle = DK[0]; [15, 18, 21, 24].forEach(x => ctx.fillRect(x, 26 + bob + jaw * .3, .9, 4 + jaw * .3)); ctx.fillRect(12, 25 + bob + jaw * .5, 16, .8);
+  ctx.fillStyle = '#0b0b12'; ctx.fill(ellipse(15, 17 + bob, 3.6, 3.6)); ctx.fill(ellipse(25, 17 + bob, 3.6, 3.6)); sh(ctx, [[19, 20 + bob], [21, 20 + bob], [20, 23 + bob]], DK, false);
+  orb(ctx, 14.6, 17 + bob, 1.9, GREEN); orb(ctx, 24.6, 17 + bob, 1.9, GREEN);
+  if (attack && f > .3) { const t = (f - .3) / .7; for (let k = 0; k < 3; k++) { const x = 8 - t * 10 - k * 2; if (x < 0) continue; orb(ctx, x, 26 + bob + k * 1.4, 2 - k * .4, GREEN); } }
+}
+function mSnake(ctx, { f, attack }) {
+  const p = f * TAU, st = attack ? Math.sin(Math.min(1, f * 1.4) * Math.PI) : 0;
+  // ground coils: two visible loops, tail tip at the right
+  const body = []; for (let i = 0; i <= 30; i++) { const t = i / 30; body.push([38 - t * 28, 35 + Math.sin(t * 13 - p) * 2.6 - Math.sin(t * Math.PI) * 1.5]); }
+  // S-curved neck rising to the head
+  const nk = bez([10, 35], [2, 31], [18, 24], [11 - st * 5, 15 + st * 2], 12);
+  taper(ctx, [...body, ...nk.slice(1)], 2.4, 7, MD);
+  for (let i = 3; i < body.length; i += 4) { ctx.fillStyle = DK[0]; ctx.fillRect(body[i][0] - 1, body[i][1] - 1.4, 2, 2); }
+  for (let i = 1; i < nk.length - 2; i += 3) { ctx.fillStyle = LT[1]; ctx.fillRect(nk[i][0] - 1.4, nk[i][1] - 1, 2.4, 1.2); }
+  const hx = 11 - st * 5, hy = 14 + st * 2;
+  // triangular head with the mouth open for the strike
+  const open = 1 + st * 5;
+  sh(ctx, [[hx + 5, hy - 4], [hx - 8, hy - 1], [hx - 9, hy + 1.4], [hx + 5, hy + 2]], MD);
+  sh(ctx, [[hx + 4, hy + 2], [hx - 8, hy + 2 + open], [hx - 7, hy + 4 + open], [hx + 4, hy + 5]], DK, false);
+  ctx.fillStyle = LT[2]; ctx.fillRect(hx - 7, hy + 1.6, 1, 2 + open * .4); ctx.fillRect(hx - 3, hy + 2, 1, 2 + open * .3);
+  spike(ctx, hx + 3, hy - 4, 2, -5, 1.6, MD);
+  eyeG(ctx, hx - 4, hy - 3, 3.2, 1.8, GREEN);
+  if (attack) { ctx.fillStyle = RED[1]; ctx.fillRect(hx - 13, hy + 1 + open * .5, 4, 1); for (let k = 0; k < 3; k++) { const t = (f * 3 + k * .3) % 1; ctx.fillStyle = GREEN[1]; ctx.fillRect(hx - 10 - t * 6, hy + 4 + open + t * 7, 1.6, 1.6); } }
+}
+function mCog(ctx, { f, attack }) {
+  const p = f * TAU, bob = Math.sin(p) * 1.6, cx = 20, cy = 19 + bob;
+  for (let k = 0; k < 8; k++) { const a = p * .5 + k * TAU / 8; spike(ctx, cx + Math.cos(a) * 11, cy + Math.sin(a) * 11, Math.cos(a) * 4, Math.sin(a) * 4, 2.4, LT); }
+  el(ctx, cx, cy, 11, 11, MD); el(ctx, cx, cy, 7.4, 7.4, DK, 0, false);
+  ctx.strokeStyle = LT[1]; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(cx, cy, 9.4, p, p + 2); ctx.stroke(); ctx.beginPath(); ctx.arc(cx, cy, 9.4, p + 3.14, p + 5.2); ctx.stroke();
+  const ex = cx - 1 - (attack ? 2 : 0), ec = attack ? Math.min(1, f * 2) : 0; ctx.fillStyle = PURP[0]; ctx.fill(ellipse(ex, cy, 5.4, 3.6 + ec)); ctx.fillStyle = PURP[1]; ctx.fill(ellipse(ex, cy, 4.2, 2.6 + ec * .6)); ctx.fillStyle = PURP[2]; ctx.fillRect(ex - 2, cy - 1, 2.4, 2);
+  taper(ctx, [[cx - 4, cy + 11], [cx - 6, 36]], 2.4, 1.6, DK); taper(ctx, [[cx + 4, cy + 11], [cx + 6, 36]], 2.4, 1.6, DK);
+  if (attack && f > .35 && f < .85) { const L = (cx - 6) * Math.min(1, (f - .35) * 4); ctx.fillStyle = PURP[0]; ctx.fillRect(cx - 7 - L, cy - 1.6, L, 3.4); ctx.fillStyle = PURP[1]; ctx.fillRect(cx - 7 - L, cy - .8, L, 1.8); ctx.fillStyle = PURP[2]; ctx.fillRect(cx - 7 - L, cy - .2, L, .8); }
+}
+function mFiend(ctx, { f, attack }) {
+  const p = f * TAU, sw = Math.sin(p), up = attack ? Math.sin(Math.min(1, f * 1.5) * Math.PI) : 0;
+  batWing(ctx, [22, 22], [30, 12 + sw * 2], [[38, 14 + sw * 2], [38, 24], [30, 28]], DK, DK, 2);
+  taper(ctx, bez([24, 32], [34, 36], [38, 30], [36 + sw, 24]), 3.4, 1, DK); spike(ctx, 36 + sw, 24, 3, -4, 2.4, LT);
+  taper(ctx, [[18, 30], [14, 36], [10, 38]], 5, 3.4, MD); taper(ctx, [[24, 30], [26, 36], [24, 38]], 5, 3.4, DK);
+  sh(ctx, [[14, 20], [26, 20], [27, 32], [16, 33]], MD);
+  sh(ctx, [[26, 8], [16, 6], [9, 10], [8, 17], [16, 19], [26, 16]], MD);
+  sh(ctx, [[9, 16], [16, 15], [16, 18 + up * 2], [10, 19 + up * 2]], DK, false);
+  taper(ctx, [[22, 6], [26, -1]], 3, 1, LT); taper(ctx, [[14, 5], [11, -2]], 3, 1, LT);
+  eyeG(ctx, 10, 11, 3.4, 2, FIRE); eyeG(ctx, 16, 10.4, 3, 1.8, FIRE);
+  const hand = [8 - up * 4, 24 - up * 6]; taper(ctx, [[16, 22], [11, 26 - up * 2], hand], 3.4, 2.4, MD);
+  if (attack) { const t = f; orb(ctx, hand[0] - 3 - Math.max(0, f - .4) * 20, hand[1] - 2, 2.6 + up, FIRE); } else { sh(ctx, [[hand[0] - 2, hand[1]], [hand[0], hand[1] - 5 - Math.sin(p * 3) * 1.4], [hand[0] + 2, hand[1]]], [FIRE[0], FIRE[1], FIRE[2]], false); }
+}
+function mVoidling(ctx, { f, attack }) {
+  const p = f * TAU, bob = Math.sin(p) * 1.8, cx = 20, cy = 16 + bob;
+  for (let k = 0; k < 6; k++) taper(ctx, bez([cx - 8 + k * 3.2, cy + 8], [cx - 12 + k * 4 + Math.sin(p + k) * 4, cy + 16], [cx - 6 + k * 3 + Math.cos(p + k * 1.3) * 5, cy + 22], [cx - 10 + k * 4.4 + Math.sin(p + k * 2) * 6, cy + 28]), 3.4, 1.1, k % 2 ? DK : MD);
+  el(ctx, cx, cy, 11, 10, MD);
+  for (let k = 0; k < 5; k++) spike(ctx, cx - 8 + k * 4, cy - 8, 0, -5 - (k % 2) * 2, 1.6, LT);
+  const op = attack ? 1.4 : 0; ctx.fillStyle = '#0b0b12'; ctx.fill(ellipse(cx - 1, cy, 8, 5.4 + op)); ctx.fillStyle = PURP[1]; ctx.fill(ellipse(cx - 2, cy, 5.8, 4 + op)); ctx.fillStyle = '#0b0b12'; ctx.fillRect(cx - 2.6, cy - 3.6 - op, 1.6, 7.2 + op * 2); ctx.fillStyle = PURP[2]; ctx.fillRect(cx - 5, cy - 2.4, 1.6, 1.6);
+  if (attack && f > .35) { const t = (f - .35) / .65; orb(ctx, cx - 10 - t * (cx - 10), cy + 1, 3.4 * (1 - t * .3), PURP); }
+}
+const mm = (draw, extraKeep) => ({ w: 40, h: 40, draw, palette: [...BASEP, ...extraKeep], keep: extraKeep, thick: false });
+const MINION_RIGS = {
+  tadpole: mm(mTadpole, [...AMB]),
+  sapling: mm(mSapling, [...GREEN]),
+  grub: mm(mGrub, [...AMB, ...GREEN]),
+  pebble: mm(mPebble, [...AMB, ...FIRE]),
+  gargoylet: mm(mGargoylet, [...RED]),
+  helm: mm(mHelm, [...RED, ...GOLD]),
+  stormling: mm(mStorm, [...YEL]),
+  eel: mm(mEel, [...TEAL]),
+  scarab: mm(mScarab, [...AMB, ...GOLD, ...SANDK]),
+  ember: mm(mEmber, [...FIRE]),
+  wisp: mm(mWisp, [...PURP]),
+  wyrmling_frost: { w: 40, h: 40, thick: false, draw: (c, o) => mWyrmling(c, o, WL_FROST), palette: [...BASEP, ...WL_FROST.R, ...WL_FROST.mem, ...TEAL, ...WL_FROST.br], keep: [...TEAL, ...WL_FROST.br] },
+  wyrmling_magma: { w: 40, h: 40, thick: false, draw: (c, o) => mWyrmling(c, o, WL_MAGMA), palette: [...BASEP, ...WL_MAGMA.R, ...WL_MAGMA.mem, ...FIRE], keep: [...FIRE] },
+  skull: mm(mSkull, [...GREEN]),
+  snakelet: mm(mSnake, [...GREEN, ...RED]),
+  cogeye: mm(mCog, [...PURP]),
+  fiend: mm(mFiend, [...FIRE]),
+  voidling: mm(mVoidling, [...PURP]),
+};
+[['tadpole', 1], ['pebble', 2], ['helm', 3], ['ember', 2], ['skull', 6], ['cogeye', 1]].forEach(([k, dy]) => lift(MINION_RIGS, k, dy));
+const WORLD_MINIONS = { 1: 'tadpole', 2: 'sapling', 3: 'grub', 4: 'pebble', 5: 'gargoylet', 6: 'helm', 7: 'stormling', 8: 'eel', 9: 'scarab', 10: 'ember', 11: 'wisp', 12: 'wyrmling_frost', 13: 'wyrmling_magma', 14: 'skull', 15: 'snakelet', 16: 'cogeye', 17: 'fiend', 18: 'voidling' };
+const MINION_ATTACKS = { tadpole: 'lunge hop', sapling: 'leaf whirl', grub: 'acid spit', pebble: 'stomp + dust', gargoylet: 'shriek', helm: 'sword thrust', stormling: 'spark bolt', eel: 'water spit', scarab: 'sand flick', ember: 'fireball', wisp: 'shadow orb', wyrmling_frost: 'frost puff', wyrmling_magma: 'ember breath', skull: 'flame spit', snakelet: 'venom strike', cogeye: 'laser beam', fiend: 'fireball', voidling: 'void orb' };
+const MINION_NAMES = { tadpole: 'Bog Tadpole', sapling: 'Walking Sapling', grub: 'Cave Grub', pebble: 'Pebble Golem', gargoylet: 'Stone Imp', helm: 'Haunted Helm', stormling: 'Stormling', eel: 'Tide Eel', scarab: 'Sand Scarab', ember: 'Ember Sprite', wisp: 'Shadow Wisp', wyrmling_frost: 'Frost Wyrmling', wyrmling_magma: 'Magma Wyrmling', skull: 'Flame Skull', snakelet: 'Reed Viper', cogeye: 'Cog Eye', fiend: 'Fiendling', voidling: 'Voidling' };
+
+// ---------------- frames helper ----------------
+function frames(rig, n, attack) {
+  const shade = { ramp: SHADOW.ramp, rim: SHADOW.rim, keep: rig.keep };
+  return Array.from({ length: n }, (_, i) => pixelize(rig.w, rig.h, ctx => rig.draw(ctx, { f: i / n, attack }), rig.palette, rig.thick === true, shade));
+}
+
+// ---------------- page ----------------
+(function () {
+  const players = [];
+  function card(host, rig, title, sub, scale, idleN, atkN, offset) {
+    const idle = frames(rig, idleN, false), atk = frames(rig, atkN, true), seq = [...idle, ...idle, ...idle, ...atk];
+    const d = document.createElement('div'); d.className = 'stagecard';
+    const img = new Image(); img.width = rig.w * scale; img.height = rig.h * scale; img.src = seq[0];
+    d.appendChild(img); d.insertAdjacentHTML('beforeend', `<b>${title}</b><span>${sub}</span>`); host.appendChild(d);
+    let i = offset % seq.length; players.push(() => { i = (i + 1) % seq.length; img.src = seq[i]; });
+  }
+  const B = document.getElementById('bosses'), M = document.getElementById('minions');
+  Object.entries(WORLD_BOSSES).forEach(([w, k]) => card(B, BOSS_RIGS[k], `World ${w} · ${BOSS_NAMES[k]}`, `${BOSS_RIGS[k].w}×${BOSS_RIGS[k].h} · attack: ${ATTACK_NAMES[k]}`, 3, 12, 14, w * 3));
+  Object.entries(WORLD_MINIONS).forEach(([w, k]) => card(M, MINION_RIGS[k], `World ${w} · ${MINION_NAMES[k]}`, `attack: ${MINION_ATTACKS[k]}`, 4, 10, 12, w * 2));
+  // review helper: #b6-12 shows bosses 6..11 only, #m0-9 minions only
+  const hm = location.hash.match(/^#([bm])(\d+)-(\d+)$/);
+  if (hm) { const host = hm[1] === 'b' ? B : M; document.querySelectorAll('.panel').forEach(pn => { if (!pn.contains(host)) pn.style.display = 'none'; }); [...host.children].forEach((c, i) => { if (i < +hm[2] || i >= +hm[3]) c.style.display = 'none'; }); host.style.gridTemplateColumns = 'repeat(3,1fr)'; }
+  setInterval(() => players.forEach(p => p()), 110);
+})();
+</script>

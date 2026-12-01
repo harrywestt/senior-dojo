@@ -1,0 +1,129 @@
+{
+  "monster": {
+    "name": "The Broadcast Hydra",
+    "taunt": "Cut off one retry and two duplicates grow back. Your users will hear from me twice, then a thousand times."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Support reports that about 0.1% of users get the same email twice. The duplicates cluster around deploys and Lambda timeouts. The email worker below reads from a standard SQS queue. What's the right fix?",
+      "code": {
+        "file": "EmailDeliveryHandler.cs",
+        "lang": "cs",
+        "source": "public async Task HandleAsync(SQSEvent.SQSMessage msg, CancellationToken ct)\n{\n    var job = JsonSerializer.Deserialize<SendEmailJob>(msg.Body)!;\n    var d = await db.Deliveries.SingleAsync(x => x.Id == job.DeliveryId, ct);\n    if (d.Status == DeliveryStatus.Sent) return;\n\n    await emailProvider.SendAsync(d.ToAddress, d.Subject, d.Html, ct);\n\n    d.Status = DeliveryStatus.Sent;\n    d.SentAt = DateTimeOffset.UtcNow;\n    await db.SaveChangesAsync(ct);\n}"
+      },
+      "options": [
+        "Move to an SQS FIFO queue so each message is delivered exactly once",
+        "Wrap the send and SaveChangesAsync in one database transaction so they commit together",
+        "Pass the delivery id to the provider as an idempotency key, and accept that the queue may redeliver",
+        "Raise the queue's visibility timeout to 15 minutes so messages aren't redelivered mid-send"
+      ],
+      "answer": 2,
+      "explanation": "The gap sits between 'email sent' and 'row marked Sent'. If the process dies in that gap, the message comes back and the status check still says 'not sent', so it sends again. You can't close that gap with infrastructure. The queue will sometimes deliver twice (that's at-least-once delivery), so the send itself has to be safe to repeat. Most email and SMS providers accept an idempotency key: send the same key twice and they deliver once. Where a provider doesn't, claim the row first (update it to 'Sending' with a check on the old status), and treat a crash mid-send as 'unknown' rather than 'retry blindly'.",
+      "tempting": "FIFO sounds like it fixes this. It doesn't. FIFO deduplication only drops repeat enqueues within a five-minute window. If your worker crashes after sending, the same message is still redelivered to it. The transaction option fails for a simpler reason: a database rollback can't unsend an email."
+    },
+    {
+      "type": "spot",
+      "prompt": "The orders service times out calling your ingest endpoint and retries. Users now see two identical 'Order shipped' in-app notifications, even though there's a unique index on (TenantId, DedupKey). Click the line that causes it.",
+      "code": {
+        "file": "NotificationIngest.cs",
+        "lang": "cs",
+        "source": "public async Task<Guid> EnqueueAsync(NotifyRequest req, CancellationToken ct)\n{\n    var notification = new Notification\n    {\n        Id = Guid.NewGuid(),\n        TenantId = req.TenantId,\n        RecipientId = req.RecipientId,\n        EventType = req.EventType,\n        DedupKey = $\"{req.EventType}:{req.EntityId}:{req.RecipientId}:{DateTime.UtcNow.Ticks}\",\n    };\n    db.Notifications.Add(notification);\n    db.Outbox.Add(OutboxMessage.For(notification));\n    await db.SaveChangesAsync(ct); // unique index on (TenantId, DedupKey)\n    return notification.Id;\n}"
+      },
+      "answerLine": 9,
+      "explanation": "A dedup key only works if a retry of the same request produces the same key. This one includes the current time, so every retry gets a fresh key, and the unique index never fires. Build the key only from things that identify the business event: the upstream event id, or the caller's Idempotency-Key header. When the insert hits the unique index, catch that violation and return the existing notification's id. The caller then gets the same answer as the first time. The Guid.NewGuid() on line 5 is fine. It's the row's identity, not its dedup identity."
+    },
+    {
+      "type": "multi",
+      "prompt": "Product says the platform must handle 1M notifications a day across email, Slack, Teams and in-app. You're sizing it for the design review. Select all that apply.",
+      "options": [
+        "The average is about 12 a second; size for bursts 10–50× that, not for the average",
+        "SQS can't sustain this volume, so put Kafka with partitioned topics in front of the workers",
+        "Give each channel its own queue and workers, so a slow Teams API can't hold up email",
+        "One Postgres instance can hold notification and delivery rows at this volume, with audit partitioned by month",
+        "Send synchronously inside the ingest request, so callers know the notification was delivered",
+        "Provider rate limits bite first (Slack allows about one message a second per channel), so throttle per tenant per channel"
+      ],
+      "answers": [
+        0,
+        2,
+        3,
+        5
+      ],
+      "explanation": "Do the arithmetic first. 1M a day is about 12 a second on average. Real traffic is bursty: a tenant's bulk import, or a Monday-morning digest run. So plan for a few hundred a second at peak. That is comfortably within SQS, Lambda or ECS workers, and a single RDS Postgres instance. Kafka would add operational cost here without buying you anything. The real bottlenecks are the providers' rate limits and one channel slowing the others down. Separate queues per channel stop one slow channel from blocking the rest. That's the bulkhead pattern: watertight compartments, so one leak doesn't sink the ship. Synchronous sending breaks the moment Teams has a bad afternoon. Ingest should accept the request, store it, and return 202."
+    },
+    {
+      "type": "order",
+      "prompt": "A tenant's billing service asks you to tell a user that an invoice is overdue. Put these steps in the order they should happen.",
+      "items": [
+        "Ingest API checks the idempotency key and resolves the tenant from the Auth0 token",
+        "Notification row and outbox row are written in one Postgres transaction",
+        "Outbox relay publishes the event to the fan-out queue",
+        "Fan-out resolves the recipient's channel preferences, quiet hours and digest rules",
+        "One delivery row per channel is created and pushed to that channel's queue",
+        "Channel worker takes a token from the tenant's rate-limit bucket and calls the provider",
+        "Attempt outcome and provider message id are appended to the audit log"
+      ],
+      "explanation": "Dedup and tenant identity come first, so nothing downstream ever handles a duplicate or an unowned request. The notification and its outbox row commit together. That way you never publish an event for a row that rolled back, and you never store a row that nobody publishes. (That's the transactional outbox.) Preferences are applied at fan-out, because one notification becomes several deliveries, one per channel. Rate limiting happens at the worker, right before the provider call, because that's where the provider's limit actually applies. Every attempt is audited, including failures. When a tenant asks 'did my customer get it?', the honest answer lives in that log."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each production situation to the response that fits it best.",
+      "pairs": [
+        {
+          "left": "Microsoft Teams webhooks fail for two hours; every Teams delivery is timing out",
+          "right": "Circuit breaker on the Teams channel, park messages, redrive once it recovers"
+        },
+        {
+          "left": "One tenant fires 200,000 notifications at once and everyone else's alerts sit behind them",
+          "right": "Per-tenant token buckets and fair scheduling across tenants"
+        },
+        {
+          "left": "A user gets 40 separate 'new comment' emails in an hour on one busy ticket",
+          "right": "Digest window: batch by recipient and topic, send one summary"
+        },
+        {
+          "left": "A delivery fails on every attempt because the email address is malformed",
+          "right": "Classify as permanent, stop retrying, send to the DLQ with the reason"
+        }
+      ],
+      "explanation": "A provider outage is a whole channel failing. Retrying each message individually just hammers a dead service. A circuit breaker notices the failure rate and stops calling for a while, like a fuse tripping. A noisy tenant is a fairness problem, not a capacity problem: without per-tenant limits, one customer's import becomes everyone's outage. Forty emails about one ticket is a product problem with an engineering fix: hold them for a few minutes and send one summary. A malformed address will never succeed. Retrying it wastes quota and buries real failures, so tell permanent errors from temporary ones and dead-letter the permanent ones straight away. (A DLQ, or dead-letter queue, is where messages go once you've given up on them.)"
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "The digest job runs every minute on two ECS tasks, both executing this against Postgres at its default isolation level. A batch becomes due at 09:00:00. What happens?",
+      "code": {
+        "file": "send_due_digests.sql",
+        "lang": "sql",
+        "source": "BEGIN;\n\nSELECT id, recipient_id, tenant_id\nFROM digest_batches\nWHERE status = 'pending'\n  AND send_after <= now()\nORDER BY send_after\nLIMIT 100;\n\n-- app enqueues one email per batch here\n\nUPDATE digest_batches SET status = 'sent'\nWHERE id = ANY(@ids);\nCOMMIT;"
+      },
+      "options": [
+        "Postgres serialises the two transactions, so each batch is sent exactly once",
+        "Both tasks can read the same pending batch and each enqueues its own copy of the digest",
+        "The second task blocks on the first, then re-reads and finds zero pending rows",
+        "The two UPDATEs deadlock, and Postgres rolls one back before anything is enqueued"
+      ],
+      "answer": 1,
+      "explanation": "A plain SELECT takes no locks. Under Read Committed, Postgres's default isolation level, both tasks see the same 'pending' rows at the same moment. Both enqueue an email, and both then mark the rows 'sent'. The second UPDATE succeeds too; it just overwrites the first. So the user gets two digests. The fix is to claim the rows before doing anything with them. Select with FOR UPDATE SKIP LOCKED, or run UPDATE ... SET status = 'claimed' ... RETURNING. Each task then gets its own rows, and nobody waits. Even then, give the email an idempotency key, because the enqueue can still repeat after a crash.",
+      "tempting": "'The second task blocks' is what you'd get with FOR UPDATE, so it feels familiar. Without that clause there's nothing to block on. Nothing in this script locks a row until the UPDATE, and by then both emails are already on their way."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Design a multi-tenant notification platform for a B2B SaaS. It needs email, Slack, Teams and in-app channels; per-user preferences and quiet hours; digesting; rate limits per channel and per tenant; retries; dedup; 1M notifications a day; and a full audit trail. Work through it in order: requirements and numbers → API → data model → architecture diagram → scaling and failure modes. Use the skeleton below. Bullet points are fine; the Mermaid block is for your diagram. Aim for decisions with reasons, not a list of AWS services.",
+    "starter": "## 1. Requirements\n- Functional:\n- Non-functional (latency, durability, isolation):\n- Numbers (avg/s, peak/s, storage per year):\n\n## 2. API\n- POST /v1/notifications  (headers? body? response?)\n- In-app: list / mark read / unread count\n- Preferences:\n\n## 3. Data model (Postgres)\n- notifications(...)\n- deliveries(...)\n- preferences(...)\n- digest_batches(...)\n- audit_events(...)\n- Key constraints / indexes:\n\n## 4. Architecture\n```mermaid\nflowchart LR\n  Caller[Tenant service] --> API[Ingest API]\n  API --> DB[(Postgres)]\n```\n\n## 5. Scaling and failure modes\n- Provider outage:\n- Noisy tenant:\n- Duplicate delivery:\n- Poison message:\n- Backlog / alarms:\n- Audit growth:",
+    "rubric": [
+      "Requirements state functional and non-functional needs, and turn 1M/day into an average and a realistic peak rate (4)",
+      "API: async ingest returning 202 with an Idempotency-Key, tenant taken from the Auth0 token rather than the body, plus in-app and preference endpoints (5)",
+      "Data model separates a notification from its per-channel deliveries, carries tenant_id throughout, has a unique dedup constraint and indexes for unread counts and due digests (6)",
+      "Architecture shows a transactional outbox, fan-out, a queue and worker per channel, and a DLQ, with a coherent diagram (6)",
+      "Preferences and digests: says where they're evaluated, how digest windows close, and re-checks opt-outs at send time (4)",
+      "Rate limiting per tenant per channel (e.g. token bucket), honours provider 429 Retry-After, keeps tenants fair (5)",
+      "Retries and dedup: assumes at-least-once delivery, makes sends idempotent, uses backoff with jitter, separates permanent from transient failures (5)",
+      "Failure modes and operations: circuit breaker per channel, queue-age alarms, audit retention and partitioning, tracing by notification id (5)"
+    ],
+    "max": 40
+  }
+}

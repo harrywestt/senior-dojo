@@ -1,0 +1,159 @@
+{
+  "oneLiner": "If the caller can do something specific about a failure, return it as a value; if nobody could have planned for it, throw, and let one global handler deal with it.",
+  "onTheJob": [
+    {
+      "title": "The try/catch ladder",
+      "story": "Every action in OrdersController has the same three catch blocks: not found to 404, invalid state to 409, everything else to 500. A new endpoint ships without the second block, so cancelling a shipped order returns a 500 and pages whoever is on call. The service was fine; the translation was copy-pasted and one copy was missing."
+    },
+    {
+      "title": "Three services, three failure styles",
+      "story": "The booking service throws ArgumentException for bad input, the pricing service returns null, and the voucher service returns a bool plus an out string. The frontend now has three ways to find out why a form failed, and two of them show the user 'Something went wrong'. Nobody decided this. It just accreted."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**Two kinds of failure.** Think of a post office. A parcel is addressed to a house that doesn't exist. The sorter stamps 'returned to sender', drops it in the return tray and carries on with the next parcel. Nobody panics. That's a normal part of the job. Now the sorting office catches fire. Alarms go, everyone leaves, and nothing carries on until the fire brigade has dealt with it.\n\nCode has the same two kinds:\n\n| Situation | Kind | Who can do something about it |\n|---|---|---|\n| Order 42 doesn't exist | expected | the caller: show a 404 |\n| Cancel an order that already shipped | expected | the caller: show a 409 |\n| Email field is empty | expected | the user: fix the form |\n| Postgres connection drops mid-request | exceptional | nobody in this method; ops |\n| Null reference from a bug | exceptional | a developer, tomorrow |\n\nExpected failures are part of the business rules. Exceptional failures mean the code or its environment is broken.\n\n**What an exception does.** When code throws an exception, normal flow stops. .NET walks back up the call stack (the chain of methods currently waiting for each other to finish) looking for a matching `catch`. Every method in between is skipped.\n\nThat's right for the fire: you can't carry on anyway. It's awkward for 'not found'. The signature `Task<Order> GetAsync(Guid id)` promises an order. It says nothing about the jump out of the side window. Callers have to learn from docs or scars which exceptions to catch.\n\n**What a result is.** A result is a small object that is either 'success, here's the value' or 'failure, here's why'. It's the returned-to-sender slip. The failure comes back through the normal door, in the same place the answer would have been.\n\n| Call | What you get |\n|---|---|\n| `GetAsync(42)`, order exists | `Ok(order)` |\n| `GetAsync(99)`, no such order | `Fail(NotFound, \"Order 99 does not exist\")` |\n| `GetAsync(42)`, database is down | an exception, no result at all |\n\nNow `Task<Result<Order>>` tells the truth: this can fail, and you must handle it. The last row is deliberate. The fire is still an exception.\n\n**Status codes and ProblemDetails.** Every HTTP response starts with a status code. `404` means 'that thing isn't there'. `409` means 'your request clashes with the current state'. `422` means 'I understood you, but the data is invalid'. `500` means 'the server broke'. Roughly: 4xx says the caller can fix it, 5xx says we have to.\n\nThe body of an error needs a shape too, or every endpoint invents its own. RFC 9457 defines one, called **ProblemDetails**:\n\n```json\n{\n  \"type\": \"https://errors.example.com/order.already_shipped\",\n  \"title\": \"Conflict\",\n  \"status\": 409,\n  \"detail\": \"Shipped orders can't be cancelled.\",\n  \"traceId\": \"00-4bf92f35...\"\n}\n```\n\n`type` is a stable identifier clients can switch on. `detail` is for humans. Extra fields like `traceId` are allowed. It travels as `application/problem+json`.\n\n**Stack traces.** When an exception is created, .NET records a stack trace: the list of methods that were running, with line numbers. It's the flight recorder, and the first thing you read in a bug report. Rethrowing badly can wipe it. That's why it comes up again below.\n\n**Discriminated unions (TypeScript).** A discriminated union is a type that is one of several shapes, each with a tag the compiler can check. Tiny example:\n\n```ts\ntype Result<T> = { ok: true; value: T } | { ok: false; error: string };\n\nconst r: Result<Order> = await load();\nr.value;            // compile error: r might be the failure shape\nif (r.ok) r.value;  // fine: inside the check, TypeScript knows it's the success shape\n```\n\nThe tag here is `ok`. Check it and the compiler narrows the type for you."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The rule.** Expected failures are values. Exceptional failures are exceptions. The test: could the caller reasonably do something specific about this? Show a message, pick another option, retry later? Then it's part of the method's contract, so it belongs in the return type. If not, throw, and let it rise to a place that logs it.\n\n**A `Result<T>` in C#.** It holds either a value or an `Error`, never both. The constructor is private, so the only ways in are `Ok(value)` and `Fail(error)`. Asking for `Value` on a failure throws, so a skipped check blows up loudly in a test instead of quietly handing you `default`. Libraries exist (ErrorOr, FluentResults, OneOf), but the core is about twenty lines.\n\nThe error carries a **kind** (`NotFound`, `Conflict`, `Validation`) and a stable code. It does not carry an HTTP status. The same service may be called from a controller, an SQS consumer and a Step Functions task, and only one of them speaks HTTP.\n\n**Railway-oriented chaining.** Picture the sorting line: look up the order, check it hasn't shipped, apply the cancellation. A parcel that gets a returned slip at station one rides straight to the end, skipping stations two and three. Each station only runs if the parcel is still on the success track.\n\nThat's railway-oriented programming: two tracks, success and failure, and a `Bind` method that means 'run the next step only if we're still on the success track'.\n\n```cs\nvar result = FindOrder(id)       // Result<Order>\n    .Bind(EnsureNotShipped)      // runs only if the last step succeeded\n    .Bind(MarkCancelled);        // same\n```\n\nThe first failure falls through to the end untouched. No `if (!ok) return` after every line. The catch: with `async` steps you need an async `Bind` on `Task<Result<T>>`, and that's where the style starts to feel clunky.\n\n**Map once, at the edge.** One function at the HTTP boundary turns error kind into status code and ProblemDetails. Add a new kind and you touch one switch, not forty controllers.\n\n**Rethrowing: three forms that look alike.**\n\n- `throw;` rethrows the current exception exactly as it was. The original stack trace is intact.\n- `throw ex;` throws the same object but resets the stack trace to this line. The trace now blames your catch block instead of the real source.\n- `throw new X(\"context\", ex)` wraps it. You get a new exception with the original attached as `InnerException`, so both traces survive. Use it when you're adding meaning, such as turning an `HttpRequestException` into a `PaymentGatewayException`.\n\nIf you aren't cleaning up, adding context or translating, don't catch at all.\n\n**The global handler.** `IExceptionHandler` (ASP.NET Core 8 and later) is the net under the building. Any exception nobody caught arrives there. It logs once with the full exception and a trace ID, then returns a 500 ProblemDetails with no internals in it. Handlers run in registration order, and returning `false` passes the exception to the next one. This replaces the catch-all in every controller.\n\n**TypeScript.** The frontend mirrors the backend. A fetch wrapper turns a ProblemDetails response into the `Result` union, and the component switches on `error.kind`.\n\nOne TanStack Query wrinkle. A thrown error in a `queryFn` becomes `isError`, and queries retry by default. A 404 isn't worth retrying. So return expected failures as data inside the `Result`, and throw only for 5xx and network failures. Then `isError` means 'something broke' and a retry actually makes sense."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals in a codebase that say 'use a Result':**\n\n- Controllers with try/catch ladders mapping exception types to status codes.\n- Exception classes like `OrderNotFoundException` thrown on routine paths, not just in disasters.\n- One service called from HTTP, a queue consumer and a scheduled job, each translating exceptions its own way.\n- Bulk work, such as importing 10,000 rows, where a bad row throws. Exceptions cost far more than returning a value, and a loop multiplies that.\n- A mix of `null`, `bool` and `(bool, string)` returns for failure.\n\n**The simpler alternative that is often enough.** A handful of domain exceptions (`NotFoundException`, `ConflictException`) plus one `IExceptionHandler` that maps them to ProblemDetails. That gives you one mapping place, no try/catch in controllers, and no new type for the team to learn. For a small CRUD service, many seniors would stop right there. A plain `Order?` return is also fine for a lookup that has exactly one way to fail.\n\n**What seniors argue about.**\n\n- **Library or hand-rolled?** A library saves time and brings its opinions. A 20-line type is easy to read and easy to change.\n- **Result everywhere, or only at boundaries?** A Result on every private helper is noise. Use it where a service meets an edge: HTTP, a queue, a job.\n- **Closed or open error set?** An enum or union gives you exhaustive switches. String codes are easier to extend across services.\n- **Fit with the language.** C# makes you build the type (or pull a package). TypeScript's union types make it nearly free. Match the weight of the pattern to the language you're in."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking platform has a `ConfirmBooking` operation. It's called from an HTTP endpoint when staff click 'Confirm', and from an SQS consumer when a payment webhook arrives.\n\nOriginally the service threw `BookingNotFoundException` and `InvalidStateException`. The controller had a try/catch ladder. The queue consumer had `catch (Exception)` around everything, because anything uncaught would make SQS redeliver the message.\n\nThen a customer cancelled a booking seconds before the payment webhook landed. The service threw `InvalidStateException`, the consumer treated it like any failure, and SQS redelivered the message five times before parking it in the dead-letter queue (the holding queue for messages that kept failing). Five retries could never have helped, because the booking was still cancelled. The dead-letter alarm woke someone up for a perfectly normal race.\n\nThe fix was to make the distinction visible in the types. `ConfirmAsync` now returns `Result<Booking>`.\n\n- **HTTP edge:** one `ToActionResult()` maps `NotFound` to 404 and `Conflict` to 409, each with a ProblemDetails body.\n- **Queue consumer:** a `Conflict` or `NotFound` result means 'acknowledge the message and log at information level'. Retrying is pointless.\n- **Real exceptions:** a Postgres timeout still throws. The consumer lets it propagate, so SQS retries it, which is correct because the outage may pass. The HTTP side lets it reach the `IExceptionHandler`, which logs once with the trace ID and returns a bland 500.\n\nOne more detail. EF Core's `DbUpdateConcurrencyException` (two writers updated the same row) is an expected outcome in a booking system. The service catches it and returns `Fail(Conflict, \"booking.modified\")`. It's the one place that catches an exception, because there it adds meaning.\n\nThe result: the retry behaviour now follows the type of failure, not whoever wrote the catch block."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **A catch-all that logs and returns null.** `catch (Exception ex) { _logger.LogError(ex, ...); return null; }` turns a database outage into 'not found'. The caller shows a 404, the real problem hides in a log line nobody reads, and the alert never fires. Let exceptional failures rise.\n- **Result types ignored silently.** Writing `await service.CancelAsync(id);` and discarding the return compiles without complaint, and the failure vanishes. Defences: make `Value` throw on failure, add an analyser rule that flags discarded results, and in TypeScript let the union force a check before `.value` is reachable.\n- **`throw ex;`.** It wipes the original stack trace. Use `throw;`, or wrap with the original as the inner exception.\n- **Wrapping without the inner exception.** `throw new Exception(ex.Message)` throws away the trace and the type. Always pass `ex` along.\n- **Catching `InvalidOperationException` as 'invalid state'.** EF Core and the framework throw it for their own reasons. Your controller will happily turn a real bug into a 409.\n- **The mirror-image mistake.** Catching a genuine outage and returning `Fail(Conflict, ...)` hides the fire behind a returned-to-sender slip. Only expected failures become values.\n- **Leaking exception messages into `detail`.** Stack traces and SQL fragments in a 500 body help attackers. The global handler returns a generic message plus a trace ID.\n- **Mapping in more than one place.** Once controllers start mapping errors themselves, you've rebuilt the try/catch ladder with extra steps.\n- **Returning 200 with `{ ok: false }`.** Clients, caches and monitoring all read the status code. Use the real one."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "before: every action translates exceptions by hand",
+      "source": "[HttpPost(\"{id:guid}/cancel\")]\npublic async Task<IActionResult> Cancel(Guid id, CancellationToken ct)\n{\n    try\n    {\n        var order = await _orders.CancelAsync(id, ct);\n        return Ok(order);\n    }\n    catch (OrderNotFoundException) { return NotFound(); }\n    catch (InvalidOperationException ex) { return Conflict(ex.Message); }\n    catch (Exception ex)\n    {\n        _logger.LogError(ex, \"Cancel failed for {OrderId}\", id);\n        return StatusCode(500);\n    }\n}",
+      "bad": [
+        9,
+        10,
+        11,
+        13,
+        14
+      ],
+      "good": []
+    },
+    {
+      "file": "OrderService.cs",
+      "lang": "cs",
+      "caption": "before: expected outcomes thrown as exceptions",
+      "source": "public async Task<Order> CancelAsync(Guid id, CancellationToken ct)\n{\n    var order = await _db.Orders.FirstOrDefaultAsync(o => o.Id == id, ct)\n        ?? throw new OrderNotFoundException(id);\n\n    if (order.Status == OrderStatus.Shipped)\n        throw new InvalidOperationException(\"Shipped orders can't be cancelled.\");\n\n    order.Status = OrderStatus.Cancelled;\n    await _db.SaveChangesAsync(ct);\n    return order;\n}",
+      "bad": [
+        4,
+        7
+      ],
+      "good": []
+    },
+    {
+      "file": "Result.cs",
+      "lang": "cs",
+      "caption": "after: a small Result type with a Bind for chaining",
+      "source": "public enum ErrorKind { Validation, NotFound, Conflict }\npublic sealed record Error(ErrorKind Kind, string Code, string Detail);\n\npublic sealed class Result<T>\n{\n    private readonly T? _value;\n    public Error? Error { get; }\n    public bool IsSuccess => Error is null;\n    public T Value => IsSuccess ? _value! : throw new InvalidOperationException(Error!.Code);\n\n    private Result(T? value, Error? error) { _value = value; Error = error; }\n    public static Result<T> Ok(T value) => new(value, null);\n    public static Result<T> Fail(Error error) => new(default, error);\n\n    public Result<U> Bind<U>(Func<T, Result<U>> next) =>\n        IsSuccess ? next(_value!) : Result<U>.Fail(Error!);\n}",
+      "bad": [],
+      "good": [
+        9,
+        15,
+        16
+      ]
+    },
+    {
+      "file": "OrderService.cs",
+      "lang": "cs",
+      "caption": "after: the signature admits it can fail, and says how",
+      "source": "public async Task<Result<Order>> CancelAsync(Guid id, CancellationToken ct)\n{\n    var order = await _db.Orders.FirstOrDefaultAsync(o => o.Id == id, ct);\n    if (order is null)\n        return Result<Order>.Fail(new(ErrorKind.NotFound, \"order.not_found\", $\"Order {id} does not exist.\"));\n\n    if (order.Status == OrderStatus.Shipped)\n        return Result<Order>.Fail(new(ErrorKind.Conflict, \"order.already_shipped\", \"Shipped orders can't be cancelled.\"));\n\n    order.Status = OrderStatus.Cancelled;\n    await _db.SaveChangesAsync(ct);\n    return Result<Order>.Ok(order);\n}",
+      "bad": [],
+      "good": [
+        1,
+        4,
+        5,
+        7,
+        8,
+        12
+      ]
+    },
+    {
+      "file": "ResultMapping.cs",
+      "lang": "cs",
+      "caption": "after: the single place that turns a Result into HTTP + ProblemDetails",
+      "source": "public static class ResultMapping\n{\n    public static IActionResult ToActionResult<T>(this Result<T> r) =>\n        r.IsSuccess ? new OkObjectResult(r.Value) : ToProblem(r.Error!);\n\n    private static ObjectResult ToProblem(Error e)\n    {\n        var status = e.Kind switch\n        {\n            ErrorKind.NotFound => 404,\n            ErrorKind.Conflict => 409,\n            _ => 422,\n        };\n        var body = new ProblemDetails { Status = status, Title = e.Kind.ToString(),\n            Detail = e.Detail, Type = $\"https://errors.example.com/{e.Code}\" };\n        return new ObjectResult(body) { StatusCode = status };\n    }\n}",
+      "bad": [],
+      "good": [
+        4,
+        10,
+        11,
+        12,
+        14,
+        15,
+        16
+      ]
+    },
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "after: no try/catch, no status codes, one line per action",
+      "source": "[ApiController, Route(\"orders\")]\npublic sealed class OrdersController(OrderService orders) : ControllerBase\n{\n    [HttpPost(\"{id:guid}/cancel\")]\n    public async Task<IActionResult> Cancel(Guid id, CancellationToken ct) =>\n        (await orders.CancelAsync(id, ct)).ToActionResult();\n\n    [HttpGet(\"{id:guid}\")]\n    public async Task<IActionResult> Get(Guid id, CancellationToken ct) =>\n        (await orders.GetAsync(id, ct)).ToActionResult();\n}",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        9,
+        10
+      ]
+    },
+    {
+      "file": "PaymentStep.cs",
+      "lang": "cs",
+      "caption": "rethrowing: one form destroys the trace, two keep it",
+      "source": "try { await _payments.CaptureAsync(order, ct); }\ncatch (HttpRequestException ex)\n{\n    throw ex; // stack trace now starts here, not at the real source\n}\ncatch (TimeoutException ex)\n{\n    throw new PaymentGatewayException($\"Capture timed out for order {order.Id}\", ex);\n}\ncatch (Exception)\n{\n    _metrics.Increment(\"capture.failed\");\n    throw; // original trace intact\n}",
+      "bad": [
+        4
+      ],
+      "good": [
+        8,
+        13
+      ]
+    },
+    {
+      "file": "GlobalExceptionHandler.cs",
+      "lang": "cs",
+      "caption": "after: one net under everything that is genuinely exceptional",
+      "source": "public sealed class GlobalExceptionHandler(ILogger<GlobalExceptionHandler> logger) : IExceptionHandler\n{\n    public async ValueTask<bool> TryHandleAsync(HttpContext ctx, Exception ex, CancellationToken ct)\n    {\n        logger.LogError(ex, \"Unhandled exception, trace {TraceId}\", ctx.TraceIdentifier);\n        var problem = new ProblemDetails { Status = 500, Title = \"Something went wrong\" };\n        problem.Extensions[\"traceId\"] = ctx.TraceIdentifier;\n        ctx.Response.StatusCode = 500;\n        await ctx.Response.WriteAsJsonAsync(problem, options: null,\n            contentType: \"application/problem+json\", cancellationToken: ct);\n        return true;\n    }\n}\n\n// Program.cs\nbuilder.Services.AddExceptionHandler<GlobalExceptionHandler>();\nbuilder.Services.AddProblemDetails();\napp.UseExceptionHandler();",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        11,
+        16,
+        18
+      ]
+    },
+    {
+      "file": "orders.ts",
+      "lang": "ts",
+      "caption": "after: the frontend gets the same idea as a discriminated union",
+      "source": "type AppError = { kind: \"not_found\" | \"conflict\" | \"validation\"; detail: string };\ntype Result<T> = { ok: true; value: T } | { ok: false; error: AppError };\n\nexport async function cancelOrder(id: string): Promise<Result<Order>> {\n  const res = await fetch(`/api/orders/${id}/cancel`, { method: \"POST\" });\n  if (res.ok) return { ok: true, value: (await res.json()) as Order };\n  if (res.status >= 500) throw new Error(`Server error ${res.status}`);\n  const { detail } = await res.json();\n  const kind = res.status === 404 ? \"not_found\" : res.status === 409 ? \"conflict\" : \"validation\";\n  return { ok: false, error: { kind, detail } };\n}\n\nasync function onCancel(id: string) {\n  const r = await cancelOrder(id);\n  if (!r.ok) return toast(r.error.detail);\n  render(r.value);\n}",
+      "bad": [],
+      "good": [
+        2,
+        7,
+        15,
+        16
+      ]
+    }
+  ],
+  "soundbite": "'Not found' is an expected outcome, so the service returns it as a Result with an error kind, and one mapper at the edge turns that into a 404 ProblemDetails. Only genuinely unexpected failures throw, and a global IExceptionHandler turns those into a logged 500 with a trace ID."
+}

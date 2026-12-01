@@ -1,0 +1,131 @@
+{
+  "monster": {
+    "name": "The Half-Baked Sous-Chef",
+    "taunt": "Your endpoint simmers after the diner has left, and your UI serves a dish the kitchen never cooked. Allez cuisine!"
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Users open the sales report, find it slow and click away. Postgres shows dozens of identical report queries still running minutes later, and the pool is running dry. What's the right first fix?",
+      "code": {
+        "file": "Endpoints/Reports.cs",
+        "lang": "cs",
+        "source": "app.MapGet(\"/reports/sales\", async (AppDbContext db, DateOnly from, DateOnly to) =>\n{\n    var rows = await db.Orders\n        .Where(o => o.PlacedOn >= from && o.PlacedOn <= to)\n        .GroupBy(o => o.PlacedOn)\n        .Select(g => new { Day = g.Key, Total = g.Sum(o => o.Total) })\n        .ToListAsync();\n\n    return Results.Ok(rows);\n});"
+      },
+      "options": [
+        "Wrap the query in Task.Run so it doesn't hold the request thread",
+        "Raise the Npgsql command timeout so queries finish instead of piling up",
+        "Add a CancellationToken parameter and pass it into ToListAsync",
+        "Cache the result in memory for five minutes, keyed by the date range"
+      ],
+      "answer": 2,
+      "explanation": "Nobody tells the query to stop. When the browser disconnects, ASP.NET signals it through the request's cancellation token. A minimal API fills a CancellationToken parameter with that token automatically. Pass it to ToListAsync and Npgsql sends Postgres a cancel request, so the abandoned work stops. That frees the connection for real users.",
+      "tempting": "Caching feels like a performance fix, but each user picks a different date range, so most requests miss the cache. Abandoned queries would still run to the end. Caching might come later. Stopping wasted work comes first."
+    },
+    {
+      "type": "spot",
+      "prompt": "On the orders screen, switching the tab from 'pending' to 'shipped' keeps showing the pending orders. They only change once something forces a refetch. Click the line that causes it.",
+      "code": {
+        "file": "components/OrdersTab.tsx",
+        "lang": "tsx",
+        "source": "type Status = 'pending' | 'shipped' | 'cancelled';\n\nexport function OrdersTab({ status }: { status: Status }) {\n  const { data, isPending } = useQuery({\n    queryKey: ['orders'],\n    queryFn: ({ signal }) => fetchOrders(status, signal),\n    staleTime: 30_000,\n  });\n\n  if (isPending) return <Spinner />;\n  return <OrderList orders={data} />;\n}"
+      },
+      "answerLine": 5,
+      "explanation": "TanStack Query looks up cached data by the query key, not by what the query function happens to read. Both tabs share the key ['orders'], so 'shipped' gets a cache hit on the pending data. That data is still fresh because of the 30-second staleTime, so nothing refetches. The fix is queryKey: ['orders', status]. Rule of thumb: every input the query function uses belongs in the key. The TanStack ESLint plugin flags this (exhaustive-deps)."
+    },
+    {
+      "type": "multi",
+      "prompt": "Code review. The service returns a Result whose Error is NotFound, AlreadyShipped or Forbidden. The React client needs to show a useful message for each. Which changes would you ask for? Select all that apply.",
+      "code": {
+        "file": "Endpoints/Orders.cs",
+        "lang": "cs",
+        "source": "app.MapPost(\"/orders/{id:guid}/cancel\",\n    async (Guid id, OrderService svc, CancellationToken ct) =>\n{\n    var result = await svc.CancelAsync(id, ct);\n\n    if (!result.IsSuccess)\n        return Results.BadRequest(result.Error);\n\n    return Results.Ok();\n});"
+      },
+      "options": [
+        "Drop the Result type: throw for not-found and shipped, and let exception middleware map them",
+        "Map NotFound to 404 rather than 400",
+        "Map AlreadyShipped to 409 Conflict",
+        "Remove the CancellationToken, since cancelling a state change halfway is dangerous",
+        "Return ProblemDetails (TypedResults.Problem) so every error has one shape the client can parse",
+        "Return 500 for any failure so the client's retry logic kicks in"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "Every failure comes back as 400 with whatever the Error object serialises to. The client can't tell 'doesn't exist' from 'too late' from 'not allowed'. Use the right status code for each (404, 409, 403) and wrap them in ProblemDetails (the standard error JSON: type, title, status, detail). The front end then has one shape to handle. Keep the Result type. These are expected outcomes, not exceptional ones, and exceptions here hide control flow and cost more. Keep the token too. EF's SaveChanges is transactional, so cancelling before commit leaves nothing half-done. Sending 500 for business rules makes clients retry things that will never succeed."
+    },
+    {
+      "type": "order",
+      "prompt": "You're adding an optimistic 'mark as sold out' toggle with TanStack Query. Put these in the order they happen for one click that the server rejects.",
+      "items": [
+        "Cancel any in-flight queries for ['dishes']",
+        "Snapshot the current ['dishes'] cache value",
+        "Write the guessed new value into the cache",
+        "Send the PATCH request to the API",
+        "Restore the snapshot from the mutation context",
+        "Invalidate ['dishes'] so the server's version replaces whatever is cached"
+      ],
+      "explanation": "onMutate runs before the request. First, cancel in-flight fetches. Otherwise a refetch that was already on its way lands after your guess and wipes it out. Then take the snapshot, write the guess and return the snapshot as context. Next, mutationFn sends the request. When it fails, onError puts the snapshot back. onSettled runs on success or failure and invalidates the key. That way the cache ends up matching the server, not your memory of it."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each production problem to the fix you'd reach for.",
+      "pairs": [
+        {
+          "left": "Two hosts edit the same booking. The later save silently overwrites the earlier one",
+          "right": "Optimistic concurrency token (Postgres xmin / row version), return 409 on mismatch"
+        },
+        {
+          "left": "A search box: a slow response for 'pa' arrives after the one for 'pasta' and replaces it",
+          "right": "Search term in the query key, with the AbortSignal passed to fetch"
+        },
+        {
+          "left": "An endpoint awaits three independent HTTP calls one after another, and p95 is their sum",
+          "right": "Start all three, then await Task.WhenAll"
+        },
+        {
+          "left": "A diner double-taps 'Pay' on a flaky connection and gets charged twice",
+          "right": "Idempotency key sent by the client and checked server-side"
+        }
+      ],
+      "explanation": "These are four different races, so each needs a different fix. Lost updates need the database to spot a stale write: the version token. Out-of-order responses need the client to know which answer belongs to which question, and the query key does that. Sequential awaits on independent work only add latency, and WhenAll overlaps them. Duplicate side effects need the server to recognise a repeat request, and that's what an idempotency key is for."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "A colleague 'parallelises' a lookup in a scoped service with one DbContext. A request arrives with five ids. What happens?",
+      "code": {
+        "file": "Services/OrderLookup.cs",
+        "lang": "cs",
+        "source": "public async Task<Order[]> LoadAsync(Guid[] ids, CancellationToken ct)\n{\n    var tasks = ids.Select(id => _db.Orders\n        .AsNoTracking()\n        .FirstAsync(o => o.Id == id, ct));\n\n    return await Task.WhenAll(tasks);\n}"
+      },
+      "options": [
+        "It's faster: all five queries run in parallel over the one connection",
+        "It deadlocks, because WhenAll blocks the request thread",
+        "It works, but the results come back in random order",
+        "InvalidOperationException: a second operation started on this context before the previous finished"
+      ],
+      "answer": 3,
+      "explanation": "A DbContext isn't thread-safe and runs one operation at a time. Select starts every FirstAsync straight away, so the second one starts while the first is still running, and EF throws. The real fix is simpler than any parallelism: one query with Where(o => ids.Contains(o.Id)). That's a single round trip and one SQL statement with an = ANY(@ids) filter.",
+      "tempting": "'Parallel means faster' is the instinct, but one context means one connection, and that connection carries one command at a time. Even with a context per task, five round trips lose to a single query."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Iron Chef round. Secret ingredient: dish availability. Build a mini vertical slice without AI help. Backend (.NET 10 minimal API): PATCH /dishes/{id}/availability takes { available, version }. It returns a Result from the service, maps not-found to 404 and a version mismatch to 409 as ProblemDetails, and passes the CancellationToken through. Frontend (React 19 + TanStack Query v5, TypeScript): a DishToggle that flips availability optimistically in the ['dishes'] cache and rolls back on error, then shows the ProblemDetails title. Finally, answer the three follow-ups at the bottom in 2-4 lines each.",
+    "starter": "// ===== Backend: Dishes.cs (.NET 10 minimal API, EF Core + Postgres) =====\npublic sealed record Dish(Guid Id, string Name, bool Available, uint Version);\npublic sealed record SetAvailability(bool Available, uint Version);\n\npublic abstract record DishError\n{\n    // TODO: model the expected failures (not found, version conflict)\n}\n\npublic sealed record Result<T>\n{\n    // TODO: either a value or a DishError\n}\n\npublic sealed class DishService(KitchenDb db)\n{\n    public async Task<Result<Dish>> SetAvailabilityAsync(\n        Guid id, SetAvailability cmd, CancellationToken ct)\n    {\n        // TODO\n        throw new NotImplementedException();\n    }\n}\n\n// TODO: app.MapPatch(\"/dishes/{id:guid}/availability\", ...)\n//       map Result -> TypedResults.Ok / TypedResults.Problem\n\n\n// ===== Frontend: DishToggle.tsx (React 19 + TanStack Query v5) =====\ntype Dish = { id: string; name: string; available: boolean; version: number };\ntype ProblemDetails = { type?: string; title: string; status: number; detail?: string };\n\nexport function DishToggle({ dish }: { dish: Dish }) {\n  const qc = useQueryClient();\n  // TODO: useMutation with onMutate / onError / onSettled\n  // TODO: render a toggle + the problem title on error\n}\n\n\n// ===== Follow-ups (2-4 lines each) =====\n// 1. Two chefs toggle the same dish at the same moment. What does your code do, and is that what you want?\n// 2. The list has 2,000 dishes and every toggle refetches all of them. What would you change?\n// 3. A chef taps the toggle five times quickly. What does the UI show meanwhile, and what does the server end up with?\n",
+    "rubric": [
+      "Result type models the expected failures (not found, version conflict) without throwing exceptions (6)",
+      "Endpoint maps each failure to the correct status (404/409) as ProblemDetails via TypedResults (6)",
+      "CancellationToken accepted and passed to every async EF call, with the concurrency token checked on save (5)",
+      "onMutate cancels ['dishes'] queries, snapshots, writes the optimistic value and returns the snapshot as context (8)",
+      "onError restores the snapshot, onSettled invalidates, and the same query key is used throughout (5)",
+      "TypeScript is typed end to end: no any, and the error is typed as ProblemDetails (4)",
+      "Three follow-ups answered with concrete reasoning (lost update vs 409, setQueryData/narrow invalidation, rapid-click ordering) (6)"
+    ],
+    "max": 40
+  }
+}

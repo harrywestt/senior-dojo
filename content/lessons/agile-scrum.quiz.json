@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Ticket-List Golem",
+    "taunt": "My Sprint Goal? Finish ORD-412, ORD-418, PAY-77 and whatever lands on Tuesday. Same as every sprint."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "For four sprints running, about half your capacity has gone on unplanned support: refund queries, stuck orders, a flaky SQS consumer. Every sprint misses its goal. What do you change first?",
+      "options": [
+        "Plan at 50% capacity from now on. The data says that's what you really have, so stop fighting it.",
+        "Ban support work mid-sprint. Queue it all for the next Sprint Planning so the sprint stays protected.",
+        "Measure support load, reserve it via a rotating support person, and backlog fixes for the top recurring causes.",
+        "Move to one-week sprints so each interruption costs less and the goal is easier to hit."
+      ],
+      "answer": 2,
+      "explanation": "Support work is real work, so it has to be visible and planned for. Measuring it tells you how much to reserve. A rotating support person means one developer absorbs the interruptions while the rest keep working towards the goal, and the rotation spreads the knowledge. The step most teams skip is the last one. Most support tickets come from a handful of causes, like the stuck-order bug or that flaky consumer. Put fixes for those in the Product Backlog and let the Product Owner order them against features. Then the 50% shrinks over time instead of becoming permanent.",
+      "tempting": "Planning at 50% is honest, and it will stop the missed goals. But it treats the symptom. Nobody owns cutting the load, so it quietly becomes 60% next quarter. Banning support fails faster: customers with stuck orders can't wait two weeks."
+    },
+    {
+      "type": "spot",
+      "prompt": "The team's Definition of Done says 'all tests pass in CI'. Last sprint, three stories marked Done shipped broken partial-refund logic. Their tests had been red on the PR the whole time. Click the line that causes it.",
+      "code": {
+        "file": ".github/workflows/ci.yml",
+        "lang": "yaml",
+        "source": "name: ci\non: [pull_request]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-dotnet@v4\n        with: { dotnet-version: '10.0.x' }\n      - run: dotnet build --warnaserror\n      - run: dotnet test --no-build\n        continue-on-error: true\n      - run: dotnet ef migrations has-pending-model-changes"
+      },
+      "answerLine": 12,
+      "explanation": "`continue-on-error: true` makes the test step report failure while the job still goes green. The PR shows a tick, so the merge goes through. The DoD says one thing and the pipeline enforces another. Usually someone added this line 'temporarily' to get past a flaky test. Keeping the DoD honest is a senior job. A DoD gate that can't fail isn't a gate. Remove the flag. Fix or quarantine the flaky test by name, and put a ticket on it so it gets fixed."
+    },
+    {
+      "type": "multi",
+      "prompt": "This is the Sprint 24 plan. The Product Owner asks you to rewrite the Sprint Goal so it helps the team make trade-offs mid-sprint. Which rewrites would work as a Sprint Goal? Select all that apply.",
+      "code": {
+        "file": "docs/sprints/sprint-24.md",
+        "lang": "markdown",
+        "source": "# Sprint 24 (2 Dec to 13 Dec)\n\n## Sprint Goal\nComplete ORD-412, ORD-418, PAY-77, PAY-81, NOT-15\nand the remaining bugs from Sprint 23.\n\n## Forecast\n- ORD-412 Split delivery across two addresses\n- PAY-77  Partial refund API\n- PAY-81  Partial refund: finance audit entry\n- NOT-15  Partial refund: customer email\n- ORD-418 Orders list: add column picker"
+      },
+      "options": [
+        "Finance can refund part of an order themselves, audited, without raising a support ticket.",
+        "Deliver 34 story points across Ordering and Payments.",
+        "Make good progress on ORD-412, PAY-77 and the Sprint 23 bugs.",
+        "Customers can split one order across two delivery addresses and check out once.",
+        "Everyone stays productive in their own area so nobody is blocked.",
+        "No duplicate card captures on webhook retries: zero duplicates in a 24-hour staging soak test."
+      ],
+      "answers": [
+        0,
+        3,
+        5
+      ],
+      "explanation": "A useful Sprint Goal is one outcome that someone outside the team would notice. It's what lets you say 'drop ORD-418, it doesn't serve the goal' on day six. The partial-refund rewrite fits this backlog best, because PAY-77, PAY-81 and NOT-15 all serve it. The split-delivery and duplicate-capture rewrites are also real outcomes you can check. A team would choose one of the three, not all of them. Story points measure effort, not value. 'Make progress on' is the ticket list again. 'Everyone stays productive' optimises for being busy and gives the team no shared direction."
+    },
+    {
+      "type": "order",
+      "prompt": "Your team starts Scrum properly next Monday. Put these in the order they happen within one sprint.",
+      "items": [
+        "Product Owner explains why this sprint matters; the team agrees one Sprint Goal",
+        "Developers pull in items that serve the goal and plan the first few days of work",
+        "Each morning, 15 minutes: are we still on track for the goal? Re-plan if not",
+        "Stakeholders use the working Increment and the Product Backlog is adjusted from what they say",
+        "The team inspects how it worked and commits to one concrete improvement"
+      ],
+      "explanation": "Sprint Planning comes first and answers three questions: why (the goal), what (the items) and how (the plan). It's timeboxed to 8 hours for a one-month sprint, and less for shorter ones. The Daily Scrum is 15 minutes for the Developers. It's about progress towards the goal, not a status report to a manager. The Sprint Review (up to 4 hours) is a working session with stakeholders, not a demo for applause. Its output is a changed backlog. The Retrospective comes last (up to 3 hours) and should produce one improvement the team actually acts on, ideally as an item in the next Sprint Backlog. Refinement isn't on this list because it isn't an event. It happens throughout the sprint."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the Scrum accountability or artefact that should resolve it.",
+      "pairs": [
+        {
+          "left": "Sales and Support argue every week about which of two features goes next",
+          "right": "Product Owner orders the Product Backlog and makes the call"
+        },
+        {
+          "left": "A story was 'done' but nobody tested the EF Core migration's rollback",
+          "right": "Definition of Done: tighten it so the Increment meets it every time"
+        },
+        {
+          "left": "Stand-up has turned into 15 minutes of everyone reporting to the engineering manager",
+          "right": "Scrum Master coaches the Daily back to the Developers and the Sprint Goal"
+        },
+        {
+          "left": "Deploys to ECS keep failing on the same Terraform drift and nobody fixes it",
+          "right": "Retrospective picks it as the improvement, added to the next Sprint Backlog"
+        }
+      ],
+      "explanation": "Each problem has an owner in Scrum. Ordering the backlog is the Product Owner's job. If stakeholders argue directly with developers, the team ends up being the referee. The Definition of Done is the quality bar for every Increment. If a gap keeps letting bugs through, change the DoD rather than relying on people to remember. The Daily belongs to the Developers. The Scrum Master's job is to protect that, not to collect updates. Recurring friction is what the Retrospective is for. It only counts if the fix gets capacity in the next sprint."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "Someone added this rule to the board automation. Since it went live, sprints start half-empty, and the risky 'second payment provider' work has failed the check for three months. What do you suggest in review?",
+      "code": {
+        "file": "board-automation/rules/canEnterSprint.ts",
+        "lang": "ts",
+        "source": "export function canEnterSprint(story: Story): boolean {\n  return (\n    story.designsSignedOff &&\n    story.apiContractFinal &&\n    story.acceptanceCriteria.length >= 5 &&\n    story.estimate !== undefined &&\n    story.estimate <= 3 &&\n    story.openQuestions.length === 0 &&\n    story.dependencies.every(d => d.status === \"Done\")\n  );\n}"
+      },
+      "options": [
+        "Keep the gate, but relax it: 3 acceptance criteria, estimate ≤ 5, allow up to 2 open questions.",
+        "Drop the hard gate; use these checks as refinement prompts and slice risky work with a timeboxed spike.",
+        "Add a `poOverride` flag so the Product Owner can force urgent stories past the check.",
+        "Have the Scrum Master answer open questions before refinement so more stories pass."
+      ],
+      "answer": 1,
+      "explanation": "This is a Definition of Ready turned into a hard gate. Every question must be answered before work can start, which is waterfall with extra steps. The work with the most unknowns is usually the work you most need to start. Used well, Ready is a checklist that guides refinement: do we understand the goal, is it small enough, what's still unknown? When something can't be made ready, slice it. A timeboxed spike (a short, fixed-length investigation) on 'can we capture a payment with provider B?' fits in a sprint and answers the open questions.",
+      "tempting": "Relaxing the numbers feels pragmatic, but it keeps the real flaw: a fixed gate that blocks anything uncertain. The payments work will still fail on 'apiContractFinal', because the contract is exactly what you need to discover."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "You're the senior on a team of three developers with a two-week sprint. Capacity is about 30 points, and support has averaged 20% of capacity over the last four sprints. Turn the messy backlog in the starter into a sprint. Write: (1) a one-sentence Sprint Goal, (2) the items that serve it, sliced or split if needed, with how you'll handle support, (3) what you're leaving out and why, (4) a Definition of Done that includes concrete CI gates for a .NET 10 / EF Core / Next.js stack.",
+    "starter": "# Backlog (unordered, as dumped by three stakeholders)\n1.  Partial refund API (Payments) - 8\n2.  Upgrade Next.js to latest minor - 3\n3.  BUG: duplicate card capture when provider webhook retries - 5\n4.  Dark mode for admin portal - 5\n5.  Partial refund: customer email notification - 3\n6.  Investigate slow orders list query (p95 4s) - ?\n7.  Refactor OrderService (2,400 lines) - 13\n8.  Partial refund: finance audit log entry - 3\n9.  Auth0 role 'finance-approver' for refunds - 2\n10. Terraform: move SQS queues into a module - 5\n11. CSV export of refunds for finance - 3\n12. 'Make checkout better' (from Sales) - ?\n13. BUG: booking confirmation email shows UTC times - 2\n14. Spike: evaluate a second payment provider - 3\n15. DLQ alarm on refunds SQS queue - 1\n\n## Sprint Goal\n\n\n## In the sprint (and why each serves the goal)\n\n\n## Support / unplanned work plan\n\n\n## Left out (and why)\n\n\n## Definition of Done\n",
+    "rubric": [
+      "Sprint Goal is one sentence, an outcome a user or finance would notice, not a list of ticket IDs (4)",
+      "Chosen items clearly serve the goal and fit roughly 24 points after reserving about 20% for support; unclear items like #6 are timeboxed or spiked, not guessed (4)",
+      "Left-out list names the tempting items (refactor, dark mode, 'make checkout better') with reasons; #3 is either included or explicitly justified because it's a live money bug (3)",
+      "DoD has real CI gates: build with warnings as errors, tests must pass (no continue-on-error), EF pending-model-changes or migration check, lint/typecheck for Next.js, dependency or security scan (4)",
+      "DoD also covers non-CI quality: code review, deployed to staging, logs/alarms in place (e.g. #15), feature flag or rollback path (2)",
+      "Support plan is concrete: reserved capacity, a named rotation, and how to escalate if an incident threatens the goal (3)"
+    ],
+    "max": 20
+  }
+}

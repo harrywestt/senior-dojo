@@ -1,0 +1,83 @@
+{
+  "oneLiner": "Store each fact once, in the table it belongs to, and let the database's constraints (not your app code) enforce how the facts relate.",
+  "onTheJob": [
+    {
+      "title": "The new feature's tables",
+      "story": "You're adding a 'documents' feature to a multi-tenant product. The first draft has a `shared_with` column holding '4,17,23', and the unique index on `reference` ignores `tenant_id`. Within a week, two customers hit 'reference already exists' because they both used DOC-001, and nobody can query who a document is shared with."
+    },
+    {
+      "title": "Settings: JSON or columns?",
+      "story": "Product wants per-tenant settings, so someone adds a `settings jsonb` column and moves on. Three months later, support asks for 'every tenant with email digests switched on'. The key is spelled `emailDigest`, `email_digest` and `digests` in different rows, and half the values are the string 'true' rather than a boolean."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Everything in this lesson builds on a few ideas. Here they are on a tiny library.\n\n**A table is a list of one kind of thing.** Each row is one thing. Each column is one fact about it.\n\n| id | title |\n|---|---|\n| 1 | Dune |\n| 2 | Emma |\n\nThe `id` column is the **primary key**: a value that is different on every row and never changes, so you can point at exactly one row.\n\n**A foreign key is a pointer to a row in another table.** A loan shouldn't copy the book's title. It stores the book's id.\n\n| loan_id | book_id | member_id | due |\n|---|---|---|---|\n| 10 | 1 | 1 | 3 Dec |\n| 11 | 2 | 1 | 5 Dec |\n\n`loans.book_id` is a **foreign key** (FK). The database refuses a loan with `book_id = 99` if no book 99 exists. Change a title once in `books` and every loan sees it.\n\n**One-to-many (1:N).** One member has many loans. Each loan has one member. The FK always goes on the 'many' side, so `loans.member_id` points at `members.id`.\n\n**One-to-one (1:1).** A member has at most one library card.\n\n| member_id | barcode |\n|---|---|\n| 1 | C-001 |\n| 2 | C-002 |\n\nThis is the same FK idea, plus a rule that `member_id` must be unique. Then a member can't get a second card. Often you just keep these columns on `members`. Split them out when the data is bulky, rarely read, or needs different permissions.\n\n**Many-to-many (M:N).** A book can have several authors. An author can write several books. Neither table can hold a single FK for this, so you add a third table with one row per pairing. It's called a **junction table**.\n\n| book_id | author_id |\n|---|---|\n| 1 | 1 |\n| 1 | 2 |\n\nHere book 1 (Good Omens) has authors 1 (Pratchett) and 2 (Gaiman). The primary key is the pair `(book_id, author_id)`. A key made of two or more columns is a **composite key**. It stops the same pairing appearing twice.\n\n**Constraints are rules the database enforces on every write.** There are four you'll use constantly:\n\n- `NOT NULL`: this column must have a value.\n- `UNIQUE`: no two rows may share this value (or this combination of values).\n- `CHECK`: any condition you write, such as `copies_total >= 0`.\n- `FOREIGN KEY`: the pointer must land on a real row.\n\n| insert | result |\n|---|---|\n| loan with `book_id = 99` | rejected (no such book) |\n| book with `copies_total = -1` | rejected (CHECK) |\n| second card for member 1 | rejected (UNIQUE) |\n| book with no title | rejected (NOT NULL) |\n\nThat's all the machinery. The rest is deciding where each fact goes."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Start with the mess.** Here's the table most people sketch first:\n\n| loan_id | member_name | member_email | book_title | authors |\n|---|---|---|---|---|\n| 10 | Asha | asha@x.com | Good Omens | Pratchett, Gaiman |\n| 11 | Asha | asha@x.com | Emma | Austen |\n| 12 | Ben | ben@x.com | Good Omens | Pratchett, Gaiman |\n\nThree bugs live in this shape, and no application code can fully fix them. Each is called an **anomaly**: a problem caused by how the table is laid out, not by a coding mistake.\n\n- **Update anomaly.** Asha changes her email. You fix rows 10 and 11 and miss nothing today, but one forgotten row later, the database holds two truths.\n- **Insert anomaly.** The library buys a new book. Nobody has borrowed it, so there's no loan row, and nowhere to record the book.\n- **Delete anomaly.** Ben's only loan is deleted after the retention period. Ben, as a person, disappears with it.\n\nAll three have one cause: a fact stored in more than one place, or two different things sharing a row. **Normalisation** is the habit of splitting tables until that stops happening. The levels are called normal forms.\n\n**1NF (first normal form): one value per cell.** The `authors` cell holds two names. You can't count authors, join to them or enforce that they exist. The fix is the junction table from earlier. A comma-separated list in a column is a 1NF violation.\n\n**2NF: every column depends on the whole key.** This only matters with a composite key. Suppose `book_authors(book_id, author_id, author_name)`. The name depends on `author_id` alone, not on the pair. Rename an author and you must edit many rows. Move `author_name` to `authors`.\n\n**3NF: columns depend on the key, not on each other.** Suppose `books(id, title, publisher_id, publisher_city)`. The city depends on the publisher, not on the book. Move it to `publishers`.\n\nThe one-line memory aid: every column depends on **the key, the whole key, and nothing but the key**. Third normal form (3NF) is where most business schemas should land.\n\n**Choosing keys.** A **natural key** is a real-world value that identifies a row, like an ISBN or an email. A **surrogate key** is a meaningless id the database invents. Natural keys look safe until they aren't: ISBNs get reused, mistyped or missing on old books, and emails change. So use a surrogate as the primary key, and put the natural key behind a `UNIQUE` constraint so it's still enforced.\n\nFor the surrogate, two options dominate:\n\n- **bigint identity**: 8 bytes, counts up, small indexes. But ids are guessable (`/invoices/1042`), and you can't generate them before the insert or merge data from two systems without clashes.\n- **UUIDv7**: 16 bytes, generated anywhere (your app can know the id before saving). The first part is a timestamp, so new rows land at the end of the index. An **index** is the sorted lookup structure the database keeps beside a table. Old random UUIDs (v4) land all over it, which makes inserts slower and the index bloated. Postgres 18 has `uuidv7()` built in, and .NET has `Guid.CreateVersion7()`.\n\nTrade-off: UUIDv7 costs more space. It buys safe public ids and easy client-side generation. For most multi-tenant APIs, that's worth it.\n\n**The tenant column.** A **tenant** is one customer organisation sharing your database with the others. Put `tenant_id` on every table, including junction tables. Then make uniqueness per tenant: `unique (tenant_id, isbn)`, not `unique (isbn)`. Two tenants can both have a book with ISBN 123, and neither should block the other.\n\nGo one step further. Add `unique (tenant_id, id)` to the parent, and make child foreign keys composite: `foreign key (tenant_id, book_id) references books (tenant_id, id)`. Now a bug in your code can't link tenant A's loan to tenant B's book. The database refuses it.\n\n**Constraints are documentation that can't go stale.** Read the DDL (the `CREATE TABLE` statements) and you know the rules: what's required, what's unique, what's a valid range. Code gets rewritten, but every service, migration script and late-night `psql` session still hits the same rules."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you need to normalise:**\n\n- The same value (an email, a plan name, an address) is copied across many rows.\n- You write `WHERE shared_with LIKE '%,17,%'`.\n- A status column has 'Active', 'active' and 'ACTIVE'.\n- Updating one thing means updating several tables in the right order, and someone sometimes forgets.\n\n**Simpler alternatives that are often enough:**\n\n- A short, fixed list of values (order status: `pending`, `paid`, `cancelled`) doesn't need a lookup table. A `CHECK (status in (...))` or a Postgres enum does the job.\n- A 1:1 table that's always read together with its parent can simply be extra columns.\n\n**Table, column or JSON?** Ask three questions about a piece of data.\n\n1. Will you filter, sort, join or aggregate on it?\n2. Must it obey a rule (required, unique, a valid range, a pointer to another row)?\n3. Is its shape the same for every row?\n\nTwo yeses mean a column, or a table if there are many of them per row. Use `jsonb` (Postgres's binary JSON column type, which can be indexed and queried) when the data is stored and shown as a blob, or when its shape genuinely varies per tenant, like custom fields. For settings, known flags such as `email_digest_enabled` deserve real columns with defaults. The tenant-defined extras can go in one `jsonb` column.\n\nThe usual path: start in a column, move to JSON never, move to JSON only when the shape truly varies.\n\n**Deliberate denormalisation.** Sometimes you copy a fact on purpose. Two common cases:\n\n- **Counters**: `members.active_loan_count`, so the dashboard doesn't count rows on every page view.\n- **Read models**: a flattened table or view built only to serve a screen quickly. (A read model is a copy of the data shaped for reading, not for correctness.)\n\nThe cost is that you now have two truths, and they will drift. So the rules are:\n\n- Keep the normalised tables as the source of truth.\n- Update the copy in the same transaction as the change, or with a trigger.\n- Have a job that can rebuild the copy from scratch, and a check that compares them.\n- Measure first. Denormalise because a query is slow, not because joins feel scary.\n\n**What seniors argue about:** UUIDv7 against bigint; lookup tables against enums; whether `jsonb` is a pragmatic escape hatch or the start of a swamp; and how much per-tenant safety belongs in the schema (composite FKs) versus Postgres row-level security (rules attached to a table that hide other tenants' rows from a query). Many teams use both."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A B2B SaaS has incidents, actions and risks. Product asks for comments on all three, 'and probably more later'.\n\nThe quick design is one `comments` table with `entity_type` ('incident', 'action', 'risk') and `entity_id`. It works on day one. Then the problems arrive. A foreign key must point at one specific table, so `entity_id` can't have one. Nothing stops a comment on incident 5 from being saved with `entity_type = 'risk'`. Deleting an incident leaves orphan comments, because the database doesn't know they're connected. A data fix later finds 4,000 of them. This is a **polymorphic FK**, and you've given up referential integrity: the guarantee that every pointer lands on a real row.\n\nThere are three sound alternatives.\n\n- **One nullable FK column per parent**, plus a `CHECK` that exactly one is set. This is the version in the code below. It's explicit and fully enforced. It scales fine to a handful of parents, and each new parent costs a migration.\n- **A separate comments table per parent** (`incident_comments`, `action_comments`). It's the cleanest integrity, with some repeated schema.\n- **A shared supertype**: every commentable thing gets a row in a small `entities` table, and comments point there. It's flexible, but every parent now has an extra join.\n\nThe team picks the first option. Then they make every FK composite with `tenant_id`, so a comment can never attach to another tenant's incident.\n\nThe incident list screen shows 'open actions: 3'. The first version counts rows per incident per page load. Once lists get slow, they add `open_action_count` to `incidents`. They update it in the same transaction that opens or closes an action. A nightly job recomputes it and logs any mismatch. That's the denormalisation: a copy, with its cost named and a way to repair it."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Comma-separated lists in a column.** No joins, no FKs, no uniqueness, and `LIKE '%1%'` matches 11 and 21. Use a junction table.\n- **Polymorphic FKs (`entity_type` + `entity_id`).** The database can't check the pointer, so orphans and wrong-type links pile up. Use one FK per parent with a `CHECK`, or separate tables.\n- **Forgetting `tenant_id` on child and junction tables.** Then isolation depends on every query remembering a filter.\n- **Uniqueness without the tenant.** `unique (email)` means one customer's data blocks another's. Use `unique (tenant_id, email)`.\n- **FKs that don't include the tenant.** A single-column FK can quietly join across tenants. Use a composite FK against `unique (tenant_id, id)`.\n- **Natural primary keys that change.** Emails, ISBNs and usernames end up as FKs everywhere, then need updating everywhere. Use a surrogate PK and keep the natural key as `UNIQUE`.\n- **Random UUIDv4 as a heavily written primary key.** Inserts scatter across the index. Prefer UUIDv7 or bigint identity.\n- **Everything nullable.** `NOT NULL` is the cheapest documentation you have. Add it by default, and allow NULL only when 'unknown' is a real state.\n- **`jsonb` as a dumping ground.** Data you filter on or must validate belongs in columns.\n- **Denormalised counters with no rebuild path.** They will drift. Keep the source of truth, a repair job and a comparison check.\n- **Over-normalising.** A separate table for a three-value status adds joins and nothing else. A `CHECK` is enough."
+    }
+  ],
+  "code": [
+    {
+      "file": "001_catalogue_before.sql",
+      "lang": "sql",
+      "caption": "before: a list in a cell, a pointer the database can't check, a copy that drifts, no tenant",
+      "source": "create table books (\n  id         serial primary key,\n  title      text,\n  author_ids text,          -- '4,17,23'\n  isbn       text,          -- nullable, not unique\n  copies_out int            -- updated by app code, drifts\n);\ncreate table comments (\n  id          serial primary key,\n  entity_type text,         -- 'book' | 'member'\n  entity_id   int,          -- points at... something\n  body        text\n);",
+      "bad": [
+        4,
+        5,
+        6,
+        10,
+        11
+      ],
+      "good": []
+    },
+    {
+      "file": "002_books_authors.sql",
+      "lang": "sql",
+      "caption": "after: junction table, surrogate key plus natural key, tenant-safe composite FKs",
+      "source": "create table books (\n  tenant_id    uuid not null,\n  id           uuid not null default uuidv7(),\n  isbn         text not null,\n  title        text not null,\n  copies_total int  not null check (copies_total >= 0),\n  primary key (id),\n  unique (tenant_id, id),\n  unique (tenant_id, isbn)\n);\ncreate table book_authors (\n  tenant_id uuid not null,\n  book_id   uuid not null,\n  author_id uuid not null,\n  primary key (book_id, author_id),\n  foreign key (tenant_id, book_id)   references books   (tenant_id, id),\n  foreign key (tenant_id, author_id) references authors (tenant_id, id)\n);",
+      "bad": [],
+      "good": [
+        6,
+        8,
+        9,
+        15,
+        16,
+        17
+      ]
+    },
+    {
+      "file": "003_comments.sql",
+      "lang": "sql",
+      "caption": "after: one real FK per parent, exactly one must be set, tenant enforced",
+      "source": "create table comments (\n  tenant_id uuid not null,\n  id        uuid not null default uuidv7(),\n  body      text not null,\n  book_id   uuid,\n  member_id uuid,\n  loan_id   uuid,\n  primary key (id),\n  foreign key (tenant_id, book_id)   references books   (tenant_id, id),\n  foreign key (tenant_id, member_id) references members (tenant_id, id),\n  foreign key (tenant_id, loan_id)   references loans   (tenant_id, id),\n  check (num_nonnulls(book_id, member_id, loan_id) = 1)\n);",
+      "bad": [],
+      "good": [
+        5,
+        6,
+        7,
+        9,
+        10,
+        11,
+        12
+      ]
+    }
+  ],
+  "soundbite": "I ask whether I'll filter, join or enforce a rule on it. If so it's a column, or a table if there are many per row. JSON is only for data that's stored and shown as a blob, or whose shape really varies per tenant. I normalise to 3NF so each fact lives once, put `tenant_id` and composite keys on every table, and denormalise only when a measured query needs it, keeping a way to rebuild the copy."
+}

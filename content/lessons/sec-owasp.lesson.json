@@ -1,0 +1,129 @@
+{
+  "oneLiner": "Treat everything from outside as hostile, check access on the server for every object, and remember CORS only loosens the browser's rules; it never protects your API.",
+  "onTheJob": [
+    {
+      "title": "The PR that glues SQL together",
+      "story": "A PR adds a customer search to the bookings admin screen. It builds the query as `\"... WHERE name LIKE '%\" + term + \"%'\"`, the tests pass, and it reads tidily. Searching for `' OR '1'='1` returns bookings from every tenant, and you're the reviewer who has to say why that's a breach and not a style nit."
+    },
+    {
+      "title": "The CORS error on the new frontend",
+      "story": "The new Next.js app on `app.example.com` gets a CORS error calling the API. Someone pastes in `SetIsOriginAllowed(_ => true)` with credentials enabled and the error vanishes. Now any website a logged-in user visits can read their orders through the browser, and nobody notices until a security review."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**Never trust input.** Anything in a request is chosen by someone you've never met: the body, the query string, headers, cookies, even file names. Your server's job is to treat all of it as data, never as instructions. Most of the OWASP Top 10 is a different way of forgetting that. (OWASP is a non-profit. Its Top 10 is a ranked list of the most common web-app flaws.)\n\n**Injection: data that becomes code.** A booking search glues the typed term into a SQL string:\n\n| term typed | SQL the server runs |\n|---|---|\n| `smith` | `SELECT * FROM bookings WHERE name = 'smith'` |\n| `' OR '1'='1` | `SELECT * FROM bookings WHERE name = '' OR '1'='1'` |\n\nThe second row returns every booking. The quote closed the string, and the rest was read as SQL. That's **injection**. The fix is a **parameterised query**: the SQL text and the values travel separately, so the database never parses a value as SQL.\n\n**XSS: data that becomes page code.** A user posts a comment. Your page puts it straight into the HTML:\n\n| comment | page inserts | readers see |\n|---|---|---|\n| `hello` | `hello` | hello |\n| `<script>steal()</script>` | the same text, unescaped | the script runs in their browser |\n| `<script>steal()</script>` | `&lt;script&gt;steal()&lt;/script&gt;` | the literal text, harmless |\n\nThe browser can't tell your script from the attacker's, so it runs both with your site's powers. That's **cross-site scripting (XSS)**. The fix is **escaping on output**: turn `<` into `&lt;` so it displays as text.\n\n**Origins and the same-origin policy.** An **origin** is scheme + host + port. `https://app.example.com` and `https://api.example.com` are two different origins. By default, a browser lets a page read responses only from its own origin. Otherwise `evil.test` could quietly read your bank balance using your logged-in session. That rule is the **same-origin policy**.\n\n**CORS: a permission slip.** Your own frontend on one origin often needs to read your API on another. **CORS (cross-origin resource sharing)** lets the API say, with a header like `Access-Control-Allow-Origin: https://app.example.com`, \"that origin may read my responses\".\n\n| caller | API allows | outcome |\n|---|---|---|\n| browser page on `app.example.com` | `app.example.com` | page can read the response |\n| browser page on `evil.test` | `app.example.com` | browser refuses to hand over the response |\n| `curl` or an attacker's server | anything | request works regardless |\n\nOnly browsers enforce it. It relaxes a browser rule. It guards nothing on the server.\n\n**Cookies and CSRF.** Browsers attach a site's cookies to every request to that site, even when another site triggered the request.\n\n1. Sam logs in to `bookings.example`. The browser stores a session cookie.\n2. Sam opens `evil.test`, which has a hidden form that POSTs to `bookings.example/cancel-all`.\n3. The browser sends it and attaches Sam's cookie.\n4. The server sees a valid session and cancels everything.\n\nThat's **cross-site request forgery (CSRF)**. The attacker can't read the response. They only need the action to happen."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The Top 10, one line each.** Newer editions reshuffle the order and merge entries, so learn the ideas, not the numbers.\n\n- **Broken access control.** Logged in is not the same as allowed. `GET /orders/123` returns the order to anyone with a session. Fix: on the server, check ownership or tenant for every object, ideally by filtering in the query itself.\n- **Cryptographic failures.** Plain HTTP, MD5 password hashes, secrets in logs, unencrypted backups. Fix: TLS everywhere, a slow password hash (the ASP.NET Identity hasher, argon2, bcrypt), encryption at rest with KMS.\n- **Injection.** SQL, shell, LDAP, NoSQL. Fix: parameters, never concatenation.\n- **Insecure design.** The plan is flawed, not the code. A password reset with no rate limit, or a coupon redeemable unlimited times. Fix: ask \"how would I abuse this?\" before building it.\n- **Security misconfiguration.** Debug pages on, a public S3 bucket, default credentials, an open security group, stack traces in responses.\n- **Vulnerable and outdated components.** A dependency with a known CVE (a published, numbered vulnerability). Fix: scan in CI and update.\n- **Authentication failures.** No MFA, long-lived tokens, a JWT accepted without checking signature, issuer and audience. Fix: use Auth0 and validate every token properly.\n- **Software and data integrity failures.** Trusting code or data you haven't verified: CI pulling `latest`, unsigned artefacts, deserialising untrusted payloads. Fix: pin versions, use lockfiles, verify.\n- **Logging and monitoring failures.** Failed logins nobody records, or nobody alerted. The flip side is logging tokens and card numbers.\n- **SSRF (server-side request forgery).** Your server fetches a URL the attacker chose. On AWS, the URL `http://169.254.169.254/` is the instance metadata endpoint, and it can hand over the role's credentials. (ECS tasks have a similar one at `169.254.170.2`.) Fix: allowlist destinations, block private and link-local addresses, require IMDSv2.\n\n**XSS comes in three kinds.**\n\n- **Stored:** the payload sits in your database and hits every reader.\n- **Reflected:** the payload is in the URL and your page echoes it back.\n- **DOM-based:** your own client JavaScript writes untrusted data into the page, for example with `innerHTML`. The server never sees it.\n\n**What React gives you.** React escapes anything you put in `{}`. `<p>{comment}</p>` is safe even if the comment is a script tag. The holes are the places you opt out:\n\n- `dangerouslySetInnerHTML` renders a raw HTML string. The name is the warning. If you truly need rich text, sanitise it first with a library such as DOMPurify.\n- `href={userUrl}` accepts `javascript:alert(1)`. Check that the scheme is `http` or `https`.\n- Writing to `ref.current.innerHTML`, or building HTML strings on the server, bypasses React entirely.\n\n**CSRF and SameSite.** The `SameSite` cookie attribute tells the browser when to attach the cookie:\n\n- `Strict`: only on requests that start from your own site.\n- `Lax`: also on top-level navigations by GET (clicking a link), but not on cross-site POSTs.\n- `None`: always, and it needs `Secure`.\n\nBrowsers now default to Lax, but set it explicitly. Lax isn't the whole answer. State-changing GET endpoints still get hit. Sibling subdomains count as the same site. So for cookie-authenticated apps, add an anti-forgery token or verify the `Origin` header on unsafe methods.\n\n**When header tokens make CSRF moot.** If your frontend sends `Authorization: Bearer <token>` from JavaScript, the browser never attaches it on its own. A forged form from `evil.test` can't carry it, so there's nothing to forge. The trade-off: a token that JavaScript can read is a token XSS can steal. An `HttpOnly` cookie (invisible to JavaScript) fixes that, but brings CSRF back."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals in a codebase that say \"look closer\".**\n\n- `+` or `$\"...\"` inside a string passed to `FromSqlRaw` or `ExecuteSqlRaw`.\n- `AllowAnyOrigin()`, `SetIsOriginAllowed(_ => true)`, or `Access-Control-Allow-Origin: *` next to credentials.\n- `dangerouslySetInnerHTML` anywhere.\n- An `HttpClient` call whose URL came from a request body, a webhook setting or an uploaded file.\n- Secrets in `.tfvars`, `appsettings.json` or Lambda environment variables.\n- A controller action that takes an `id` and never mentions the current user or tenant.\n\n**CORS: the simpler alternative is no CORS.** If the Next.js app proxies `/api/*` to the backend (a rewrite, or a route handler), the browser sees one origin and CORS never comes up. When you do need it, allowlist exact origins from configuration. Allowing every origin to make an error go away is deleting the symptom.\n\nAnd never forget what CORS can't do. It doesn't stop `curl`. It doesn't stop a forged form POST (the browser still sends it, it just won't show the page the response). Real protection is authentication and authorisation on the server.\n\n**`*` with credentials.** Browsers reject `Access-Control-Allow-Origin: *` on credentialed requests. Frameworks and \"fixes\" that echo back whatever `Origin` arrived get around that rule, and make things worse: every site can now read logged-in responses.\n\n**Security headers.**\n\n- **CSP (Content-Security-Policy)** tells the browser which scripts and resources may load, for example `script-src 'self' 'nonce-abc123'`. An injected script without the nonce is blocked, so it's a second wall behind escaping. Roll it out in `Content-Security-Policy-Report-Only` first so you see what would break.\n- **HSTS (HTTP Strict Transport Security)**, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, tells the browser to use HTTPS only for your host, which stops downgrade attacks.\n- Also worth setting: `X-Content-Type-Options: nosniff`, `frame-ancestors` in CSP (against clickjacking, where your page is hidden in a frame), and `Referrer-Policy`.\n\n**Secrets: SSM or Secrets Manager.** Both keep secrets out of git and out of image layers. Parameter Store `SecureString` is cheap and simple. Secrets Manager adds built-in rotation and cross-account sharing, at a price per secret. Pick Secrets Manager when you need rotation (database passwords), Parameter Store for the rest. Either way: fetch at runtime through an IAM role that can read only that secret.\n\n**Dependency scanning.** Run `dotnet list package --vulnerable`, `npm audit` and an image scanner such as Trivy in CI, plus Dependabot or Renovate for update PRs. Seniors argue about failing the build: fail on high severity with a fix available, and track the rest, or the team learns to ignore red builds."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A bookings platform for clinics launches a new Next.js frontend on `app.clinicbook.example`, with the API on `api.clinicbook.example`. The first call fails with a CORS error. A developer swaps in a policy that echoes any origin and allows credentials, and the page works.\n\nThe review before release goes in this order.\n\nFirst, CORS. The reviewer reverts it to a single exact origin from configuration. They also check which auth the API uses. It's an Auth0 bearer token in a header, so CSRF isn't a worry, and `AllowCredentials` can go too.\n\nSecond, the admin search from the PR. Concatenated SQL becomes an interpolated `FromSql` call, which EF Core turns into parameters. While there, the reviewer notices the query never filtered by tenant. A clinic could read another clinic's bookings just by guessing IDs. That's broken access control, and a worse bug than the injection.\n\nThird, a \"test my webhook\" button. It posts to whatever URL the customer typed. A tester points it at the metadata endpoint and reads the task role's credentials from the response. The fix is layered: HTTPS only, resolve the hostname and refuse private and link-local addresses, don't follow redirects, and send the request to the address you checked (otherwise an attacker's DNS can answer differently the second time). Then require IMDSv2 and shrink the role's permissions so a leak has a small blast radius.\n\nFourth, the Terraform. The SMTP password sits in a Lambda environment variable, so it lives in git, in Terraform state and in the console. It moves to Parameter Store, and the function reads it at runtime.\n\nLast, a CSP in report-only mode, HSTS on the API and frontend, and `npm audit` plus a package vulnerability check in the pipeline. None of it is clever. Each item is a wall that was missing."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **`Access-Control-Allow-Origin: *` with credentials.** Browsers refuse it. The usual \"fix\" is echoing back the request's `Origin`, which lets any site read logged-in responses. Allowlist exact origins.\n- **Treating CORS as protection.** It only governs what a browser page may read. `curl`, scripts and other servers ignore it, and simple cross-site POSTs are still sent.\n- **Fetching user-supplied URLs server-side.** That's SSRF. One request to `169.254.169.254` can return cloud credentials. Allowlist hosts, block private ranges, don't follow redirects blindly, require IMDSv2.\n- **Checking only that the user is logged in.** Every object access needs an ownership or tenant check on the server. Hiding a button in React is not access control.\n- **`dangerouslySetInnerHTML` with unsanitised data,** and `href` values that can start with `javascript:`.\n- **Building SQL with `+` or `$\"\"` into `FromSqlRaw`.** Use `FromSql` with interpolation, LINQ, or explicit parameters.\n- **Tokens in `localStorage` with no XSS defence.** One injected script and they're gone. Weigh `HttpOnly` cookies plus CSRF protection against header tokens.\n- **Secrets in environment variables, `.tfvars` or git history.** Deleting the file doesn't remove the history, so rotate the secret.\n- **Turning CSP on enforcing from day one.** Start with report-only, or you'll break your own analytics and fonts on release day.\n- **Logging request bodies or `Authorization` headers.** You've turned your logs into a credential store."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "before: SQL glued from user input, and no tenant filter",
+      "source": "[HttpGet(\"orders\")]\npublic async Task<IActionResult> Search(string customer)\n{\n    var sql = \"SELECT * FROM orders WHERE customer = '\" + customer + \"'\";\n    var rows = await db.Orders.FromSqlRaw(sql).ToListAsync();\n    return Ok(rows);\n}",
+      "bad": [
+        4,
+        5
+      ],
+      "good": []
+    },
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "after: parameterised by interpolation, scoped to the caller's tenant",
+      "source": "[HttpGet(\"orders\")]\npublic async Task<IActionResult> Search(string customer, ICurrentTenant tenant)\n{\n    var rows = await db.Orders\n        .FromSql($\"SELECT * FROM orders WHERE customer = {customer}\")\n        .Where(o => o.TenantId == tenant.Id)\n        .ToListAsync();\n    return Ok(rows);\n}",
+      "bad": [],
+      "good": [
+        2,
+        5,
+        6
+      ]
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "before: any origin may read credentialed responses",
+      "source": "builder.Services.AddCors(o => o.AddPolicy(\"web\", p => p\n    .SetIsOriginAllowed(_ => true)\n    .AllowAnyHeader()\n    .AllowAnyMethod()\n    .AllowCredentials()));",
+      "bad": [
+        2,
+        5
+      ],
+      "good": []
+    },
+    {
+      "file": "Program.cs",
+      "lang": "cs",
+      "caption": "after: exact origins from config, only the headers and methods the frontend uses",
+      "source": "var origins = builder.Configuration.GetSection(\"Cors:Origins\").Get<string[]>()!;\n\nbuilder.Services.AddCors(o => o.AddPolicy(\"web\", p => p\n    .WithOrigins(origins)\n    .WithHeaders(\"Content-Type\", \"Authorization\")\n    .WithMethods(\"GET\", \"POST\", \"PUT\", \"DELETE\")\n    .AllowCredentials()));",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "file": "WebhookEndpoints.cs",
+      "lang": "cs",
+      "caption": "before: the server fetches whatever URL the caller sends",
+      "source": "app.MapPost(\"/webhooks/test\", async (TestHookRequest req, HttpClient http) =>\n{\n    var res = await http.PostAsync(req.Url, JsonContent.Create(new { ping = true }));\n    return Results.Ok(new { status = (int)res.StatusCode });\n});",
+      "bad": [
+        3
+      ],
+      "good": []
+    },
+    {
+      "file": "WebhookEndpoints.cs",
+      "lang": "cs",
+      "caption": "after: HTTPS only, and the destination must resolve to a public address",
+      "source": "app.MapPost(\"/webhooks/test\", async (TestHookRequest req, IUrlGuard guard, HttpClient http) =>\n{\n    if (!Uri.TryCreate(req.Url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)\n        return Results.BadRequest(\"HTTPS URLs only\");\n    if (!await guard.IsPublicAddressAsync(uri))\n        return Results.BadRequest(\"URL not allowed\");\n    var res = await http.PostAsync(uri, JsonContent.Create(new { ping = true }));\n    return Results.Ok(new { status = (int)res.StatusCode });\n});",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "file": "notify.tf",
+      "lang": "hcl",
+      "caption": "before: production password in plain text, in git and in state",
+      "source": "resource \"aws_lambda_function\" \"notify\" {\n  function_name = \"notify\"\n  role          = aws_iam_role.notify.arn\n  handler       = \"Notify::Handler::Run\"\n  runtime       = \"dotnet10\"\n  environment {\n    variables = {\n      SMTP_PASSWORD = \"hunter2-prod\"\n    }\n  }\n}",
+      "bad": [
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "notify.tf",
+      "lang": "hcl",
+      "caption": "after: only the parameter name in config; the role may read just that one secret",
+      "source": "resource \"aws_lambda_function\" \"notify\" {\n  function_name = \"notify\"\n  role          = aws_iam_role.notify.arn\n  handler       = \"Notify::Handler::Run\"\n  runtime       = \"dotnet10\"\n  environment {\n    variables = { SMTP_PASSWORD_PARAM = \"/prod/notify/smtp-password\" }\n  }\n}\n\nresource \"aws_iam_role_policy\" \"read_smtp_secret\" {\n  role = aws_iam_role.notify.id\n  policy = jsonencode({\n    Version   = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Action = \"ssm:GetParameter\", Resource = aws_ssm_parameter.smtp.arn }]\n  })\n}",
+      "bad": [],
+      "good": [
+        7,
+        12,
+        15
+      ]
+    }
+  ],
+  "soundbite": "CORS doesn't protect the API. It's the browser agreeing to let one site read another's responses, so allowing every origin removes a safeguard instead of fixing the bug. I'd find the exact origin or header that's missing, allowlist just that, and keep the real protection in authentication and authorisation on the server."
+}

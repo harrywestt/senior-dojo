@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Forged Visa",
+    "taunt": "Your API checks the stamp. It never asks who printed the passport."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A teammate opens a PR for the first multi-tenant endpoint. Every customer is an Auth0 Organization, and the Next.js BFF forwards an X-Org-Id header taken from the URL the user is on. What do you ask for?",
+      "code": {
+        "file": "Orders/OrderEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapGet(\"/api/orders\", async (\n    [FromHeader(Name = \"X-Org-Id\")] string orgId,\n    ClaimsPrincipal user,\n    AppDbContext db) =>\n{\n    if (!user.HasClaim(\"permissions\", \"orders:read\"))\n        return Results.Forbid();\n\n    var orders = await db.Orders\n        .Where(o => o.OrgId == orgId)\n        .ToListAsync();\n    return Results.Ok(orders);\n}).RequireAuthorization();"
+      },
+      "options": [
+        "Nothing. RequireAuthorization means the caller is signed in, so the header can be trusted.",
+        "Call the Management API on each request to confirm the user belongs to the org in the header.",
+        "Read org_id from the validated token, drop the header, and return 403 if the claim is missing.",
+        "Move the org id into the query string so it's captured in the access logs for auditing."
+      ],
+      "answer": 2,
+      "explanation": "A signed-in user can still send any header they like. Priya from Acme edits X-Org-Id to Globex's id and reads Globex's orders, with a perfectly valid token. The org she actually signed into is inside the access token, which Auth0 signed and your API validated. So take the tenant from the token and nowhere else. (Letting the client choose which tenant's data it sees is a broken-access-control bug, the most common kind.)",
+      "tempting": "The Management API check does close the hole, but it adds a network call and a rate-limited dependency to every request. The token already carries the answer, signed, for free."
+    },
+    {
+      "type": "spot",
+      "prompt": "This post-login Action adds a tenant claim. A pen tester signs in as a user of one customer and gets a token stamped with another customer's tenant id. Click the line that causes it.",
+      "code": {
+        "file": "actions/add-tenant-claim.js",
+        "lang": "js",
+        "source": "exports.onExecutePostLogin = async (event, api) => {\n  const ns = \"https://dojo-saas.example/\";\n  const orgId = event.request.query.org_hint;\n  if (!orgId) {\n    api.access.deny(\"Sign in through your organisation.\");\n    return;\n  }\n  api.accessToken.setCustomClaim(`${ns}tenant_id`, orgId);\n  api.idToken.setCustomClaim(`${ns}tenant_id`, orgId);\n};"
+      },
+      "answerLine": 3,
+      "explanation": "event.request.query is whatever was in the /authorize URL. Anyone can edit a URL. Auth0 then signs that value into the token, and from then on it looks trustworthy. The fix is event.organization?.id. Auth0 only sets that after it has checked the user really is a member of the org they're logging into. The rule: claims you add in an Action must come from data Auth0 or your backend has verified, never from the request."
+    },
+    {
+      "type": "multi",
+      "prompt": "A customer admin removes a contractor from their Organization at 10:00. At 10:25 the contractor is still placing orders through your Next.js app. Access tokens last 24 hours. Which changes would actually shrink that window? Select all that apply.",
+      "options": [
+        "Cut the API's access-token lifetime to 10–15 minutes and let the BFF refresh silently.",
+        "On removal, call the Management API (via an M2M app) to revoke the user's refresh tokens and sessions.",
+        "For high-risk endpoints, check membership in your own database as well as the token.",
+        "Cut the ID token lifetime to 5 minutes.",
+        "Increase how often the .NET API refreshes Auth0's signing keys (JWKS)."
+      ],
+      "answers": [
+        0,
+        1,
+        2
+      ],
+      "explanation": "Your API checks the token itself and never calls Auth0. So a 24-hour token works for 24 hours, whatever happened to the user in the meantime. Shorter access tokens close that gap. Revoking refresh tokens and sessions stops the BFF fetching new ones. A database check covers the actions you can't let run for even 15 minutes. The ID token only tells Next.js who signed in; the API never sees it. Signing keys don't change when a user is removed. Logout has the same three layers. Clearing the Next.js cookie is a local logout. Auth0's SSO session, and possibly the customer's identity provider session (federated logout), can still sign the user straight back in."
+    },
+    {
+      "type": "order",
+      "prompt": "A new customer, Northwind, wants their staff to sign in with their own Okta. Put the onboarding steps in the order you should do them.",
+      "items": [
+        "Collect Northwind's IdP details: OIDC issuer, client id and secret, or SAML metadata",
+        "Add the enterprise connection and the Northwind Organization, with that connection enabled on it, to the Terraform repo",
+        "Apply to the QA tenant and sign in through Northwind's org with a test account they provide",
+        "Merge, and let the CI pipeline apply the same change to the prod tenant",
+        "Invite Northwind's admin to the prod Organization, or turn on auto-membership for their connection"
+      ],
+      "explanation": "You can't define the connection until you have their IdP details. Putting it in code first means QA and prod get the exact same definition. Testing on QA catches a wrong claim mapping or callback URL before a real customer does. Membership comes last. Invite the admin before the connection works and they click a link that fails. That's a bad first impression on day one."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the Auth0 setup that handles it.",
+      "pairs": [
+        {
+          "left": "A nightly billing job needs to call your .NET API with no user present",
+          "right": "An M2M application using the client-credentials grant"
+        },
+        {
+          "left": "The .NET API must reject tokens that were issued for a different service",
+          "right": "An API registered with its own identifier, validated as the audience"
+        },
+        {
+          "left": "One customer wants their staff to use their company's Entra ID",
+          "right": "An enterprise connection enabled only on that customer's Organization"
+        },
+        {
+          "left": "QA keeps drifting from prod after quick fixes in the dashboard",
+          "right": "Deploy CLI or Terraform per tenant, applied from CI"
+        }
+      ],
+      "explanation": "Applications are the things that ask for tokens: the SPA, the regular web app, or a machine (M2M). APIs are the things tokens are for. The audience in the token says which API it's for, so a token meant for another service fails validation. Enabling a connection per Organization means Northwind's Okta button never shows up for Globex. And drift ends when the dashboard stops being where you make changes. Every tenant is built from the same code, and in prod the dashboard is read-only in practice."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "RBAC is switched on for the API. The user has a role that includes orders:write. 'Add Permissions in the Access Token' was left off. The user's token is valid. What happens when they POST an order?",
+      "code": {
+        "file": "Program.cs",
+        "lang": "cs",
+        "source": "builder.Services\n    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)\n    .AddJwtBearer(o =>\n    {\n        o.Authority = \"https://dojo-prod.eu.auth0.com/\";\n        o.Audience = \"https://api.dojo-saas.example\";\n    });\n\nbuilder.Services.AddAuthorization(o =>\n    o.AddPolicy(\"orders:write\", p =>\n        p.RequireClaim(\"permissions\", \"orders:write\")));"
+      },
+      "options": [
+        "200 — the role is assigned in Auth0, so the permission applies.",
+        "403 — the policy should use RequireRole, because Auth0 sends roles by default.",
+        "401 — the token fails validation because RBAC changes the audience.",
+        "403 — the token is valid but has no permissions claim, so the policy fails."
+      ],
+      "answer": 3,
+      "explanation": "Your API only knows what's written in the token. With RBAC on but 'Add Permissions in the Access Token' off, Auth0 enforces the permissions on its side but never writes them into the token. The token passes validation, so the user is authenticated: you get 403, not 401. Turn the toggle on and the token carries a permissions array. JwtBearer turns each entry into its own claim, and the policy passes.",
+      "tempting": "Auth0 doesn't put roles in access tokens by default either. You'd need an Action for that. And checking permissions rather than roles is the better design anyway: roles can change shape over time, while 'orders:write' is the actual thing the endpoint needs."
+    }
+  ],
+  "special": {
+    "kind": "diagram",
+    "prompt": "Design the Auth0 setup for a B2B SaaS with many customer organisations. In a short note above the diagram, cover: tenants per environment; which applications and APIs you register; how Organizations, connections and invitations work; roles and permissions; a post-login Action that adds a tenant claim; and how config-as-code stops drift. Then finish the Mermaid sequence diagram of an invited user logging in: Auth0 org → Action → token claims → Next.js session → BFF proxy → .NET API policy.",
+    "starter": "%% Setup notes:\n%% Tenants:\n%% Applications / APIs:\n%% Organizations & connections:\n%% Roles & permissions:\n%% Config-as-code:\n\nsequenceDiagram\n  actor U as Invited user\n  participant B as Browser\n  participant N as Next.js (BFF)\n  participant A as Auth0 (prod tenant)\n  participant X as Post-login Action\n  participant API as .NET API\n  U->>B: Clicks invitation link\n  %% fill in the rest",
+    "rubric": [
+      "Separate dev/qa/prod tenants, each built by Deploy CLI or Terraform from CI; prod dashboard not used for changes (3)",
+      "Next.js as a regular web app, .NET API registered with an audience, M2M app with minimal Management API scopes (3)",
+      "One Organization per customer, their enterprise connection enabled on that org only, invitations or auto-membership (3)",
+      "RBAC on with permissions in the access token; .NET policies check permissions, not roles (3)",
+      "Action reads event.organization.id (not request input) and sets a namespaced tenant claim on the access token (2)",
+      "Diagram order is right: authorize with organization → IdP → Action → tokens → server-side httpOnly session → BFF attaches access token → API validates issuer, audience and expiry, then applies the policy (4)",
+      "API takes the tenant from the token claim only, and the note addresses token lifetime or logout (2)"
+    ],
+    "max": 20
+  }
+}

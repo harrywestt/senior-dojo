@@ -1,0 +1,92 @@
+{
+  "oneLiner": "Anything that fits a socket must actually work when you plug it in, each socket should offer only what the appliance needs, and the business rules own the socket while databases and payment providers make plugs to fit it.",
+  "onTheJob": [
+    {
+      "title": "The read-only store that crashed the reminder job",
+      "story": "To take load off the primary database, someone registers `ReplicaBookingStore` as `IBookingStore` for the nightly reminder job. It compiles, and the queries are faster. Then at 02:00 the job sends 4,000 SMS reminders and calls `SaveAsync` to mark them sent. The replica throws `NotSupportedException`, the job retries, and customers get the same text twice."
+    },
+    {
+      "title": "Application can't build without Npgsql and the Stripe SDK",
+      "story": "You try to unit-test `ConfirmBookingHandler` in a small test project and find it pulls in Npgsql, AWSSDK.SQS and Stripe.net. That's because `IPaymentGateway` lives in `Bookings.Infrastructure`, so Application has to reference Infrastructure to see it. The handler now talks in pence and Stripe customer ids, and switching providers for EU customers means editing business rules."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**An interface is a promise, not just a shape.** The compiler checks that a class has the right method names and types. It does not check what the methods *do*. The caller relies on both. That combined promise, of names and behaviour, is the **contract**.\n\n| Method | What the compiler checks | What the caller assumes |\n|---|---|---|\n| `SaveAsync(booking)` | takes a `Booking`, returns `Task` | afterwards, the booking is stored |\n| `FindAsync(id)` | returns `Task<Booking?>` | returns the booking if it exists, `null` if not, and doesn't throw for a missing id |\n\n**Preconditions and postconditions.** A precondition is what must be true *before* you call: it's the caller's job. A postcondition is what's guaranteed *after*: it's the implementer's job. Take `account.Withdraw(amount)`:\n\n| | Rule |\n|---|---|\n| Precondition | `amount > 0` and `amount <= Balance` |\n| Postcondition | `Balance` is now lower by exactly `amount` |\n\n**Substitution.** Code written against an interface or base class receives *some* implementation at runtime and doesn't know which one. That only works if every implementation keeps the same contract.\n\n| Caller does | `SqlBookingStore` | `ReplicaBookingStore` |\n|---|---|---|\n| `FindAsync(id)` | returns the booking | returns the booking |\n| `SaveAsync(b)` | row updated | throws `NotSupportedException` |\n\nThe first row works with either one. The second doesn't, so the caller has to know which store it got. That knowledge is exactly what an interface is meant to hide.\n\n**A dependency is 'my code names yours'.** If `ConfirmBookingHandler` has a constructor parameter of type `StripeClient`, the handler depends on Stripe. The arrow points from the code that writes the name to the code being named. At project level, that arrow is the `<ProjectReference>` or `using`.\n\n| Before | After |\n|---|---|\n| `Handler → StripeClient` | `Handler → IPaymentGateway ← StripePaymentGateway` |\n\n**High-level and low-level.** High-level code is **policy**: the business rules, such as 'a booking can only be confirmed once payment succeeds'. Low-level code is **detail**: Postgres, Stripe, SES, S3. Policy changes when the business changes. Detail changes when you swap vendors or upgrade an SDK.\n\n**An abstraction** is an interface or abstract type that describes *what* is needed without saying *how*. `IPaymentGateway.ChargeAsync(Money, CustomerId)` is an abstraction. `StripeClient` is a detail.\n\nThose six ideas are all that Liskov, Interface Segregation and Dependency Inversion are built on."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Liskov Substitution (LSP): any plug that fits must work.** Here's the classic case. Your code sets a rectangle's width to 4, then its height to 5, and expects an area of 20. Now someone passes in a `Square` that subclasses `Rectangle` and keeps its sides equal.\n\n| Type | After `Width = 4` | After `Height = 5` | `Area` |\n|---|---|---|---|\n| `Rectangle` | 4 × 0 | 4 × 5 | 20 |\n| `Square` | 4 × 4 | 5 × 5 | 25 |\n\nThe square is a perfectly good square. It's still a broken `Rectangle`, because it changed what setting `Height` promises. The rule, named after Barbara Liskov, is that a subtype must keep the base type's contract. In practice, that means two things:\n\n- **Don't strengthen preconditions.** The subtype can't demand more than the base type does. If the base `RefundAsync` accepts any positive amount and your `GiftCardRefunder` rejects anything over £500, then callers written against the base type will break.\n- **Don't weaken postconditions.** The subtype can't deliver less. If the base `SaveAsync` guarantees the booking is stored, an implementation that sometimes quietly skips the save breaks callers.\n\n`NotSupportedException` is a strengthened precondition in disguise. It really means 'only call this if you're not holding me'. .NET has its own example: an array implements `IList<T>`, and `Add` throws. `IReadOnlyList<T>` was added later to fix that.\n\n**Interface Segregation (ISP): the socket should offer only what the appliance uses.** Clients shouldn't be forced to depend on methods they don't call. A fat `IBookingStore` with read, write and delete makes the reminder job depend on deletes it never makes. Worse, it pushes a read-only implementation into throwing. Split the interface by what each caller needs. These are **role interfaces**, named after the role the caller needs filled: `IBookingReader`, `IBookingWriter`. One class can still implement both.\n\nThe same goes for TypeScript props:\n\n```ts\n// needs two fields, not the whole Order\ntype OrderTotalProps = Pick<Order, 'total' | 'currency'>;\n```\n\n**Dependency Inversion (DIP): the wall doesn't depend on your kettle.** High-level policy shouldn't name low-level details. Both should name an abstraction, and **the policy side owns that abstraction**. That means `IPaymentGateway` lives in `Bookings.Application`. It speaks in `Money` and `CustomerId`, not pence and Stripe ids. `StripePaymentGateway` lives in Infrastructure and references Application to implement it. The arrow that used to point from policy to detail now points from detail to policy. That reversal is the 'inversion'.\n\n**Three terms people blur together.**\n\n| | What it is | Question it answers | Example |\n|---|---|---|---|\n| DIP | a principle | Which way do references point? | `IPaymentGateway` lives in Application |\n| Dependency injection (DI) | a technique | How does a class get its collaborators? | passed in through the constructor instead of `new` |\n| IoC container | a tool | Who builds the object graph? | `builder.Services.AddScoped<IPaymentGateway, StripePaymentGateway>()` |\n\nInversion of Control (IoC) is the wider idea behind the container's name: a framework calls your code, rather than your code calling the framework. You can do DI with no container, wiring everything up by hand in a Lambda's static constructor. That's called 'pure DI'. You can also use a container on every class and still violate DIP, if all the interfaces live in Infrastructure. The container only connects the wiring. It doesn't decide which way the arrows point.\n\n**Clean and Hexagonal architecture are DIP at the scale of a whole module.** The core (Domain plus Application) declares **ports**: interfaces for what it needs from the outside world, such as `IPaymentGateway`, `IBookingReader` and `INotificationSender`. Infrastructure supplies **adapters**: `StripePaymentGateway`, `EfBookingReader`, `SesNotificationSender`. Project references point inwards only: `Infrastructure → Application → Domain`. One outer project, the **composition root**, connects them. That's usually `Program.cs` in the API or the Lambda entry point: the single place that knows which concrete adapter fills each port."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals that you need LSP or ISP:**\n\n- An implementation throws `NotSupportedException`, or has a method that silently does nothing.\n- Callers check the concrete type: `if (store is ReplicaBookingStore)`. That means the abstraction is lying.\n- A test mock sets up 12 methods, and the class under test calls one of them.\n- Adding a method to an interface forces edits in five classes that don't care about it.\n- A boolean like `IsReadOnly` or `SupportsRefunds` sits on the interface so callers can ask before calling. Sometimes that's honest. Usually it's two roles squashed into one.\n\n**Signals that you need DIP:**\n\n- `Application.csproj` references `Infrastructure`, or pulls in Npgsql, AWSSDK or Stripe.net directly.\n- Handlers take vendor types: `StripeClient`, `IAmazonSQS`, `NpgsqlConnection`.\n- Vendor vocabulary leaks into business rules: pence-as-`long`, Stripe status strings, S3 keys.\n- You can't run the core logic in a test without a real database.\n\n**The simpler alternative is often enough.** A class with one implementation that nobody needs to swap or fake doesn't need an interface. `PriceCalculator` can be a concrete class. A single-method dependency can be a `Func<>` or a delegate. Also, use the abstractions .NET already gives you before inventing your own: `TimeProvider` beats a homemade `IClock`.\n\n**What seniors argue about:**\n\n- **Repositories over EF Core.** `DbContext` is already a unit of work, and `DbSet` is already a repository. Many teams use EF directly in handlers and keep ports only for things that leave the process: payments, email, queues. Others want a core with no EF reference at all. Both positions are reasonable. Pick one per service and enforce it.\n- **Interfaces just for mocking.** If the only reason for an interface is a unit test, ask whether an integration test against Postgres (Testcontainers) would be more honest.\n- **Clean architecture in a 20-endpoint CRUD service.** Four projects and a port per table is ceremony. Use the full layering where there is real policy to protect. A vertical slice with direct EF is fine elsewhere."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A bookings SaaS sends SMS reminders the evening before each appointment. The job runs on ECS. It is triggered nightly by an EventBridge schedule, a timed rule that starts the task.\n\nThe primary Postgres was sweating at peak, so a developer pointed the job's read queries at an RDS read replica. They wrote `ReplicaBookingStore : IBookingStore` and registered it in the job's container. `FindDueRemindersAsync` worked beautifully. `SaveAsync` and `DeleteAsync` threw `NotSupportedException`. They only existed to satisfy the interface.\n\nThe job sent each SMS, then called `SaveAsync` to set `ReminderSentAt`. The first save threw. The task exited non-zero, ECS retried it, and the retry re-sent every reminder that had gone out before the crash. Support woke up to angry customers.\n\nThe fix had two parts:\n\n- **ISP:** split `IBookingStore` into `IBookingReader` and `IBookingWriter`. The replica implements only `IBookingReader`. The job takes a reader (bound to the replica) and a writer (bound to the primary). Now the compiler stops anyone handing the job a read-only writer, because no such thing exists.\n- **LSP check in review:** any new `NotSupportedException` in an implementation of a project interface is now a review blocker. If an implementation can't honour a method, it shouldn't claim the interface.\n\nThe same review exposed a second problem. `IPaymentGateway` lived in `Bookings.Infrastructure`, next to the Stripe adapter. Its signature was `CreatePaymentIntentAsync(long amountInPence, string stripeCustomerId)`. Product wanted Adyen for EU tenants. Doing that meant changing the interface, which meant changing `ConfirmBookingHandler`, the business rule.\n\nThe team moved the port to `Bookings.Application/Ports`. They rewrote it as `ChargeAsync(Money, CustomerId)` and returned their own `PaymentOutcome` type. Stripe and Adyen each got an adapter in Infrastructure, and `Program.cs` picks one per tenant region.\n\nTo stop it drifting back, they added an architecture test. NetArchTest asserts that `Bookings.Application` has no dependency on `Bookings.Infrastructure`, `Npgsql` or `Stripe`. The arrows now point inwards, and the build fails if anyone flips them."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Header interfaces.** `IBookingService` is a copy of every public method on `BookingService`, with one implementation, owned by the same project. It adds a file and a jump-to-definition hop, and nothing else. Make interfaces for roles a caller needs, not for every class.\n- **Interface in the infrastructure project.** If `IPaymentGateway` sits next to `StripePaymentGateway`, Application still has to reference Infrastructure. You have an interface, but no inversion. Put the port with the code that consumes it.\n- **Leaky abstractions.** A port in the right project that still speaks vendor language, such as `StripeChargeResult` or `amountInPence`, keeps the policy tied to the detail. Translate at the adapter.\n- **'Fixing' LSP with type checks.** `if (gateway is not ReadOnlyGateway)` in the caller moves the violation instead of removing it. Split the interface.\n- **Confusing a container with good design.** `AddScoped` on everything feels like DIP. It's only wiring. Check which way the project references point.\n- **Over-splitting.** Ten one-method interfaces that are always injected together are just a fat interface that's harder to read. Split along how callers actually use them, not to hit a method count.\n- **Inheritance for code reuse.** `Square : Rectangle` and `PremiumOrder : Order` usually come from wanting to share code, not from a real 'is-substitutable-for' relationship. Prefer composition: one object holding and using another."
+    }
+  ],
+  "code": [
+    {
+      "file": "ReplicaBookingStore.cs",
+      "lang": "cs",
+      "caption": "before: a fat interface forces the read-only replica to lie about writes (LSP and ISP)",
+      "source": "public interface IBookingStore\n{\n    Task<Booking?> FindAsync(Guid id, CancellationToken ct);\n    Task SaveAsync(Booking booking, CancellationToken ct);\n    Task DeleteAsync(Guid id, CancellationToken ct);\n}\n\npublic sealed class ReplicaBookingStore(ReplicaDbContext db) : IBookingStore\n{\n    public Task<Booking?> FindAsync(Guid id, CancellationToken ct) =>\n        db.Bookings.AsNoTracking().FirstOrDefaultAsync(b => b.Id == id, ct);\n\n    public Task SaveAsync(Booking booking, CancellationToken ct) =>\n        throw new NotSupportedException(\"Replica is read-only\");\n\n    public Task DeleteAsync(Guid id, CancellationToken ct) =>\n        throw new NotSupportedException(\"Replica is read-only\");\n}",
+      "bad": [
+        13,
+        14,
+        16,
+        17
+      ],
+      "good": []
+    },
+    {
+      "file": "BookingRoles.cs",
+      "lang": "cs",
+      "caption": "after: role interfaces, so the replica only claims what it can honour",
+      "source": "public interface IBookingReader\n{\n    Task<Booking?> FindAsync(Guid id, CancellationToken ct);\n}\n\npublic interface IBookingWriter\n{\n    Task SaveAsync(Booking booking, CancellationToken ct);\n    Task DeleteAsync(Guid id, CancellationToken ct);\n}\n\npublic sealed class ReplicaBookingReader(ReplicaDbContext db) : IBookingReader\n{\n    public Task<Booking?> FindAsync(Guid id, CancellationToken ct) =>\n        db.Bookings.AsNoTracking().FirstOrDefaultAsync(b => b.Id == id, ct);\n}\n\n// ReminderJob takes IBookingReader (replica) + IBookingWriter (primary).",
+      "bad": [],
+      "good": [
+        1,
+        6,
+        12,
+        18
+      ]
+    },
+    {
+      "file": "ConfirmBookingHandler.cs",
+      "lang": "cs",
+      "caption": "before: the port lives in Infrastructure and speaks Stripe, so policy depends on detail",
+      "source": "// Bookings.Infrastructure/Payments/IStripeGateway.cs\nnamespace Bookings.Infrastructure.Payments;\n\npublic interface IStripeGateway\n{\n    Task<StripeChargeResult> CreatePaymentIntentAsync(\n        long amountInPence, string stripeCustomerId, CancellationToken ct);\n}\n\n// Bookings.Application/ConfirmBookingHandler.cs\nusing Bookings.Infrastructure.Payments; // Application -> Infrastructure\n\npublic sealed class ConfirmBookingHandler(IStripeGateway stripe)\n{\n    // business rules now reason in pence, Stripe ids and Stripe result types\n}",
+      "bad": [
+        1,
+        2,
+        7,
+        11,
+        13
+      ],
+      "good": []
+    },
+    {
+      "file": "StripePaymentGateway.cs",
+      "lang": "cs",
+      "caption": "after: Application owns the port in its own language; the Stripe adapter points inwards",
+      "source": "// Bookings.Application/Ports/IPaymentGateway.cs (owned by the consumer)\nnamespace Bookings.Application.Ports;\npublic interface IPaymentGateway\n{\n    Task<PaymentOutcome> ChargeAsync(Money amount, CustomerId payer, CancellationToken ct);\n}\n\n// Bookings.Infrastructure/Payments/StripePaymentGateway.cs\nusing Bookings.Application.Ports; // Infrastructure -> Application\npublic sealed class StripePaymentGateway(PaymentIntentService intents, StripeCustomerMap map) : IPaymentGateway\n{\n    public async Task<PaymentOutcome> ChargeAsync(Money amount, CustomerId payer, CancellationToken ct)\n    {\n        var intent = await intents.CreateAsync(new() { Amount = amount.MinorUnits, Currency = amount.Currency,\n            Customer = await map.StripeIdForAsync(payer, ct) }, cancellationToken: ct);\n        return intent.Status == \"succeeded\" ? PaymentOutcome.Paid : PaymentOutcome.Pending;\n    }\n}",
+      "bad": [],
+      "good": [
+        1,
+        2,
+        5,
+        9,
+        10
+      ]
+    }
+  ],
+  "soundbite": "It violates Liskov: anything holding the interface should be able to call any method safely, and throwing NotSupportedException means callers must know which implementation they've got. That usually happens because the interface is too fat, so split it into role interfaces like IBookingReader and IBookingWriter, owned by the code that consumes them, and have each class implement only the roles it can fully honour."
+}

@@ -1,0 +1,124 @@
+{
+  "monster": {
+    "name": "The Mutinous Bosun",
+    "taunt": "Why trouble the captain? I'll shift the cargo myself, and nobody checks the manifest."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "Support reports a sold-out retreat with 14 guests booked against a capacity of 12. You trace the write to this code. What's the fix you'd actually merge?",
+      "code": {
+        "file": "Bookings/GuestService.cs",
+        "lang": "cs",
+        "source": "public class Booking\n{\n    public Guid Id { get; set; }\n    public int Capacity { get; set; }\n    public BookingStatus Status { get; set; }\n    public List<Guest> Guests { get; set; } = new();\n}\n\n// GuestService.AddGuestAsync\nvar booking = await db.Bookings.Include(b => b.Guests).SingleAsync(b => b.Id == id);\nbooking.Guests.Add(new Guest(request.Name, request.Email));\nawait db.SaveChangesAsync(ct);"
+      },
+      "options": [
+        "Add a capacity check in GuestService just before Guests.Add",
+        "Add a FluentValidation rule on the AddGuest API request",
+        "Make Guests a private list behind IReadOnlyCollection and add Booking.AddGuest() that checks capacity",
+        "Add a database trigger that counts guests and rejects the insert"
+      ],
+      "answer": 2,
+      "explanation": "The rule 'never more guests than capacity' belongs to the Booking. Right now anyone holding a Booking can call Guests.Add, so the rule only holds if every caller remembers it. Hide the list (private List<Guest>, exposed as IReadOnlyCollection<Guest>), make the setters private, and give the root one method, AddGuest, that checks capacity and throws otherwise. Then the compiler stops the next shortcut, not code review. Add an optimistic concurrency token (Postgres xmin) as well, so two simultaneous adds can't both pass the check.",
+      "tempting": "A check in GuestService fixes this caller today. The admin import, the waitlist promoter and next quarter's new endpoint can still call Guests.Add directly. That's the scattered-rules problem you started with."
+    },
+    {
+      "type": "multi",
+      "prompt": "You're modelling a Payment aggregate in C#. Which of these would you write as immutable records, compared by their values rather than by an id? Select all that apply.",
+      "options": [
+        "The Customer who paid, who can change their name and email over time",
+        "Money: an amount plus a currency code",
+        "Card expiry: month and year",
+        "A Refund that moves through Requested, Approved and Settled",
+        "The billing address as it was when the payment was taken",
+        "A PaymentAttempt row you retry and log against for audit"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "Ask one question: if two of these had identical data, would you care which one you had? £10.00 GBP is interchangeable with any other £10.00 GBP, and the same goes for 03/28 or a snapshot address. Those are value objects: make them records, validate them in the constructor and never mutate them. To 'change' one, you replace it. The Customer, the Refund and the PaymentAttempt each have a life story. Their data changes but they remain the same thing, and you track them by id. Those are entities. Note that the address is a value object only because it's a snapshot. A customer's saved address book entry, which they edit, would be an entity."
+    },
+    {
+      "type": "spot",
+      "prompt": "Cancelling orders randomly fails with DbUpdateConcurrencyException on the Customers table, but only when a customer has several orders being cancelled at once. Click the line that causes it.",
+      "code": {
+        "file": "Ordering/Order.cs",
+        "lang": "cs",
+        "source": "public class Order : AggregateRoot\n{\n    private readonly List<OrderLine> _lines = new();\n    public Customer Customer { get; private set; } = null!;\n    public OrderStatus Status { get; private set; }\n    public void Cancel(DateTimeOffset now)\n    {\n        if (Status == OrderStatus.Shipped)\n            throw new DomainException(\"Shipped orders can't be cancelled.\");\n        Status = OrderStatus.Cancelled;\n        Customer.LoyaltyPoints -= _lines.Sum(l => l.Points);\n        AddDomainEvent(new OrderCancelled(Id, now));\n    }\n}"
+      },
+      "answerLine": 11,
+      "explanation": "Line 11 makes one transaction change two aggregates, the Order and the Customer. Three cancellations for the same customer now all try to write the same Customer row, and the concurrency token rejects all but one. Line 4 is what made it easy: holding the Customer as an object invites you to reach in and change it. Hold a CustomerId instead. Let Cancel raise OrderCancelled, which it already does, and have a handler adjust loyalty points in its own transaction. Points become correct a moment later rather than instantly, and no sane business rule needs them to the millisecond. That's the guideline: one aggregate per transaction, and other aggregates referenced by id."
+    },
+    {
+      "type": "order",
+      "prompt": "The rules for when an order can be cancelled live in four different services, and they disagree slightly. Put these steps in the order you'd do them.",
+      "items": [
+        "List every cancellation check in the four services and agree with the product owner which rules are real",
+        "Write characterisation tests at the API level that pin down today's agreed behaviour",
+        "Add Order.Cancel() on the aggregate root, enforcing the agreed rules with unit tests",
+        "Make Order.Status's setter private so the build breaks at every place that changes it directly",
+        "Route each broken call site through Order.Cancel() and delete that service's duplicate checks"
+      ],
+      "explanation": "First, find out what the rules actually are. Four copies that disagree means somebody has to decide which one is right, and that's a business call, not a refactor. Next, pin the behaviour with tests, so moving code can't silently change it. Then give the rule one home: a Cancel method on the root. Only after that do you lock the setter. If you lock it first, you have a broken build and nowhere to send the callers. With the setter private, the compiler gives you a complete list of call sites, which beats searching the codebase for them. Side effects such as refunds and emails can move to OrderCancelled handlers afterwards, as a separate change."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation from a bookings-and-payments platform to the tactical tool you'd reach for.",
+      "pairs": [
+        {
+          "left": "Moving credit between two customer wallets needs rules from both, and belongs to neither",
+          "right": "Domain service"
+        },
+        {
+          "left": "A new booking needs a generated reference, a price snapshot and a valid starting status",
+          "right": "Factory (e.g. a static Booking.Create)"
+        },
+        {
+          "left": "Dispatching a parcel must also email the customer and update a stock report in another module",
+          "right": "Domain event raised by the aggregate"
+        },
+        {
+          "left": "A UK postcode must be validated once, and two equal postcodes are interchangeable",
+          "right": "Value object"
+        }
+      ],
+      "explanation": "A wallet transfer is a verb across two aggregates. Forcing it onto one wallet makes that wallet know too much, so it goes in a stateless domain service that calls each wallet's own methods. Building a booking takes several steps that must all succeed before the object exists, so a factory keeps half-built bookings from ever escaping. Email and reporting are someone else's job. The Parcel just announces 'I was dispatched' with an event, and handlers react, which keeps the aggregate small and its transaction narrow. A postcode has no identity, only a value, so it's a record that validates itself in the constructor."
+    },
+    {
+      "type": "single",
+      "situation": "Trade-off",
+      "prompt": "Some projects have 30,000 tasks. Renaming a project takes four seconds because EF loads every task. The only rule spanning tasks is 'can't archive with open tasks'. What do you do?",
+      "code": {
+        "file": "Projects/Project.cs",
+        "lang": "cs",
+        "source": "public class Project : AggregateRoot\n{\n    private readonly List<ProjectTask> _tasks = new();\n    public string Name { get; private set; } = \"\";\n    public ProjectStatus Status { get; private set; }\n    public IReadOnlyCollection<ProjectTask> Tasks => _tasks;\n\n    public void Rename(string name) => Name = name;\n    public void Archive()\n    {\n        if (_tasks.Any(t => t.IsOpen)) throw new DomainException(\"Open tasks remain.\");\n        Status = ProjectStatus.Archived;\n    }\n}"
+      },
+      "options": [
+        "Keep Tasks inside Project but load them with AsSplitQuery and enable lazy loading",
+        "Make Task its own aggregate holding a ProjectId; archiving checks open tasks with a count query",
+        "Keep the model and cache loaded Projects in Redis so later renames are fast",
+        "Make Task its own aggregate and drop the archive rule, since it's rarely triggered"
+      ],
+      "answer": 1,
+      "explanation": "Size an aggregate around the rules that must be true at the instant a transaction commits. Rename doesn't care about tasks, and each task's rules involve only itself. The archive rule is the only one that spans tasks, and a cheap count query (AnyAsync where ProjectId = x and IsOpen) covers it. To close the race where someone adds a task mid-archive, have task creation refuse when the project is archived, or put a status check in the same transaction. Small aggregates mean small loads and fewer concurrency clashes.",
+      "tempting": "Split queries and lazy loading make the four seconds feel like a loading problem. It's a modelling problem. The aggregate still claims to own 30,000 tasks, so every write contends on one big boundary, and lazy loading just turns the same work into hundreds of small queries."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Model a Risk aggregate in C#. RiskScore is a value object: likelihood and impact are each 1 to 5, and the score is likelihood × impact. Reject anything out of range. Treatment actions are child entities that can only be added or completed through the Risk. Invariants: a Risk can't be closed while any action is open, and a closed Risk can't take new actions. Closing raises a RiskClosed domain event. Use a factory so a Risk can't exist in an invalid state.",
+    "starter": "public abstract record DomainEvent(DateTimeOffset OccurredAt);\npublic sealed record RiskClosed(Guid RiskId, DateTimeOffset OccurredAt) : DomainEvent(OccurredAt);\npublic sealed class DomainException(string message) : Exception(message);\n\npublic enum RiskStatus { Open, Closed }\n\n// TODO: RiskScore value object (Likelihood 1-5, Impact 1-5, Value = Likelihood * Impact)\n\n// TODO: TreatmentAction child entity (Id, Description, IsOpen, Complete())\n\npublic sealed class Risk\n{\n    // TODO: Id, Title, Score, Status\n    // TODO: encapsulated actions collection\n    // TODO: domain events collected by the root\n\n    // TODO: static Create(string title, RiskScore score)\n    // TODO: Rescore(RiskScore score)\n    // TODO: AddAction(string description)\n    // TODO: CompleteAction(Guid actionId)\n    // TODO: Close(DateTimeOffset now)\n}",
+    "rubric": [
+      "RiskScore is an immutable record that validates both ranges when constructed and exposes the product; two equal scores compare equal (4)",
+      "TreatmentAction has its own identity, and its state can only change through methods on Risk (3)",
+      "Actions live in a private list exposed as IReadOnlyCollection; no public setters anywhere on the aggregate (3)",
+      "Close() throws while any action is open, and also rejects closing an already-closed risk (4)",
+      "Close() adds RiskClosed to a list of domain events on the root instead of publishing or sending anything directly (3)",
+      "Create() guarantees a valid starting state, and AddAction/Rescore refuse to run on a closed risk (3)"
+    ],
+    "max": 20
+  }
+}

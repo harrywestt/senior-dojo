@@ -1,0 +1,125 @@
+{
+  "monster": {
+    "name": "The Switchboard Marshal",
+    "taunt": "Another plan this quarter? Lovely. I'll just add one more case to my 200-line switch, and you can rebuild the whole car."
+  },
+  "questions": [
+    {
+      "type": "spot",
+      "prompt": "Pricing moved to keyed services. Three other services resolve these registrations by the same key and work fine. Every call to InvoiceService throws 'No service for type IPricingStrategy has been registered'. Tenant.Plan is an enum. Click the line that causes it.",
+      "code": {
+        "file": "Billing/InvoiceService.cs",
+        "lang": "cs",
+        "source": "builder.Services.AddKeyedScoped<IPricingStrategy, StarterPricing>(\"starter\");\nbuilder.Services.AddKeyedScoped<IPricingStrategy, GrowthPricing>(\"growth\");\nbuilder.Services.AddKeyedScoped<IPricingStrategy, EnterprisePricing>(\"enterprise\");\n\npublic sealed class InvoiceService(IServiceProvider sp)\n{\n    public decimal Price(Tenant tenant)\n    {\n        var strategy = sp.GetRequiredKeyedService<IPricingStrategy>(tenant.Plan);\n        return strategy.Calculate(tenant);\n    }\n}"
+      },
+      "answerLine": 9,
+      "explanation": "A service key is just an object, and the container finds a match by comparing keys with Equals. The enum value Plan.Growth is not equal to the string \"growth\", so the lookup misses and GetRequiredKeyedService throws. The fix is one key type used everywhere. Registering by the enum itself is the safer choice, because the compiler then catches typos in key names."
+    },
+    {
+      "type": "single",
+      "situation": "Design choice",
+      "prompt": "The delivery-receipt PDF needs portrait or landscape. Product says those are the only two options, for good. What do you build?",
+      "options": [
+        "IOrientationStrategy with Portrait and Landscape classes, registered as keyed services",
+        "An Orientation enum and an if; revisit only if a third case turns up",
+        "An abstract ReceiptRenderer base class with an overridable SetupPage step",
+        "Inject a Func<PageSetup> so each caller supplies its own orientation"
+      ],
+      "answer": 1,
+      "explanation": "Strategy pays off when the list of cases keeps growing, or when each case carries real logic. Two fixed values that only change a page setting are neither. An enum and an if are easy to read, easy to test, and cheap to refactor later. If a third case does arrive, you extract a strategy then, and you'll know what the interface really needs.",
+      "tempting": "The keyed Strategy looks like textbook Open/Closed. Here it buys you two classes, an interface and DI wiring to protect against a change that nobody expects. Abstraction you add before you need it is a cost you pay now for a benefit that may never come."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation to the tool you'd reach for.",
+      "pairs": [
+        {
+          "left": "A booking goes Draft → Confirmed → Cancelled, and what Cancel() does depends on where it is now",
+          "right": "State"
+        },
+        {
+          "left": "Three report exporters share open, write header, write rows, close; only the row format differs",
+          "right": "Template Method"
+        },
+        {
+          "left": "A tenant's plan picks one of four pricing algorithms, chosen by the caller at runtime",
+          "right": "Strategy behind an interface, selected via DI"
+        },
+        {
+          "left": "A retry helper needs one backoff calculation passed in by each caller",
+          "right": "A Func<int, TimeSpan> delegate"
+        }
+      ],
+      "explanation": "Strategy and State have the same shape: an object hands its work to a swappable helper. The difference is who does the swapping. With Strategy, the caller picks, the way the pit wall picks the tyre compound. With State, the object switches itself as it moves through its lifecycle. Template Method fixes the steps in a base class and lets subclasses fill in a gap, so you vary the behaviour by inheriting. When the whole strategy is a single method with no dependencies, a delegate is the lightweight version: no interface, no class, no registration."
+    },
+    {
+      "type": "multi",
+      "prompt": "This interface started with Email and now has Slack and Teams. Every new channel adds parameters, and most implementations ignore most of them. Which changes would actually fix it? Select all that apply.",
+      "code": {
+        "file": "Notifications/INotificationChannel.cs",
+        "lang": "cs",
+        "source": "public interface INotificationChannel\n{\n    Task SendAsync(\n        Guid userId,\n        string message,\n        string? emailAddress,\n        string? slackWebhookUrl,\n        string? teamsTenantId,\n        string? teamsChannelId,\n        bool? slackUnfurlLinks,\n        CancellationToken ct);\n}"
+      },
+      "options": [
+        "Give the extra parameters default values so callers can leave out the ones they don't need",
+        "Move channel-wide settings (webhook URL, tenant ID) into each strategy's constructor via IOptions",
+        "Swap the channel-specific parameters for one 'object settings' and cast it inside each channel",
+        "Pass a shared Notification record; each channel looks up its own recipient address from userId",
+        "Mark the parameters a channel ignores as [Obsolete] in that implementation",
+        "If the channels truly share almost no inputs, question whether one interface is the right seam"
+      ],
+      "answers": [
+        1,
+        3,
+        5
+      ],
+      "explanation": "The interface should describe what every strategy needs, and nothing more. Settings that belong to one channel go into that channel's constructor, where DI and IOptions already handle configuration. Per-recipient data, such as an address, can be looked up inside the strategy from a common input. And if the inputs really don't overlap, forcing them under one method is the bug. Defaults and 'object settings' hide the bloat without removing it, and the object cast swaps a compile error for a runtime one."
+    },
+    {
+      "type": "order",
+      "prompt": "You inherit a 200-line switch on customer plan that grows every quarter. Put these steps in the order you should do them.",
+      "items": [
+        "Write characterisation tests (tests that record what the code does today) for every plan, including edge cases",
+        "Define IPricingStrategy from the inputs the branches actually read",
+        "Move one plan's branch into its own strategy class and have its case delegate to it",
+        "Repeat per plan until the switch only maps a plan to a strategy",
+        "Replace the remaining mapping with keyed DI registrations in the composition root",
+        "Add a startup check that every Plan value has a registered strategy"
+      ],
+      "explanation": "Pin the behaviour first, so every later step is a safe refactor rather than a rewrite. Build the interface from what the branches really use. If you design it in the abstract, you get the bloat problem. Extract one plan at a time, so each commit is small and the tests stay green. Only when the switch is a bare mapping does it make sense to hand that mapping to DI. The startup check then catches the classic regression: someone adds a new enum value, and nothing fails until a customer on that plan gets an invoice."
+    },
+    {
+      "type": "single",
+      "situation": "Predict",
+      "prompt": "An EU enterprise tenant (Plan.Enterprise, Region \"EU\") is priced. Which strategy runs?",
+      "code": {
+        "file": "Billing/PricingService.cs",
+        "lang": "cs",
+        "source": "services.AddScoped<IPricingStrategy, StarterPricing>();\nservices.AddScoped<IPricingStrategy, EnterprisePricing>();   // CanHandle: t.Plan == Plan.Enterprise\nservices.AddScoped<IPricingStrategy, EnterpriseEuPricing>(); // CanHandle: Enterprise && Region == \"EU\"\n\npublic sealed class PricingService(IEnumerable<IPricingStrategy> strategies)\n{\n    public decimal Price(Tenant t) =>\n        strategies.First(s => s.CanHandle(t)).Calculate(t);\n}"
+      },
+      "options": [
+        "EnterpriseEuPricing, because the more specific CanHandle wins",
+        "It throws InvalidOperationException because two strategies match",
+        "EnterprisePricing, because First returns the earliest registered match",
+        "It varies between runs, because IEnumerable order isn't defined"
+      ],
+      "answer": 2,
+      "explanation": "IEnumerable<T> from Microsoft's DI container returns services in the order you registered them, and First stops at the first yes. EnterprisePricing also says yes to the EU tenant, so the EU rules never run, and you get no error. That's the trap with CanHandle-style selection: the order of the matches is hidden logic. Either make the predicates exclusive (Enterprise and not EU), add an explicit priority, or use Single so overlaps fail loudly.",
+      "tempting": "It feels like the most specific rule should win, because that's how routing or CSS works. Nothing here measures specificity. First is just a loop that stops at the first match."
+    }
+  ],
+  "special": {
+    "kind": "code",
+    "prompt": "Replace the pricing switch with strategies selected by plan. 1) Create IPricingStrategy and one class each for Starter, Growth and Enterprise, keeping today's numbers exactly. 2) Select the strategy at runtime: either keyed services ([FromKeyedServices] or GetRequiredKeyedService with the Plan enum as the key), or a dictionary built from injected strategies. 3) Add the Trial plan: it costs £0, but throws if Seats > 3 or Frameworks > 1. You may only add a new class and one registration line. Don't touch the existing strategies or the selector. 4) In a short comment, say how a missing registration would be caught before a customer hits it.",
+    "starter": "public enum Plan { Starter, Growth, Enterprise, Trial }\n\npublic sealed record Tenant(Guid Id, Plan Plan, int Seats, int Frameworks);\n\n// Today's code: replace it. Keep these numbers exactly.\npublic static class Pricing\n{\n    public static decimal MonthlyPrice(Tenant t) => t.Plan switch\n    {\n        Plan.Starter    => 29m + Math.Max(0, t.Seats - 5) * 8m,\n        Plan.Growth     => t.Seats * 12m + Math.Max(0, t.Frameworks - 2) * 50m,\n        Plan.Enterprise => Math.Max(t.Seats, 50) * 10m,\n        _ => throw new ArgumentOutOfRangeException(nameof(t), t.Plan, \"No pricing for plan\")\n    };\n}\n\n// TODO: IPricingStrategy\n// TODO: StarterPricing, GrowthPricing, EnterprisePricing\n// TODO: PricingService that selects by tenant.Plan\n// TODO: DI registrations (composition root)\n// TODO: TrialPricing: added without editing anything above except one registration line\n",
+    "rubric": [
+      "IPricingStrategy is small and takes only what pricing needs, e.g. decimal Calculate(Tenant) (3)",
+      "Starter, Growth and Enterprise strategies reproduce the original numbers exactly, including the Starter seat allowance and the Enterprise 50-seat minimum (4)",
+      "Runtime selection by Plan uses keyed services with the enum as the key, or a dictionary. No switch or if-chain on plan remains (4)",
+      "Trial added as a new class plus a single registration; no existing strategy or selector code edited (4)",
+      "Trial enforces its limits with a clear exception, not a silent £0 for oversized tenants (2)",
+      "Missing-strategy risk addressed: a startup or unit check that every Plan value resolves, rather than a runtime surprise (3)"
+    ],
+    "max": 20
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "oneLiner": "A VPC is a set of rooms with doors you build yourself: nothing gets in or out unless a route and a firewall rule both say so, so when something hangs, find the missing door.",
+  "onTheJob": [
+    {
+      "title": "Lambda times out calling S3",
+      "story": "You attach the invoice-export Lambda to the VPC so it can reach Postgres. Now every PutObject to S3 hangs for 30 seconds and then times out. There's no AccessDenied and nothing in the S3 logs, because the request never left the subnet."
+    },
+    {
+      "title": "Locking down who can reach the database",
+      "story": "A security review finds port 5432 on the orders database open to the whole internet. It was opened 'temporarily' for a data migration months ago. Closing it will break the developer who connects from a laptop, so you need app-only access plus a safe way for humans to get in."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "Think of a gated estate. A **VPC** (virtual private cloud) is your own private network inside AWS. Nothing gets in or out unless you build a road for it.\n\n**CIDR: how you describe a block of addresses.** Every machine on a network has an IP address, like `10.0.1.25`. A CIDR block is a range of them, written `address/number`. The number says how many of the first bits are fixed. The rest are free. Fewer fixed bits means a bigger range.\n\n| CIDR | Fixed bits | Free bits | Addresses |\n|---|---|---|---|\n| `10.0.0.0/16` | 16 | 16 | 65,536 |\n| `10.0.1.0/24` | 24 | 8 | 256 |\n| `10.0.1.0/28` | 28 | 4 | 16 |\n\nSo `10.0.1.0/24` covers `10.0.1.0` to `10.0.1.255`. AWS keeps 5 addresses in every subnet for itself, so you get 251.\n\n**Subnets: slices of the VPC.** A subnet is a smaller CIDR block carved out of the VPC's range. Each subnet lives in exactly one **availability zone** (AZ): a separate data centre inside a region. Use two AZs and one building having a bad day doesn't take you out.\n\n| Subnet | CIDR | AZ |\n|---|---|---|\n| public-a | `10.0.0.0/24` | eu-west-2a |\n| public-b | `10.0.1.0/24` | eu-west-2b |\n| private-a | `10.0.10.0/24` | eu-west-2a |\n| private-b | `10.0.11.0/24` | eu-west-2b |\n\n**Route tables: the road signs.** A route table is a list of rules: 'traffic for this range goes to that target'. The most specific matching rule wins. Every subnet uses one.\n\n| Destination | Target |\n|---|---|\n| `10.0.0.0/16` | local |\n| `0.0.0.0/0` | nat-gateway |\n\nThe `local` row is built in: anything inside the VPC can reach anything else inside it. `0.0.0.0/0` means 'every other address', which in practice means the internet.\n\n| Packet to | Matches | Result |\n|---|---|---|\n| `10.0.11.7` | local | delivered inside the VPC |\n| `52.94.1.1` | `0.0.0.0/0` | sent to the NAT gateway |\n\nNow delete the second row. The second packet has nowhere to go. It isn't rejected with an error. It is silently dropped, and the client waits until it times out. Hold on to that. It's the Lambda story.\n\n**Public vs private is just routing.** There's no 'public' switch on a subnet. A **public subnet** is one whose route table sends `0.0.0.0/0` to an **internet gateway** (IGW), the door between your VPC and the internet. A **private subnet** has no such route. That's the whole difference.\n\n**Security group: a firewall on each machine.** A security group (SG) is a list of allow rules attached to a machine's network card. For example: 'allow TCP 5432 from the app'. Anything not allowed is refused. It is **stateful**, meaning it remembers connections. If a request was allowed in, the reply goes back out automatically.\n\n| Rule on db-sg | Packet | Result |\n|---|---|---|\n| allow 5432 from app-sg | app → db:5432 | allowed, reply flows back |\n| (no rule for 22) | laptop → db:22 | dropped |"
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**Getting out: IGW vs NAT.** A public subnet with an IGW lets machines that have a public IP talk to the internet in both directions. Your load balancer lives there. Your app and database shouldn't.\n\nPrivate machines still need to call out: Stripe, package feeds, AWS APIs. A **NAT gateway** (network address translation) is a managed box that sits in a public subnet. Private machines send outbound traffic to it. It forwards that traffic using its own public IP and hands the replies back. Nobody outside can start a connection in. The private route table gets `0.0.0.0/0 → nat-gateway`.\n\nNAT costs real money. Roughly $0.045 per hour per gateway (about $33 a month) plus roughly $0.045 per GB it processes. Check your region's price. You want one per AZ. With a single NAT, an outage in its AZ cuts egress for everyone, and traffic from the other AZ pays cross-AZ transfer (about $0.01/GB each way) to reach it.\n\n**Two firewalls: SGs and NACLs.** A **NACL** (network access control list) is a firewall on the subnet rather than the machine.\n\n| | Security group | NACL |\n|---|---|---|\n| Attached to | network interface | subnet |\n| Memory | stateful | stateless |\n| Rules | allow only | allow and deny, numbered, first match wins |\n| Source can be | CIDR or another SG | CIDR only |\n\n**Stateless** means it doesn't remember connections. A reply is just another packet that needs its own rule, usually the ephemeral ports 1024–65535. Forget that and connections half-work in confusing ways.\n\nThe SG superpower is **referencing another SG**: 'allow 5432 from `app-sg`'. No IP addresses. Tasks scale up and down, and the rule keeps working. Use SGs for almost everything. Reach for a NACL only for a blunt subnet-wide deny, such as blocking an abusive address range.\n\n**Reaching AWS services without the internet: VPC endpoints.** An S3 call from a private subnet normally goes out via NAT to S3's public address. An endpoint gives you a private door instead.\n\n- **Gateway endpoint** (S3 and DynamoDB only): free. It's just a route-table entry pointing S3's address ranges at the endpoint. You must attach it to each private route table that needs it.\n- **Interface endpoint** (also called **PrivateLink**): a network card with a private IP in your subnet, for almost every other service (SQS, Secrets Manager, ECR, STS) or your own services. It costs per hour per AZ plus per GB. Turn on private DNS so `secretsmanager.eu-west-2.amazonaws.com` resolves to that private IP, and let port 443 in from your callers' SG.\n\n**Lambdas in a VPC.** By default a Lambda runs in an AWS-managed network that has internet access, and it can't see your VPC. Attach it to your subnets and SGs and it gets **ENIs** (elastic network interfaces: virtual network cards) in those subnets. Two consequences:\n\n- It now follows your routing. Its default internet path is gone, and its ENIs never get public IPs. A public subnet won't help. Put Lambdas in private subnets with NAT or endpoints.\n- Cold starts used to add many seconds while an ENI was built per container. Since 2019 AWS shares ENIs per subnet and SG combination, built when you deploy. The penalty is mostly history.\n\nTo reach RDS, give the Lambda an SG and allow 5432 from it on the database SG. Many concurrent Lambdas can exhaust connections, so put RDS Proxy in front.\n\n**Humans reaching the database.** Don't open 5432 to a laptop. Options, best first:\n\n- **SSM Session Manager port forwarding:** no inbound ports, access via IAM, every session logged.\n- **VPN:** good when a whole team needs the private network.\n- **Bastion host:** an EC2 box in a public subnet you SSH through. It works, but you now patch it and guard its keys.\n\n```bash\naws ssm start-session --target i-0abc123 --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters host=orders-db.xxxx.eu-west-2.rds.amazonaws.com,portNumber=5432,localPortNumber=15432\n```\n\n**Across regions.** A VPC lives in one region. A second region means a second VPC, joined by peering or a Transit Gateway. Three things bite:\n\n- **Data residency:** data stays in its region until you copy it. Replicating customer data to another region can break a legal promise.\n- **Latency:** London to Virginia is roughly 75 ms each way, which hurts chatty database calls.\n- **Cost:** inter-region transfer is around $0.02/GB, and you pay for the replica's instances and storage too."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Signals you need to think about the network:**\n\n- Anything holds data you'd hate to leak: databases, caches, internal APIs. These go in private subnets.\n- A security group has a CIDR of `0.0.0.0/0` on anything except 80 or 443 on a load balancer.\n- The AWS bill has a surprising 'NAT Gateway data processing' line.\n- A timeout with no error message from a service that is definitely up.\n\n**The simpler option that is often enough:** don't put the Lambda in the VPC at all. If it only talks to S3, DynamoDB, SQS and public APIs, IAM already secures those calls. VPC attachment adds routing, NAT cost and one more thing to debug. Attach a Lambda only when it must reach something private, like RDS or an internal service.\n\n**What seniors argue about:**\n\n- **One NAT or one per AZ?** One is cheaper for dev and staging. One per AZ is right for production, because egress shouldn't depend on a single building.\n- **NAT vs interface endpoints.** If heavy traffic goes to one AWS service, an endpoint can be cheaper than pushing it all through NAT. But each interface endpoint costs per AZ per hour, so ten of them can cost more than the NAT. Count first.\n- **Public subnets for ECS tasks to avoid NAT?** It saves money, but every task now has a public IP and your SG is the only wall. Most teams pay for NAT and sleep better.\n- **Are NACLs worth it?** Usually no. Keep them at the default allow-all unless you need a subnet-wide deny.\n- **Bastion, VPN or SSM?** SSM wins unless you need whole-network access."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A booking platform runs in eu-west-2 across two AZs. The ALB sits in two public subnets. The ECS Fargate tasks run in private app subnets. RDS Postgres sits in private data subnets whose route tables have no route to the internet at all. Its SG allows 5432 only from the app SG and the export Lambda's SG.\n\nA new Lambda, `invoice-export`, is attached to the VPC so it can read from RDS. It works in the first test, then times out in staging whenever it writes the PDF to S3. The team's first guess is IAM, because that's what usually breaks. IAM is fine. Someone opens the Lambda's private route table and finds only the `local` row. The staging environment was built without a NAT gateway to save money, and nobody had needed one until now. The S3 call goes to a public address, hits no route and is dropped. The Lambda waits for its full 30-second timeout.\n\nThe fix is a gateway S3 endpoint, which is free and takes one Terraform block. They also add an interface endpoint for Secrets Manager, because the function reads its credentials from there. Then they set a 3-second connect timeout in the AWS SDK client so a missing route fails in seconds, not minutes.\n\nA month later, finance asks why NAT data processing is $900. The cause is the ECS tasks pulling container images, and ECR stores its image layers in S3. The S3 gateway endpoint they had just added cuts most of that bill, since S3 traffic no longer touches NAT. The remaining ECR API traffic is small enough to leave on NAT.\n\nThe database SG started as `0.0.0.0/0` for a migration. They replace it with an SG reference and give engineers an SSM port-forward instead. Now an old password in a git history can't be used from the internet."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **Lambda in a private subnet with no NAT and no endpoint.** It can't reach any AWS API or the internet. The symptom is a hang and a timeout, not an error. Check the route table first.\n- **Lambda in a public subnet, expecting internet.** Lambda ENIs never get public IPs, so the IGW does nothing for them. Use private subnets plus NAT or endpoints.\n- **`0.0.0.0/0` on port 5432.** This exposes the database to the internet. Reference the app's SG instead. Also check that RDS 'publicly accessible' is off and the DB sits in private subnets.\n- **Gateway endpoint not attached to the right route table.** The endpoint exists but traffic still goes the old way. Attach it to every private route table that needs it.\n- **Interface endpoint without private DNS, or without 443 allowed from callers.** The SDK still resolves the public address, or the connection is refused.\n- **A single NAT gateway in production.** One AZ outage cuts egress for both, and cross-AZ traffic gets billed.\n- **Forgetting NACLs are stateless.** Allowing the request but not the reply ports gives half-working connections that are miserable to debug.\n- **CIDR ranges that are too small or overlap.** You can't peer two VPCs that share a range, and you can't easily resize a VPC. Plan a non-overlapping scheme up front.\n- **A bastion with SSH open to the world and shared keys.** Use SSM so there are no inbound ports.\n- **Treating cross-region replication as free.** It adds transfer and replica costs, and may break data-residency promises."
+    }
+  ],
+  "code": [
+    {
+      "file": "database.tf",
+      "lang": "hcl",
+      "caption": "before: Postgres open to the whole internet",
+      "source": "resource \"aws_security_group\" \"db\" {\n  name   = \"orders-db\"\n  vpc_id = aws_vpc.main.id\n\n  ingress {\n    from_port   = 5432\n    to_port     = 5432\n    protocol    = \"tcp\"\n    cidr_blocks = [\"0.0.0.0/0\"]\n  }\n}",
+      "bad": [
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "database.tf",
+      "lang": "hcl",
+      "caption": "after: only the app's security group can connect",
+      "source": "resource \"aws_security_group\" \"db\" {\n  name   = \"orders-db\"\n  vpc_id = aws_vpc.main.id\n}\n\nresource \"aws_vpc_security_group_ingress_rule\" \"db_from_app\" {\n  security_group_id            = aws_security_group.db.id\n  referenced_security_group_id = aws_security_group.app.id\n  from_port                    = 5432\n  to_port                      = 5432\n  ip_protocol                  = \"tcp\"\n}",
+      "bad": [],
+      "good": [
+        8
+      ]
+    },
+    {
+      "file": "export_lambda.tf",
+      "lang": "hcl",
+      "caption": "before: Lambda in private subnets, but nothing routes to S3, so PutObject hangs until the timeout",
+      "source": "resource \"aws_lambda_function\" \"export\" {\n  function_name = \"invoice-export\"\n  role          = aws_iam_role.export.arn\n  runtime       = \"nodejs22.x\"\n  handler       = \"index.handler\"\n  timeout       = 30\n\n  vpc_config {\n    subnet_ids         = aws_subnet.private[*].id\n    security_group_ids = [aws_security_group.export.id]\n  }\n}",
+      "bad": [
+        8,
+        9
+      ],
+      "good": []
+    },
+    {
+      "file": "endpoints.tf",
+      "lang": "hcl",
+      "caption": "after: a free S3 gateway endpoint and a Secrets Manager interface endpoint, so the Lambda reaches both privately",
+      "source": "resource \"aws_vpc_endpoint\" \"s3\" {\n  vpc_id            = aws_vpc.main.id\n  service_name      = \"com.amazonaws.eu-west-2.s3\"\n  vpc_endpoint_type = \"Gateway\"\n  route_table_ids   = aws_route_table.private[*].id\n}\n\nresource \"aws_vpc_endpoint\" \"secrets\" {\n  vpc_id              = aws_vpc.main.id\n  service_name        = \"com.amazonaws.eu-west-2.secretsmanager\"\n  vpc_endpoint_type   = \"Interface\"\n  subnet_ids          = aws_subnet.private[*].id\n  security_group_ids  = [aws_security_group.endpoints.id]\n  private_dns_enabled = true\n}",
+      "bad": [],
+      "good": [
+        4,
+        5,
+        11,
+        14
+      ]
+    }
+  ],
+  "soundbite": "A Lambda attached to a VPC loses its default internet path and never gets a public IP, so calls to AWS APIs are silently dropped unless the private subnet has a NAT gateway or a VPC endpoint. I'd check the route table first, add a gateway endpoint for S3 or DynamoDB or an interface endpoint for other services, and set a short connect timeout so it fails fast."
+}

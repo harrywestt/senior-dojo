@@ -1,0 +1,76 @@
+{
+  "oneLiner": "await doesn't block a thread, it hands the thread back and resumes later, so blocking on a Task with .Result throws that away and, under load, starves the thread pool.",
+  "onTheJob": [
+    {
+      "title": "Throughput falls off a cliff, CPU is idle",
+      "story": "The booking API is fine at 20 requests a second. At a 200-request burst, latency climbs to 30 seconds, then requests time out. CPU sits at 8%, the database is bored, and the dashboards show nothing wrong. Someone wrote `.Result` on an async call in a shared helper, and every request is now parking a pool thread while it waits."
+    },
+    {
+      "title": "The user left, the work didn't",
+      "story": "A manager opens the big orders report, gets bored after two seconds and navigates away. The heavy Postgres query keeps running for 40 seconds anyway, and ten managers doing this in a morning saturates the connection pool. Nobody passed the cancellation token down, so the server never learns the caller has gone."
+    }
+  ],
+  "sections": [
+    {
+      "heading": "The basics, from scratch",
+      "markdown": "**The waiter picture.** A waiter takes your order and walks it to the kitchen. He doesn't stand at the pass staring at the pan. He goes and takes the next table's order, and when the kitchen rings the bell he comes back. That is async code. The waiter is a thread. The kitchen is anything slow that isn't your code: a database, an HTTP call, a disk.\n\n**Thread.** A thread is one worker that runs your code one line at a time. While it waits, it can do nothing else.\n\n**Thread pool.** Creating threads is expensive, so .NET keeps a pool of them. Each incoming request borrows one, and the thread goes back when your code finishes. The pool starts small, around one thread per CPU core. When everyone is busy it adds more slowly, roughly one or two a second.\n\n**I/O-bound vs CPU-bound.** Work is I/O-bound when most of the time is spent waiting on something outside your process, like a query or an API call. It is CPU-bound when the time is spent computing: resizing an image, hashing, parsing a huge file. Async helps I/O-bound work. A thread has nothing useful to do while it waits, so it can serve someone else. It does not make CPU work faster, because that work needs a thread the whole time.\n\n**Worked example: blocking vs not.** Say the pool has 2 threads and each database call takes 100 ms. Three requests arrive at the same moment.\n\nBlocking (`.Result`): the thread sits stuck until the database answers.\n\n| time | thread 1 | thread 2 | request 3 |\n|---|---|---|---|\n| 0 ms | request 1, stuck waiting | request 2, stuck waiting | queued, no thread |\n| 100 ms | request 1 done | request 2 done | starts now |\n| 200 ms | | | done |\n\nAsync (`await`): the thread sends the query and leaves.\n\n| time | thread 1 | thread 2 | request 3 |\n|---|---|---|---|\n| 0 ms | sends query 1, free | sends query 2, free | sends query 3 on a free thread |\n| 100 ms | resumes request 1, done | resumes request 2, done | resumes, done |\n\nSame database, same pool, and request 3 finished in half the time. Scale it up: 2 threads and 1,000 requests means 998 of them queue behind the blocked ones.\n\n**Task.** A `Task` is a receipt for work that will finish later. `Task<Order>` is a receipt that will eventually hold an `Order`, or an exception if it failed. Calling an async method gives you the receipt straight away. The work carries on without you.\n\n**await.** `await` means: if the receipt is ready, take the result and carry on. If it isn't, give my thread back and run the rest of this method when it is. `.Result` and `.Wait()` mean something different: stand here and do nothing until it's ready."
+    },
+    {
+      "heading": "How it works",
+      "markdown": "**The compiler rewrites your method.** When you write `async`, the compiler turns the method into a **state machine**: a small object holding your local variables and a number saying which `await` you're up to. Each `await` is a stopping point. The method saves its state, returns the receipt to its caller and frees the thread.\n\nIf the awaited task is already finished, there's no stop at all and the method just keeps going on the same thread. That fast path is why cached or buffered results are cheap.\n\n**Continuations.** If the task isn't finished, the compiler registers the rest of the method as a **continuation**, a callback that says 'run this when you complete'. When the database replies, the continuation runs on whichever pool thread is free. It is not necessarily the thread that started the method, so never rely on thread identity or thread-local state across an `await`.\n\n**SynchronizationContext, and why ASP.NET Core doesn't have one.** In old ASP.NET, WinForms and WPF, there was a `SynchronizationContext`: a rule saying continuations must run back on a specific thread or context. In a UI app that's the UI thread. In classic ASP.NET it was one request at a time. That caused the famous deadlock. You called `.Result` and held the context while blocking. The task's continuation needed that same context to finish. Each waited for the other.\n\nASP.NET Core has no such context, so that exact deadlock is gone. The blocking mistake is not gone. It now shows up as a slower, subtler problem.\n\n**Sync-over-async and starvation.** Sync-over-async means calling `.Result`, `.Wait()` or `.GetAwaiter().GetResult()` on an async method. Each call pins a pool thread while it waits. The database call itself still needs a pool thread to run its completion callback. Under load, all the threads are blocked waiting for work that is itself queued behind them. That is **thread-pool starvation**.\n\nThe pool notices and adds threads, but only one or two a second. A burst of 500 requests outruns that easily. The symptom is exactly your interview question: latency explodes, CPU stays low, nothing looks busy because everything is waiting. Confirm it with `dotnet-counters` and watch `ThreadPool Queue Length` climb while `ThreadPool Thread Count` creeps up. The fix is to go async all the way up, not to raise the minimum thread count.\n\n**Cancellation is cooperative.** A `CancellationToken` is a flag you pass down the call chain. Nothing is killed. Each method that receives it must check it or hand it on to something that does, like EF Core, `HttpClient` or Npgsql. In ASP.NET Core, `HttpContext.RequestAborted` is a token that fires when the client disconnects. Add a `CancellationToken ct` parameter to a controller action or minimal API handler and the framework binds it for you. When cancelled, awaited calls throw `OperationCanceledException`. Treat that as normal, not as an error to log and alert on.\n\nFor a hard deadline, use `CancellationTokenSource.CreateLinkedTokenSource(ct)` and `CancelAfter(TimeSpan.FromSeconds(5))`. The result fires on either the caller leaving or the timeout, whichever comes first."
+    },
+    {
+      "heading": "When to reach for it — and when not",
+      "markdown": "**Task.Run in ASP.NET.** Say a handler does `await Task.Run(() => db.Orders.ToList())` to 'keep it async'. It's already on a pool thread, and `Task.Run` moves the work to another pool thread. That adds a hop and gains nothing. Worse, wrapping a sync call in `Task.Run` just moves the blocking to a different thread, and starvation is still there. Use real async APIs for I/O. For genuinely heavy CPU work, don't do it on the request path at all. Push it to a background worker or a queue like SQS. `Task.Run` earns its place in UI apps, where it keeps the UI thread free.\n\n**Task.WhenAll vs sequential.** If two calls don't depend on each other, say fetching pricing and stock, start both and `await Task.WhenAll(...)`. Total time becomes the slower one instead of the sum. If the second needs the first's result, stay sequential. Don't fan out 5,000 items with `WhenAll` either: you'll drain the database connection pool. Use `Parallel.ForEachAsync` with a `MaxDegreeOfParallelism`.\n\n**WhenAll and DbContext.** A `DbContext` is not thread-safe. Two queries running at once on the same instance throw 'A second operation was started on this context instance before a previous operation completed', or worse, corrupt state. Either run them sequentially, or inject `IDbContextFactory<T>` and create one context per concurrent query. Each also needs its own connection, so check the pool can afford it.\n\n**ValueTask.** `ValueTask<T>` is a struct that avoids allocating a `Task` when the result is often already there, like a cache hit. The rules are strict: await it once, never await it twice, never call `.Result` before it completes, and don't pass it to `WhenAll` without `.AsTask()`. Default to `Task`. Reach for `ValueTask` only in hot paths where a profiler shows the allocations matter.\n\n**ConfigureAwait(false).** It tells `await` 'I don't need to resume on the original context'. In a shared library that might be used from a UI app or old ASP.NET, put it on every await, so you never hand your consumers a deadlock. In ASP.NET Core application code there's no context, so it does nothing. Seniors argue about whether to bother. A sensible line: libraries yes, app code no.\n\n**async void and fire-and-forget.** An `async void` method can't be awaited, so its exceptions can't be caught by the caller. In ASP.NET Core they're thrown on a pool thread with nobody to handle them, and the process can crash. Use `async void` only for UI event handlers. Fire-and-forget (calling an async method without awaiting it) has similar problems. Exceptions vanish silently, the scoped `DbContext` is disposed when the request ends, and work in flight is lost on deploy.\n\nThe better pattern for background work is a **Channel**. `Channel<T>` is an in-memory queue with an async writer and reader. The request handler writes a job to a bounded channel, which gives backpressure because writes wait when it's full. A `BackgroundService` reads and processes jobs, with its own scope and its own error handling. If the work must survive a restart, use SQS instead, because a Channel dies with the process."
+    },
+    {
+      "heading": "In the wild",
+      "markdown": "A bookings API runs on ECS with two tasks of two vCPUs each. Months ago someone wrote a helper, `GetTenantSettings`, that calls an async Auth0 management client and returns `.Result` because the helper was 'always sync'. It sat in a hot path that every request hit. It worked for months because traffic was low and the call was cached.\n\nThen a client launches a promotion, and requests jump from 20 to 300 a second. The cache expires, and 300 requests miss at once. Each blocks a pool thread on the Auth0 call. The pool has maybe 4 threads per task, and the Auth0 responses need pool threads to complete. Latency goes from 80 ms to 30 seconds. The load balancer health checks time out, ECS kills the tasks as unhealthy, and the replacements start cold with an empty cache. The outage repeats. CPU never passes 10%, which is why autoscaling on CPU never fires.\n\nThe diagnosis is one `dotnet-counters` session showing thread-pool queue length in the hundreds. The fix has three steps:\n\n- Make `GetTenantSettings` async, and make its callers async up to the controller.\n- Pass the request's `CancellationToken` through to the Auth0 call and to EF Core, so abandoned requests stop consuming resources.\n- Add a timeout with a linked token source on the external call, so a slow Auth0 can't hold requests forever.\n\nAfter the fix, the same load test holds p95 under 200 ms with the same two tasks."
+    },
+    {
+      "heading": "Pitfalls",
+      "markdown": "- **`.Result`, `.Wait()` or `.GetAwaiter().GetResult()` on a request path.** It pins a pool thread. One use in a shared helper is enough to starve the whole service under load.\n- **`async void` outside UI event handlers.** Exceptions have nowhere to go, and they can crash the process or disappear. Return `Task`.\n- **`Task.WhenAll` over queries on a single `DbContext`.** It isn't thread-safe. Use `IDbContextFactory<T>` for one context per query, or run them one after another.\n- **`Task.Run` to 'make it async' in ASP.NET.** It adds a thread hop and fixes nothing. Block-wrapping still starves.\n- **Fire-and-forget on a scoped service.** The request ends, the `DbContext` is disposed, and your background work fails or loses its exceptions. Use a Channel plus `BackgroundService`, or a queue.\n- **Not passing the `CancellationToken` down.** If you accept it but don't hand it to EF, `HttpClient` or Npgsql, the work continues after the caller has gone.\n- **Logging `OperationCanceledException` as an error.** Client disconnects are normal. Catch it, or filter it out of your alerts.\n- **Unbounded `WhenAll` fan-out.** Thousands of concurrent calls drain the connection pool. Cap concurrency with `Parallel.ForEachAsync`.\n- **Awaiting a `ValueTask` twice.** The result is undefined. If you need to await it more than once, convert it with `.AsTask()` first."
+    }
+  ],
+  "code": [
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "before: sync-over-async pins a pool thread on every request",
+      "source": "[HttpGet(\"{id:int}\")]\npublic Order Get(int id)\n{\n    var order = _db.Orders\n        .FirstAsync(o => o.Id == id)\n        .Result;\n    var rate = _fx.GetRateAsync(order.Currency)\n        .GetAwaiter().GetResult();\n    order.Total *= rate;\n    return order;\n}",
+      "bad": [
+        5,
+        6,
+        7,
+        8
+      ],
+      "good": []
+    },
+    {
+      "file": "OrdersController.cs",
+      "lang": "cs",
+      "caption": "after: async all the way, with the request's cancellation token passed down",
+      "source": "[HttpGet(\"{id:int}\")]\npublic async Task<ActionResult<Order>> Get(int id, CancellationToken ct)\n{\n    var order = await _db.Orders\n        .AsNoTracking()\n        .FirstAsync(o => o.Id == id, ct);\n    var rate = await _fx.GetRateAsync(order.Currency, ct);\n    order.Total *= rate;\n    return order;\n}",
+      "bad": [],
+      "good": [
+        2,
+        4,
+        6,
+        7
+      ]
+    },
+    {
+      "file": "DashboardService.cs",
+      "lang": "cs",
+      "caption": "also: parallel queries each get their own DbContext, because one context is not thread-safe",
+      "source": "public async Task<Dashboard> GetAsync(int shopId, CancellationToken ct)\n{\n    await using var ordersDb = await _factory.CreateDbContextAsync(ct);\n    await using var bookingsDb = await _factory.CreateDbContextAsync(ct);\n\n    var orders = ordersDb.Orders.CountAsync(o => o.ShopId == shopId, ct);\n    var bookings = bookingsDb.Bookings.CountAsync(b => b.ShopId == shopId, ct);\n\n    await Task.WhenAll(orders, bookings);\n    return new Dashboard(await orders, await bookings);\n}",
+      "bad": [],
+      "good": [
+        3,
+        4,
+        9
+      ]
+    }
+  ],
+  "soundbite": "I suspect thread-pool starvation from sync-over-async: `.Result` or `.Wait()` calls are pinning pool threads, so requests queue while CPU sits idle. I'd confirm with `dotnet-counters` watching the pool queue length, then make the path async end to end and pass cancellation tokens down."
+}

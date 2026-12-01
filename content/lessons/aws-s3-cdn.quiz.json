@@ -1,0 +1,132 @@
+{
+  "monster": {
+    "name": "The Stale Shopkeeper",
+    "taunt": "My corner shops still stock last week's bundle, and your warehouse door is propped wide open."
+  },
+  "questions": [
+    {
+      "type": "single",
+      "situation": "Incident",
+      "prompt": "After Friday's deploy, support gets two kinds of ticket. Some users still see the old UI days later. Others get a blank page with 404s on /_next/static/chunks/*.js. A hard refresh fixes both. Here is the deploy script. What's the right fix?",
+      "code": {
+        "file": "scripts/deploy-web.sh",
+        "lang": "bash",
+        "source": "#!/usr/bin/env bash\nset -euo pipefail\nnpm run build   # next build with output: 'export'\naws s3 sync out/ s3://acme-web-prod/ \\\n  --delete \\\n  --cache-control \"public, max-age=31536000, immutable\"\necho \"Deployed $(git rev-parse --short HEAD)\""
+      },
+      "options": [
+        "Lower max-age to 300 on everything, so any deploy shows up within five minutes",
+        "Add a CloudFront invalidation of /* after the sync and keep the headers as they are",
+        "Serve HTML with no-cache, keep hashed assets long-lived and immutable, and keep old chunks for a few deploys",
+        "Append ?v=<git sha> to the site URL in emails and docs so links bypass the cache"
+      ],
+      "answer": 2,
+      "explanation": "index.html is the only file whose name never changes, so it must be revalidated every time (no-cache). The hashed JS and CSS can be cached for a year, because a new build gives them new names. The blank pages come from --delete. A browser holding the old index.html asks for old chunk files that no longer exist. Keep old assets for a while, or delete them with a lifecycle rule later, not on every deploy.",
+      "tempting": "An invalidation only clears CloudFront's edge caches, the corner shops. The browsers were told 'immutable for a year', so they never ask again. The stale index.html stays on users' machines and the chunk 404s carry on."
+    },
+    {
+      "type": "spot",
+      "prompt": "A customer reports that /api/me sometimes shows another tenant's user name and company. The API is correct when called directly on the load balancer. Click the line that causes it.",
+      "code": {
+        "file": "infra/cloudfront.tf",
+        "lang": "hcl",
+        "source": "resource \"aws_cloudfront_distribution\" \"app\" {\n  default_cache_behavior {\n    target_origin_id       = \"web-s3\"\n    cache_policy_id        = aws_cloudfront_cache_policy.static.id\n    viewer_protocol_policy = \"redirect-to-https\"\n  }\n  ordered_cache_behavior {\n    path_pattern             = \"/api/*\"\n    target_origin_id         = \"api-alb\"\n    cache_policy_id          = aws_cloudfront_cache_policy.static.id\n    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer.id\n    viewer_protocol_policy   = \"https-only\"\n  }\n}"
+      },
+      "answerLine": 10,
+      "explanation": "The API behaviour reuses the static-site cache policy. That policy has a long TTL, and its cache key is just the path, with no Authorization header. The origin request policy does forward Authorization to the API, so the first caller gets a correct answer. CloudFront then stores that answer under '/api/me' and hands it to everyone else. Forwarding a header to the origin is not the same as including it in the cache key. For per-user API responses, use the managed CachingDisabled policy. If you genuinely want caching, put every header that changes the response into the key."
+    },
+    {
+      "type": "multi",
+      "situation": "Code review",
+      "prompt": "You're reviewing the endpoint that lets users upload evidence files of up to 500MB directly to S3. Which are real problems? Select all that apply.",
+      "code": {
+        "file": "Evidence/UploadEndpoints.cs",
+        "lang": "cs",
+        "source": "app.MapPost(\"/evidence/upload-url\", (UploadRequest req, IAmazonS3 s3) =>\n{\n    var key = $\"uploads/{req.FileName}\";\n    var url = s3.GetPreSignedURL(new GetPreSignedUrlRequest\n    {\n        BucketName = \"acme-evidence\",\n        Key = key,\n        Verb = HttpVerb.PUT,\n        Expires = DateTime.UtcNow.AddDays(7),\n    });\n    return Results.Ok(new { url, key });\n}).RequireAuthorization();"
+      },
+      "options": [
+        "A single presigned PUT can't carry a 500MB file, so multipart upload is mandatory here",
+        "The key is built from the client's filename with no tenant prefix, so one tenant can overwrite another's file",
+        "A seven-day expiry leaves a working write link around for a week if it leaks; minutes is plenty",
+        "GetPreSignedURL calls S3 on every request, so the URL should be cached per user",
+        "A presigned PUT can't cap the size; use a presigned POST with content-length-range, or check after upload",
+        "The browser will need temporary AWS credentials (e.g. from Cognito) before it can use the URL"
+      ],
+      "answers": [
+        1,
+        2,
+        4
+      ],
+      "explanation": "The key should be generated by the server, e.g. tenants/{tenantId}/quarantine/{guid}. The client's filename belongs in metadata or the database, never in the key. Keep expiry short, because anyone holding the URL can write to that key. A presigned PUT signs the request, not the body size, so nothing stops a 20GB upload; a POST policy can enforce a size range. The wrong options: a single PUT can carry up to 5GB (multipart is better for resumable uploads, not required). Signing happens locally with no network call. The whole point of a presigned URL is that the holder needs no AWS credentials."
+    },
+    {
+      "type": "order",
+      "prompt": "A user uploads an evidence file for case 4812. Put these steps in the order they happen in a safe design.",
+      "items": [
+        "Browser asks the API for an upload URL for case 4812",
+        "API checks the user belongs to the case's tenant and signs a PUT for tenants/{id}/quarantine/{guid}",
+        "Browser PUTs the file straight to S3, encrypted at rest with the tenant data KMS key",
+        "S3 emits an ObjectCreated event that lands on an SQS queue",
+        "Scanner Lambda reads the object, scans it and promotes it to the clean prefix",
+        "API marks the document available in Postgres",
+        "API signs a five-minute GET for the clean object when a user opens the document"
+      ],
+      "explanation": "The API only deals with small requests: authorisation and signing. It never handles the file's bytes. The file sits in a quarantine prefix that nobody can download from until the scan passes. Putting SQS between S3 and the Lambda gives you retries and a dead-letter queue, so a failed scan isn't silently lost. The download link is signed at read time, after a fresh tenant check, not handed out at upload time."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each situation from this week's backlog to the S3/CloudFront feature that solves it.",
+      "pairs": [
+        {
+          "left": "Invoices are almost never read after 90 days but must be kept for seven years",
+          "right": "Lifecycle rule moving objects to a Glacier storage class, then expiring them"
+        },
+        {
+          "left": "An auditor wants a log of every decryption and the ability to cut off access to one dataset",
+          "right": "SSE-KMS with a customer-managed key (CloudTrail logs each use; key policy can revoke)"
+        },
+        {
+          "left": "Refreshing a deep link like /bookings/42 on the React app returns a 403 from CloudFront",
+          "right": "SPA fallback: custom error response or CloudFront Function serving /index.html"
+        },
+        {
+          "left": "A cleanup script overwrote a signed contract PDF with a blank file",
+          "right": "Versioning, so the previous version of the object can be restored"
+        }
+      ],
+      "explanation": "Lifecycle rules move cold data to cheaper storage on a schedule. SSE-S3 encrypts too, but AWS manages that key and you get no per-key audit trail or revoke switch; SSE-KMS gives you both. With a private bucket, S3 returns 403 for a key that doesn't exist, so the SPA fallback must map that error to index.html. Versioning turns an overwrite into a new version instead of a loss."
+    },
+    {
+      "type": "single",
+      "situation": "Code review",
+      "prompt": "A PR makes the marketing site's bucket readable so CloudFront can serve it. The author says: 'Block Public Access had to come off, but the Referer check keeps it locked to our CDN.' What do you ask for?",
+      "code": {
+        "file": "infra/marketing-bucket-policy.json",
+        "lang": "json",
+        "source": "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [{\n    \"Effect\": \"Allow\",\n    \"Principal\": \"*\",\n    \"Action\": \"s3:GetObject\",\n    \"Resource\": \"arn:aws:s3:::acme-marketing/*\",\n    \"Condition\": {\n      \"StringLike\": { \"aws:Referer\": \"https://www.acme.example/*\" }\n    }\n  }]\n}"
+      },
+      "options": [
+        "Approve it: the Referer condition already stops anyone fetching objects from S3 directly",
+        "Switch to an Origin Access Identity, which is the newer, recommended way to lock S3 to CloudFront",
+        "Keep Block Public Access on; use the REST origin with OAC and a policy scoped to the distribution's ARN",
+        "Add an aws:SecureTransport condition so only HTTPS requests can read the objects"
+      ],
+      "answer": 2,
+      "explanation": "With Origin Access Control (OAC), CloudFront signs its requests to S3. The bucket policy then allows only the cloudfront.amazonaws.com service, and only when aws:SourceArn matches your distribution. The bucket stays fully private and Block Public Access stays on. You also lose nothing by moving off the S3 website endpoint: SPA routing and index documents can be handled at the CloudFront layer.",
+      "tempting": "Referer is just a header the client chooses to send. Anyone can type curl -H 'Referer: https://www.acme.example/' and read the whole bucket. This is still a public bucket with a fig leaf on it."
+    }
+  ],
+  "special": {
+    "kind": "design",
+    "prompt": "Design evidence-file upload for a multi-tenant B2B app. Files go up to 500MB. Users upload with a presigned PUT, every file is virus-scanned before anyone can open it, keys are tenant-prefixed, data is encrypted with KMS, and downloads use a presigned GET. Draw the flow as a Mermaid sequence diagram. Then list the IAM permissions for each role (API, scanner Lambda), with the resource ARNs or prefixes they're scoped to. Finish with three or four notes on failure cases: infected file, scan crash, abandoned upload, leaked URL.",
+    "starter": "```mermaid\nsequenceDiagram\n    participant B as Browser\n    participant API as Orders API (ECS)\n    participant S3 as S3 evidence bucket\n    participant Q as SQS scan queue\n    participant L as Scanner Lambda\n    participant DB as Postgres\n    B->>API: POST /cases/{caseId}/evidence/upload-url\n    %% continue the flow here\n```\n\n## Key layout\n- tenants/{tenantId}/...\n\n## IAM: API task role\n- \n\n## IAM: Scanner Lambda role\n- \n\n## KMS key policy notes\n- \n\n## Failure cases\n- Infected file:\n- Scan crash:\n- Abandoned upload:\n- Leaked URL:",
+    "rubric": [
+      "File bytes go browser → S3 via presigned PUT; the API only authorises and signs (3)",
+      "Keys are server-generated and tenant-prefixed (tenants/{id}/quarantine/{guid}); the tenant is re-checked before signing any GET (3)",
+      "Quarantine → scan → promote to clean; nothing in quarantine is downloadable; infected files are deleted or isolated and the user is told (4)",
+      "SSE-KMS with a customer-managed key; kms:GenerateDataKey for uploads and kms:Decrypt for the scanner and download paths (3)",
+      "Least-privilege IAM scoped by prefix: API PutObject on quarantine/* and GetObject on clean/* only; scanner Get/Delete on quarantine, Put on clean (4)",
+      "Short URL expiries, Block Public Access on, a size cap (POST policy or post-upload check), SQS with a DLQ, and a lifecycle rule for abandoned uploads (3)"
+    ],
+    "max": 20
+  }
+}
